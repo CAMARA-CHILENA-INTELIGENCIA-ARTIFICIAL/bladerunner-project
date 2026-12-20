@@ -106,6 +106,7 @@ from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
 from bladerunner.hunt.gate import CancelToken, EngineBinding
 from bladerunner.hunt.lifecycle import TRANSITIONS, Event, State
+from bladerunner.hunt.notices import NOTICE_TYPES, _Notices
 from bladerunner.hunt.promotion import PROMOTION_TYPES, _Promotion
 from bladerunner.hunt.redaction import Redacted, redact
 from bladerunner.hunt.release import RELEASE_TYPES, _Release
@@ -145,6 +146,7 @@ _SESSION_TYPES = (
     *PROMOTION_TYPES,
     *RELEASE_TYPES,
     *DETECTOR_TYPES,
+    *NOTICE_TYPES,
 )
 
 # Source of the events that the session writes about its sensors: that one gave no data
@@ -606,6 +608,7 @@ class HuntSession(
     _DetectorRecords,
     _Promotion,
     _Release,
+    _Notices,
     _Assessment,
 ):
     def __init__(

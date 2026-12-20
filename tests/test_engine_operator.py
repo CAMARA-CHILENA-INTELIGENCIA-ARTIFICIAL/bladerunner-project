@@ -14,6 +14,7 @@ import pytest
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine.operator import CLOSE_DETAIL
 from bladerunner.hunt.lifecycle import State
+from bladerunner.log_lines import LINES
 from tests.operator_rig import (
     CONTAINED,
     UID,
@@ -50,6 +51,13 @@ EMPTY_STATUS = {
     "orphans_total": 0,
     "cchia": "off",
 }
+
+
+def _empty() -> dict[str, object]:
+    """The lines dropped are the process's, whoever wrote them."""
+    return {**EMPTY_STATUS, "log_lines_dropped": LINES.dropped}
+
+
 OPEN = {
     "namespace": "agents",
     "kind": "Pod",
@@ -83,7 +91,7 @@ def test_an_enforce_open_is_refused_with_a_fixed_code(
     named = rig.policy.version if policy == "loaded" else policy
     args = {**OPEN, **changes, "mode": "enforce", "policy": named}
     assert refused(rig, "session.open", **args) == "open_is_observe_only"
-    assert rig.call("status") == EMPTY_STATUS
+    assert rig.call("status") == _empty()
     assert not rig.root.exists() or not list(rig.root.iterdir())
     assert rig.grants.outcomes() == []  # no grant_observe either
 
@@ -765,7 +773,7 @@ def test_what_the_controller_relays_unsigned_only_ever_grants_observe(signed: Op
 def test_an_open_on_anything_but_a_pod_is_refused(rig: OperatorRig, kind: str) -> None:
     args = {**OPEN, "kind": kind, "mode": "observe", "policy": None}
     assert refused(rig, "session.open", **args) == "not_a_pod"
-    assert rig.call("status") == EMPTY_STATUS
+    assert rig.call("status") == _empty()
     assert _grant_actions(rig) == set()
 
 

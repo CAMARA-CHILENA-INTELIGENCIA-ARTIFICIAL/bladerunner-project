@@ -202,16 +202,32 @@ k get validatingadmissionpolicies,validatingadmissionpolicybindings -o json > "$
 # would block contain grants (or carry a hash of any shape into bladerunner-isolation-policy): every
 # one must be a session's own, br-<session>-<mode>, with a hash, and an HPA's prior selectPolicy
 # (bladerunner-hpa-pin), only on a contain Role. The fields are split on '|': either may be empty.
+# Each is read escaped and between quotes (%+q): the API takes almost any text as the name of a Role
+# or as an annotation, and a newline in one would make a row of its own that passes. No list, no pass.
 hpa_prior='^(none|(Max|Min|Disabled)/(Max|Min|Disabled))$'
+role_row='{{range .items}}{{printf "%+q" .metadata.namespace}}|{{printf "%+q" .metadata.name}}'
+for label in mode session; do
+  role_row="$role_row|{{with .metadata.labels}}{{with index . \"bladerunner.io/$label\"}}{{printf \"%+q\" .}}{{end}}{{end}}"
+done
+for annotation in pod-template-hash hpa-prior; do
+  role_row="$role_row|{{with .metadata.annotations}}{{with index . \"bladerunner.io/$annotation\"}}{{printf \"%+q\" .}}{{end}}{{end}}"
+done
+role_row="$role_row"'{{"\n"}}{{end}}'
+role_rows="$(k get roles --all-namespaces -l bladerunner.io/mode -o go-template="$role_row" | tr -d '\r')"
 while IFS='|' read -r ns name mode session hash prior; do
-  [ -n "$name" ] || continue
+  [ -n "$ns" ] || continue
+  for field in ns name mode session hash prior; do
+    [[ -n "${!field}" ]] || continue
+    [[ "${!field}" =~ ^\"(.*)\"$ ]] || die "a Role with the mode label has a $field that is not one: $ns $name"
+    printf -v "$field" '%s' "${BASH_REMATCH[1]}"
+  done
   [[ "$session" =~ ^hs-[0-9a-f]{16}$ && "$mode" =~ ^(observe|contain|cchia)$ &&
     "$name" == "br-$session-$mode" ]] || die "Role $ns/$name has the mode label but is not a session's"
   [[ -z "$hash" || ( "$mode" == contain && "$hash" =~ ^[a-z0-9]{1,63}$ ) ]] ||
     die "Role $ns/$name carries a template hash of another shape: $hash"
   [[ -z "$prior" || ( "$mode" == contain && "$prior" =~ $hpa_prior ) ]] ||
     die "Role $ns/$name carries a bladerunner.io/hpa-prior of another shape: $prior"
-done < <(k get roles --all-namespaces -l bladerunner.io/mode -o jsonpath='{range .items[*]}{.metadata.namespace}{"|"}{.metadata.name}{"|"}{.metadata.labels.bladerunner\.io/mode}{"|"}{.metadata.labels.bladerunner\.io/session}{"|"}{.metadata.annotations.bladerunner\.io/pod-template-hash}{"|"}{.metadata.annotations.bladerunner\.io/hpa-prior}{"\n"}{end}' | tr -d '\r')
+done <<<"$role_rows"
 # E5 and ADR-015 item 5: the observe and contain ClusterRoles of earlier deployments are gone (a
 # session's own Roles replaced them); a server-side apply never prunes them.
 k delete clusterrole bladerunner-session-observe --ignore-not-found

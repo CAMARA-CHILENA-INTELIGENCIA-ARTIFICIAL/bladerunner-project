@@ -263,7 +263,12 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   from then on. An ok to a contain order that names no scope is never read as granted
   (`scope_missing`). Revoke, the reaper and
   the emergency shutdown runbook delete the contain Role and binding, never the containment; the
-  runbook prints what each contain Role named before deleting it.
+  runbook prints what each contain Role named before deleting it, also one that a compromised process
+  asked for again while the runbook ran. A Role that came and went between two of its passes is not
+  seen: what it left shows only in the list of the containment in place, and only the audit log of
+  the API, which this repository does not configure, would tell it. The annotations of that Role are
+  the granter's word: the runbook shows them escaped, and `bladerunner-session-role` holds the uids
+  to their shape.
 - The form of the isolation is decided by the granter, which takes no data from the suspect
   (ADR-016 items 1 to 3). The wide form, which also covers every pod with the target's pod
   template hash so that a replacement is born isolated, needs a Deployment of one replica with no
@@ -676,6 +681,27 @@ and never decide, promote or execute.
   (`action_not_settled`, with its `stage`) and shown in `outcomes`. If its end or its verdict was
   never recorded it cannot be released by signature (`not_releasable`): abort the session, or let
   its deadline close it; `containment_active` lists what may be applied, and the runbook undoes it. That pod may be contained and nobody watches it: look at it by hand.
+- **The operator is told, and it changes nothing** (D41). Each action of rungs 1 and 2 that starts or
+  ends, each loss or doubt, the end of a release, a sensor left in the pod, detectors that fail and a
+  proposal that no signature can run are an `operator_notice` with what is left to do: to look at the
+  pod, before anything else. It never proposes a release for a loss or a doubt, which the suspect can
+  cause to get its network back. It is written after the fact it tells, or just before the
+  actuator, by the engine alone, with fixed codes; the names of other policies go in it as bounded,
+  quoted data, so that nobody in the namespace can write its text. A notice that fails is
+  `operator_notice_failed`, and the action goes on. Nothing in the engine, nor in any other process of
+  the deployment, waits for its log: every line, a library's or a traceback's too, goes to one bounded
+  queue that a thread of its own writes. A log that does not answer loses lines, as a suspect that
+  makes the engine say many can cause: `log_lines_dropped` in the engine's `status` counts them, the
+  next line written says how many, and the evidence says so for a notice (`not_logged`) while it has
+  room. A process that ends waits 2 s at most for its last lines. Limits: at most 256 a session are written (the
+  last one says so, and the status still shows the last one told); after 200 changes of what a
+  session's containments hold, doubts are not told any more, and a notice says so for each containment
+  (`doubts_not_told`); a loss is told the first time, and one that went and comes back is not: it stays
+  `lost` in `containment`; it reaches nobody outside the cluster (TASK-032), so an operator who
+  looks at neither the log nor the status knows nothing; `hunt status` and what `--request` says
+  come through the controller, and one that is compromised can hide them: the engine's log and the
+  sealed evidence do not depend on it. `sensor_left` is the controller's word, told once for each sensor and code, 16 at most.
+  A disk that takes no event closes the session, at a notice as at any other write.
 - **After a signed release rungs 1 and 2 need a signature in that session** (ADR-016, amendment of
   2026-12-20), one for each containment. A suspect that was released and attacks again is detected
   and proposed, and runs until a person signs. Only what was recorded after the release is proposed;
@@ -815,7 +841,8 @@ and never decide, promote or execute.
 - CCHIA's account reads the namespace only while a session lasts, through the session's own Role
   `br-<session>-cchia` (`get` and `list`, no Secrets, ConfigMaps or logs). The admission policies
   bound that Role, not who asks for it: with CCHIA on or off, a compromised granter can give `bladerunner-cchia` those
-  reads in any huntable namespace for up to 8 h, and ask for tokens of that account.
+  reads in any huntable namespace for up to 8 h, and ask for tokens of that account, which outlive
+  an emergency shutdown until the account is deleted (the runbook says how).
 - The sealed files are not CCHIA's own: a file that is not JSON, or that the redactor does not take
   (2 MiB, its own limit: an event's is 256 KiB), is withheld, and `engine-record.json` lists every original with its
   sha256. If that is the assessment, as in a namespace with very many pods, the pass records

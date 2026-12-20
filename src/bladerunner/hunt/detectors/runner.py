@@ -137,18 +137,20 @@ class DetectorRunner:
         pod_uid: str,
         labels: Mapping[str, str] | None,
         room: Callable[[], bool] = lambda: True,
+        failed: Callable[[str], None] = lambda code: None,
         after_release: Callable[[str], None] = lambda code: None,
     ) -> None:
         """``labels``: the pod's when its sensor was attached, or None if they are not known.
-        ``room``: whether the evidence has room for an answer that found nothing.
-        ``after_release``: told the code, once per release, when the sensor's cap on repeated uses
-        was reached in a released session (the place of an operator's notice)."""
+        ``room``: whether the evidence has room for an answer that found nothing. ``failed``: who
+        is told each code of a failure, once, after it is on the record. ``after_release``: told
+        the code, once per release, when the sensor's cap on repeated uses was reached in a
+        released session (the place of an operator's notice)."""
         self._after_release = after_release
         self._session, self._profile, self._propose = session, profile, propose
         scope = session.info.scope
         self._pod = TargetRef(**scope.model_dump(), uid=pod_uid)
         self._target = None if labels is None else Target(scope.namespace, labels)
-        self._room = room
+        self._room, self._tell_failed = room, failed
         self._binding = session.bind_detectors()
         session.record_detectors_target(self._binding, pod_uid, labels)
         self._reader = EvidenceReader(
@@ -245,6 +247,7 @@ class DetectorRunner:
         self._failures.add(code)
         logger.error("%s: the detectors failed: %s", self._id, code)
         self._record(self._session.record_detectors_failed, code)
+        self._tell_failed(code)
 
     def _no_room(self) -> None:
         """Not a failure: what was detected is in ``also_seen``, and a release gives room again."""

@@ -45,7 +45,8 @@
   - [x] Every action has a maximum time: one that hangs cannot keep a session
         open (K16, `tests/integration/test_hung_action_kind.py`), also when nobody answers
         (`test_an_action_state_is_aborted_at_its_deadline`, `tests/test_hunt_session.py`).
-  - [ ] In `observe`, both remain proposals.
+  - [ ] In `observe`, both remain proposals: `tests/test_observe_proposes_only.py`. On the cluster,
+        `tests/integration/test_observe_kind.py` (K15), not run yet.
   - [ ] Integration test on kind or k3d with Calico.
   - [ ] An ADR decides, before rung 2 is deployed, how isolation follows a contained pod that
         is replaced: a pod that gets itself evicted (for example by writing past its `emptyDir`
@@ -460,6 +461,9 @@
 - **Description:** immediate notice to the operator when rungs 1–2 are
   applied by policy, and a post-incident review record for every session
   that reaches rung 2 or higher.
+- **Done in TASK-016:** the notice in the cluster (`operator_notice`: the engine's log, the evidence
+  and `hunt status`), and the record of one that failed. What is missing is the channel outside the
+  cluster: `Operations(notice=...)` is its hook for actions, and `PolicyEngine(on_lost=...)` for losses.
 - **Acceptance criteria:**
   - [ ] Notice sent on every automatic rung 1–2 action; a failed notice is
         recorded as evidence.

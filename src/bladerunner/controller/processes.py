@@ -17,7 +17,8 @@ Each process has its own entry module, so the static checks can tell who builds 
 Each main takes ``--config <file>`` and nothing from the environment but the API server's
 address, which Kubernetes sets for every pod. Anything missing or malformed (config, key, signer
 config, policy, ServiceAccount files) prints why and exits 2 with nothing served: fail closed.
-The running process stops on SIGTERM or SIGINT.
+The running process stops on SIGTERM or SIGINT. Its log is the one of ``bladerunner.log_lines``:
+nothing that a process does waits for it, nor does its end.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from typing import Any, Protocol, TypeVar
 from bladerunner.controller.server import ControlServer, allow_uids, unix_listener
 from bladerunner.controller.wire import Handler
 from bladerunner.k8s.client import DEFAULT_TIMEOUT_S, ApiConfig, KubeClient
+from bladerunner.log_lines import installed
 
 # The engine's and the resolver's sockets are shared between the two containers of the
 # controller pod through its fsGroup; each answers only the other container's uid.
@@ -138,8 +140,9 @@ def _main(
     parser = argparse.ArgumentParser(prog=prog)
     parser.add_argument("--config", required=True, type=Path)
     args = parser.parse_args(argv)
-    try:
-        runtime = build(load(args.config))
-    except Exception as exc:  # noqa: BLE001 - anything at startup is a refusal to start
-        return _refuse(exc)
-    return run(runtime)
+    with installed():  # before anything of the process runs
+        try:
+            runtime = build(load(args.config))
+        except Exception as exc:  # noqa: BLE001 - anything at startup is a refusal to start
+            return _refuse(exc)
+        return run(runtime)

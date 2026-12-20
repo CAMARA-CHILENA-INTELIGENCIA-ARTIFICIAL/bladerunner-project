@@ -181,6 +181,7 @@ from bladerunner.policy.models import (
     Proposal,
     Rung,
 )
+from bladerunner.policy.notices import _Notices
 from bladerunner.policy.release_turn import Releaser, _ReleaseTurn
 from bladerunner.policy.remote import (
     CANCEL_TIMEOUT_S,
@@ -715,6 +716,7 @@ class _Entry:
     verifying: bool = False  # a verify is in progress
     verified: bool = False  # set once ``containment_verified`` is recorded
     isolation: OrderIsolation | None = None  # the form its order carried
+    check: ContainmentCheck | None = None  # what the checker last answered to a verify
 
 
 def _scope_failure(proposal: Proposal, view: EngineView, policy: Policy) -> str | None:
@@ -954,7 +956,7 @@ class CancelSender:
             thread.join(self._timeout_s + 1)
 
 
-class PolicyEngine(_ReleaseTurn):
+class PolicyEngine(_ReleaseTurn, _Notices):
     """The deterministic policy engine of one hunt session: the only caller of an actuator.
 
     ``actuators`` holds one actuator per action, each on the rung of its action; they are given
@@ -1672,7 +1674,7 @@ class PolicyEngine(_ReleaseTurn):
             return self._unverified(session, binding, entry, decision, None)
         try:
             question = self._question(session, binding, entry, decision.decision_id)
-            check = self._ask(question, entry)
+            check = entry.check = self._ask(question, entry)
             if check.isolation.state == ANSWER_UNVERIFIED:
                 return self._unverified(session, binding, entry, decision, check)
             held = check.isolation.state == ANSWER_HELD
@@ -1829,10 +1831,14 @@ class PolicyEngine(_ReleaseTurn):
         if session.engine_stopped() or not self._undisturbed(watch):
             return
         losses = watch.losses(check)
+        if watch.silent_anew:  # an earlier containment used all the room
+            watch.silent_anew = False
+            self._notify_silence(watch.isolation.decision_id, doubts)
         for loss in losses:
             self._tell(session, binding, watch, loss, check)
         says: dict[str, object] | None = None
         changed = watch.changed(check, losses)
+        silent = changed and watch.last_change
         flux = watch.flux(check, self._clock.monotonic(), self._policy.gitops_reverify)
         if changed or flux is not None:
             suspension = check.suspension
@@ -1843,7 +1849,7 @@ class PolicyEngine(_ReleaseTurn):
                 "lost": watch.lost,
                 **_found(check),
             }
-            if changed and watch.last_change:
+            if silent:
                 says["last_change"] = True
             if flux is not None:
                 says["gitops"] = flux
@@ -1857,6 +1863,14 @@ class PolicyEngine(_ReleaseTurn):
                 suspension_of=None if watch.suspension is None else watch.suspension.decision_id,
             )
             watch.doubted = doubts
+            if changed:
+                codes, told = watch.doubt_codes(check), watch.doubts_told
+                came = {part: code for part, code in codes.items() if told.get(part) != code}
+                watch.doubts_told = codes
+                if came:
+                    self._notify_doubt(watch.isolation.decision_id, came, check)
+            if silent:
+                self._notify_silence(watch.isolation.decision_id, doubts)
         if flux is not None:
             watch.flux_said()
         if losses or changed:
@@ -1882,6 +1896,7 @@ class PolicyEngine(_ReleaseTurn):
             found=_found(check),
         )
         watch.wrote(loss)
+        self._notify_loss(loss, check)
         if self._on_lost is None:
             return
         try:

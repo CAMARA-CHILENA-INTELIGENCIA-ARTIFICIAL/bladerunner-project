@@ -121,6 +121,7 @@ from bladerunner.hunt.session import (
     SessionBusy,
     SessionInfo,
 )
+from bladerunner.log_lines import LINES
 from bladerunner.policy.capability import OrderTarget
 from bladerunner.policy.engine import (
     CONTAIN_GRANT_UNKNOWN,
@@ -683,6 +684,9 @@ class EngineSessions:
         # Within the bound it is written from the headroom, like a transition: the declaration
         # that the sensor's data stopped must be recorded even once the quota is spent.
         citation = session.record_unavailable(sensor, reason, status=status)
+        engine = self.engine(session_id)
+        if engine is not None:
+            engine.notify_sensor(sensor, reason)
         with self._lock:
             known = self._sensor_statuses.setdefault(session_id, {})
             if self._headroom_left(session_id, sensor):
@@ -1170,6 +1174,7 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
             "orphans": orphans,
             "orphans_total": total,
             "cchia": "on" if sessions.assessed else "off",  # off: no session is assessed (ADR-017)
+            "log_lines_dropped": LINES.dropped,  # since the engine started: the log was too slow
         }
 
     def sensor_status(args: Mapping[str, object]) -> object:

@@ -808,16 +808,16 @@ def test_an_execute_that_does_not_execute_says_why(make: Make) -> None:
     assert it.suspended == 1
 
 
-def test_without_the_contain_grant_a_signature_is_the_way_and_its_answer_says_it(
-    make: Make,
-) -> None:
+def test_without_the_contain_grant_a_signature_contains_nothing_either(make: Make) -> None:
+    """It is taken, and the outcome says why nothing ran: the notice never asks for it."""
     it = make(granted=lambda action: (False, "no"))
     it.detected()
     it.promote()
     it.turn()
     assert it.status()["automatic"] == "contain_not_granted"
     assert [e["reason"] for e in it.events("automatic_over")] == ["contain_not_granted"]
-    assert _approve(it)["executing"] is True  # it is tried, and the outcome says how it went
+    assert _approve(it)["executing"] is True
+    assert it.suspended == 0
 
 
 def test_who_signs_a_promotion_sees_what_it_would_contain(make: Make) -> None:

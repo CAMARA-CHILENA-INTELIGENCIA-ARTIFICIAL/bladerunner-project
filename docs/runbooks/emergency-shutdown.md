@@ -21,10 +21,18 @@ What it does, in order:
    session's own Role (`br-hs-<16 hex>-observe`, `-contain` or `-cchia`) counts as a session
    role. It then deletes every session Role (a Role of one of those three names, which the
    `bladerunner-session-role` admission policy reserves to the granter), in every namespace. It deletes until none is left. The bindings go first: a pod
-   that never terminates (a lost node) does not keep them. Before deleting anything it prints,
+   that never terminates (a lost node) does not keep them. Before each pass deletes it prints,
    read only, what each contain Role names (its annotations: the target pod and its uid, the
-   ReplicaSet, the Deployment, the HPA and the isolation policy): once the controller is gone,
-   with its evidence, the contain Role is the last place that names them.
+   ReplicaSet, the Deployment, the HPA and the isolation policy, between quotes and escaped, as
+   data that a compromised granter may have written): once the controller is gone,
+   with its evidence, the contain Role is the last place that names them. A compromised process
+   that still runs may ask for contain again meanwhile, on other objects: that Role is read and
+   deleted too, and named at the end. A contain Role whose annotations could not be read is
+   deleted all the same, named at the end, and the run is not complete. One that comes and goes
+   between two passes is not seen, so look also at everything that step 5 lists. Only the audit log of the API
+   would close that: the writes of Bladerunner's ServiceAccounts say which object each one
+   touched and when (level `Metadata`; `Request` for the annotations of a Role). This repository
+   does not configure it. If the cluster has one, kept outside the cluster, read it.
 4. Waits at most 90 seconds for the three pods to be gone, reports any pod still there (still
    `Terminating`), and deletes the session bindings again, in case a process that was still
    running put one back.
@@ -38,8 +46,17 @@ What it does, in order:
    network policies; for `bladerunner-cchia`, which no pod runs as and which holds nothing without
    a session: also `list pods` and `list roles`), and
    lists the containment left in place, read only, each item with the command that undoes it:
-   what the contain Roles named (printed again from step 3), the isolation policies, the pods
-   with the quarantine label, the paused Deployments and the pinned HPAs. It reports the result.
+   what every contain Role it deleted named (printed again), the pods that a stopper
+   (`br-stop-*`) was put in, the paused Deployments, the pinned HPAs, the pods with the quarantine
+   label and the isolation policies. It reports the result.
+
+What the cluster answers is data: text that a tenant may have written (a Flux `targetNamespace`, an
+annotation, an error) is read or shown escaped, and whatever has not the shape of a Kubernetes name
+goes to no command. It is named, and the run ends NOT complete: look at it by hand.
+
+What it could not check is never clean: a step that kubectl did not answer says so, the rest goes
+on, and the run ends NOT complete. Run it again once the API answers; running it twice does no
+harm.
 
 What it does **not** do:
 
@@ -68,27 +85,81 @@ BR_NS="${BR_NS:-bladerunner-system}"
 failed=0
 session_namespaces=""
 contained=""  # what the contain grants named (step 3), printed again at step 5
-flux_kustomize="$(kubectl api-resources --api-group=kustomize.toolkit.fluxcd.io -o name 2>/dev/null || true)"
-if [[ -n "$flux_kustomize" ]]; then
+# What the cluster answers may have been written by what is compromised, or by the agent's own
+# tenant. Text that the API does not hold to a shape is read escaped, between quotes (%+q): raw, a
+# newline in it would forge a row of the list. A terminal obeys escape codes, so whatever is shown
+# goes through `printable`. And only what has the shape of a Kubernetes name goes to a command.
+printable() { LC_ALL=C tr -c '\t\n -~' '?'; }
+kube_name='^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+named() {  # names that a command is about to take
+  local name
+  for name in "$@"; do
+    [[ "$name" =~ $kube_name ]] && continue
+    echo "not a Kubernetes name, so no command has it; look at it by hand: $(printable <<<"$*")" >&2
+    failed=1
+    return 1
+  done
+}
+# What is listed, then the kubectl arguments: its answer. If kubectl fails it prints nothing, says
+# why on stderr and fails, so a failed list is never read as an empty one.
+read_list() {
+  local what="$1" out err why="" status=0
+  shift
+  err="$(mktemp 2>/dev/null)" || err=""  # with no room for a file, the list matters more
+  out="$(kubectl "$@" 2>"${err:-/dev/null}")" || status=1
+  if [[ -n "$err" ]]; then
+    why="$(tr '\n' ' ' <"$err" | printable)" || true
+    rm -f "$err"
+  fi
+  if [[ "$status" -ne 0 ]]; then
+    echo "could not list the $what: ${why:-"kubectl's error was not kept"}" >&2
+    return 1
+  fi
+  printf '%s\n' "$out" | printable
+}
+# The kubectl arguments of a change. What kubectl says is shown, escaped: its errors have names of
+# the cluster, and the words of whatever webhook answered.
+run_kubectl() {
+  local said status=0
+  said="$(kubectl "$@" 2>&1)" || status=1
+  if [[ -n "$said" && "$status" -eq 0 ]]; then
+    printable <<<"$said"
+  elif [[ -n "$said" ]]; then
+    printable <<<"$said" >&2
+  fi
+  return "$status"
+}
+# Suspends each Flux object of a list that deploys Bladerunner: it is in its namespace, targets
+# it, or holds something of it.
+suspend_flux() {  # the type; a row is: <namespace> "<name>" "<target namespace>" "<inventory id>"...
+  local ns name target inventory
   while read -r ns name target inventory; do
     [[ -n "$ns" ]] || continue
-    if [[ "$ns" == "$BR_NS" || "$target" == "$BR_NS" || " $inventory " == *"${BR_NS}_"* ]]; then
-      kubectl -n "$ns" patch kustomizations.kustomize.toolkit.fluxcd.io "$name" \
-        --type=merge -p '{"spec":{"suspend":true}}' || failed=1
+    if [[ "$ns" == "$BR_NS" || "$target" == "\"$BR_NS\"" || " $inventory" == *" \"${BR_NS}_"* ]]; then
+      name="${name#\"}"
+      name="${name%\"}"
+      named "$ns" "$name" || continue
+      run_kubectl -n "$ns" patch "$1" "$name" --type=merge -p '{"spec":{"suspend":true}}' || failed=1
     fi
-  done < <(kubectl get kustomizations.kustomize.toolkit.fluxcd.io --all-namespaces \
-    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.spec.targetNamespace}{" - "}{.status.inventory.entries[*].id}{"\n"}{end}' || true)
+  done
+}
+flux_row='{{range .items}}{{.metadata.namespace}} {{printf "%+q" .metadata.name}}'
+flux_row="$flux_row"'{{with .spec}}{{with .targetNamespace}} {{printf "%+q" .}}{{else}} ""{{end}}{{else}} ""{{end}}'
+flux_kustomize="$(read_list "Flux Kustomization type" get crd \
+  kustomizations.kustomize.toolkit.fluxcd.io --ignore-not-found -o name)" || failed=1
+if [[ -n "$flux_kustomize" ]]; then
+  flux_objects="$(read_list "Flux Kustomizations" \
+    get kustomizations.kustomize.toolkit.fluxcd.io --all-namespaces \
+    -o go-template="$flux_row"'{{with .status}}{{with .inventory}}{{range .entries}} {{printf "%+q" .id}}{{end}}{{end}}{{end}}{{"\n"}}{{end}}')" || failed=1
+  suspend_flux kustomizations.kustomize.toolkit.fluxcd.io <<<"$flux_objects"
 fi
-flux_helm="$(kubectl api-resources --api-group=helm.toolkit.fluxcd.io -o name 2>/dev/null || true)"
+flux_helm="$(read_list "Flux HelmRelease type" get crd \
+  helmreleases.helm.toolkit.fluxcd.io --ignore-not-found -o name)" || failed=1
 if [[ -n "$flux_helm" ]]; then
-  while read -r ns name target; do
-    [[ -n "$ns" ]] || continue
-    if [[ "$ns" == "$BR_NS" || "$target" == "$BR_NS" ]]; then
-      kubectl -n "$ns" patch helmreleases.helm.toolkit.fluxcd.io "$name" \
-        --type=merge -p '{"spec":{"suspend":true}}' || failed=1
-    fi
-  done < <(kubectl get helmreleases.helm.toolkit.fluxcd.io --all-namespaces \
-    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.spec.targetNamespace}{"\n"}{end}' || true)
+  flux_objects="$(read_list "Flux HelmReleases" \
+    get helmreleases.helm.toolkit.fluxcd.io --all-namespaces \
+    -o go-template="$flux_row"'{{"\n"}}{{end}}')" || failed=1
+  suspend_flux helmreleases.helm.toolkit.fluxcd.io <<<"$flux_objects"
 fi
 ```
 <!-- runbook:end -->
@@ -100,7 +171,7 @@ It does not wait here: the bindings go first (step 3), and step 4 waits.
 <!-- runbook:begin -->
 ```bash
 for deploy in bladerunner-controller bladerunner-granter bladerunner-actuator; do
-  kubectl -n "$BR_NS" scale deployment "$deploy" --replicas=0 || failed=1
+  run_kubectl -n "$BR_NS" scale deployment "$deploy" --replicas=0 || failed=1
 done
 ```
 <!-- runbook:end -->
@@ -112,59 +183,110 @@ done
 # A session Role is named br-hs-<16 hex>-observe, -contain or -cchia exactly: anything else is
 # someone else's.
 session_role='^br-hs-[0-9a-f]{16}-(observe|contain|cchia)$'
+# The API takes almost any text as the name of a Role or a binding, spaces, newlines and a leading
+# dash included: they are read escaped, between quotes, and only a plain one goes to a command.
+plain_name='^[A-Za-z0-9][A-Za-z0-9._:-]*$'
+name_and_ref='^([^ "]+ )?"(.*)" "(.*)"( deleting)?$'
+role_line='^([^ ]+) "(.*)"( deleting)?$'
+deleting='{{if .metadata.deletionTimestamp}} deleting{{end}}{{"\n"}}{{end}}'
 # Print each session object as "<kind> <namespace> <name>", bindings first, and change nothing:
 # a RoleBinding whose roleRef is a session role, a ClusterRoleBinding whose roleRef is a
-# bladerunner-session-* ClusterRole, and a session Role. Step 5 runs it again, read only. Each
-# list is read whole first: if any kubectl call fails, it prints nothing and fails, so a failed
-# list is never read as an empty one.
+# bladerunner-session-* ClusterRole, and a session Role. " deleting" follows one that is deleted
+# and held by a finalizer, and "odd" comes first for one whose name is not plain. Step 5 runs it
+# again, read only. Each list is read whole first: if any kubectl call fails, it prints nothing
+# and fails.
 session_objects() {
-  local ns name role rbs crbs roles
-  rbs="$(kubectl get rolebindings --all-namespaces \
-    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.roleRef.name}{"\n"}{end}')" || return 1
-  crbs="$(kubectl get clusterrolebindings \
-    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.roleRef.name}{"\n"}{end}')" || return 1
-  roles="$(kubectl get roles --all-namespaces \
-    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')" || return 1
-  while read -r ns name role; do
-    [[ -n "$ns" ]] || continue
-    if [[ "$role" == bladerunner-session-* || "$role" =~ $session_role ]]; then
-      echo "rolebinding $ns $name"
+  local line rbs crbs roles
+  rbs="$(read_list "RoleBindings" get rolebindings --all-namespaces -o go-template='{{range .items}}{{.metadata.namespace}} {{printf "%+q %+q" .metadata.name .roleRef.name}}'"$deleting")" || return 1
+  crbs="$(read_list "ClusterRoleBindings" get clusterrolebindings -o go-template='{{range .items}}{{printf "%+q %+q" .metadata.name .roleRef.name}}'"$deleting")" || return 1
+  roles="$(read_list "Roles" get roles --all-namespaces -o go-template='{{range .items}}{{.metadata.namespace}} {{printf "%+q" .metadata.name}}'"$deleting")" || return 1
+  while read -r line; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" =~ $name_and_ref ]] || not_read || return 1
+    if [[ "${BASH_REMATCH[3]}" == bladerunner-session-* || "${BASH_REMATCH[3]}" =~ $session_role ]]; then
+      [[ "$line" =~ $name_and_ref ]]
+      session_object rolebinding "${BASH_REMATCH[1]% }" "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}"
     fi
   done <<<"$rbs"
-  while read -r name role; do
-    [[ -n "$name" ]] || continue
-    case "$role" in
-      bladerunner-session-*) echo "clusterrolebinding - $name" ;;
-    esac
+  while read -r line; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" =~ $name_and_ref ]] || not_read || return 1
+    [[ "${BASH_REMATCH[3]}" == bladerunner-session-* ]] || continue
+    session_object clusterrolebinding - "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}"
   done <<<"$crbs"
-  while read -r ns name; do
-    [[ -n "$ns" ]] || continue
-    if [[ "$name" =~ $session_role ]]; then
-      echo "role $ns $name"
-    fi
+  while read -r line; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" =~ $role_line ]] || not_read || return 1
+    [[ "${BASH_REMATCH[2]}" =~ $session_role ]] || continue
+    [[ "$line" =~ $role_line ]]
+    session_object role "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
   done <<<"$roles"
 }
+not_read() {
+  echo "kubectl's list is not in the form that was asked for" >&2
+  return 1
+}
+session_object() {  # kind, namespace, name, " deleting" or nothing
+  if [[ "$3" =~ $plain_name && ( "$2" == - || "$2" =~ $kube_name ) ]]; then
+    echo "$1 $2 $3$4"
+  else
+    echo "odd $1 in $2, named \"$3\""
+  fi
+}
+# Read only, before each pass deletes: what each contain Role names. Once the controller and its
+# evidence are gone, the contain Role is the last place that names the objects a contain grant
+# touched, and one that a process still running asked for again may name others. Step 5 prints
+# them all again with the containment left in place. A value is escaped and cut at 253
+# characters: no admission policy has checked the one of an older deployment.
+contain_format='{{range .items}}{{.metadata.namespace}} {{printf "%+q" .metadata.name}}{{with .metadata.annotations}}'
+for field in pod:target-pod pod-uid:target-pod-uid replicaset:owner-replicaset \
+  deployment:owner-deployment hpa:hpa isolation-policy:isolation-policy; do
+  contain_format="$contain_format ${field%%:*}={{with index . \"bladerunner.io/${field#*:}\"}}{{printf \"%+.253q\" .}}{{end}}"
+done
+contain_format="$contain_format"'{{end}}{{"\n"}}{{end}}'
+note_contain_grants() {  # the session objects of this pass
+  local grants="" ns name named line kind rest
+  if ! grants="$(read_list "contain Roles with what they name" get roles --all-namespaces -o go-template="$contain_format")"; then
+    failed=1
+  fi
+  while read -r ns name named; do
+    [[ "$name" =~ ^\"(br-hs-[0-9a-f]{16}-contain)\"$ ]] || continue
+    line="contain grant ${BASH_REMATCH[1]} in $ns: $named"$'\n'
+    [[ "$contained" != *"$line"* ]] || continue
+    contained="$contained$line"
+    printf '%s' "$line"
+  done <<<"$grants"
+  while read -r kind ns name rest; do
+    [[ "$kind" == role && "$name" == *-contain ]] || continue
+    [[ "$contained" != *"contain grant $name in $ns: "* ]] || continue
+    line="contain grant $name in $ns: what it named could not be read"$'\n'
+    contained="$contained$line"
+    printf '%s' "$line" >&2
+    failed=1
+  done <<<"$1"
+}
 delete_session_bindings() {
-  local pass found kind ns name objects
+  local pass found kind ns name state objects uids
   for pass in 1 2 3 4 5; do
     found=0
     if ! objects="$(session_objects)"; then
-      echo "could not list the session RoleBindings and Roles (pass $pass)" >&2
+      echo "the session RoleBindings and Roles are not known (pass $pass)" >&2
       return 1
     fi
-    while read -r kind ns name; do
+    note_contain_grants "$objects"  # after the list: every Role it deletes was there to be read
+    while read -r kind ns name state; do
       [[ -n "$kind" ]] || continue
       found=$((found + 1))
       case "$kind" in
         rolebinding)
           [[ " $session_namespaces " == *" $ns "* ]] || session_namespaces="$session_namespaces $ns"
-          kubectl -n "$ns" delete rolebinding "$name" --ignore-not-found --wait=false || true
+          run_kubectl -n "$ns" delete rolebinding "$name" --ignore-not-found --wait=false || true
           ;;
         clusterrolebinding)
-          kubectl delete clusterrolebinding "$name" --ignore-not-found --wait=false || true
+          run_kubectl delete clusterrolebinding "$name" --ignore-not-found --wait=false || true
           ;;
         role)
-          kubectl -n "$ns" delete role "$name" --ignore-not-found --wait=false || true
+          run_kubectl -n "$ns" delete role "$name" --ignore-not-found --wait=false || true
           ;;
       esac
     done <<<"$objects"
@@ -173,26 +295,25 @@ delete_session_bindings() {
       return 0
     fi
   done
-  echo "session RoleBindings keep coming back: find what creates them" >&2
+  echo "session RoleBindings or Roles are still there after $pass passes:" >&2
+  while read -r kind ns name state; do
+    if [[ "$kind" == odd ]]; then
+      echo "  $ns $name $state: not a plain name, so delete it by hand" >&2
+    elif [[ "$state" == deleting ]]; then
+      # A contain Role of an older deployment may have a uid that the admission policy refuses, or
+      # none: it would refuse this change too, so the same command leaves one that it takes.
+      uids=""
+      if [[ "$kind" == role && "$name" == *-contain ]]; then
+        uids=',"annotations":{"bladerunner.io/target-pod-uid":"0","bladerunner.io/owner-replicaset-uid":null,"bladerunner.io/owner-deployment-uid":null,"bladerunner.io/hpa-uid":null}'
+      fi
+      echo "  $kind $name in $ns is deleted, but a finalizer holds it and its right; to let it go: kubectl -n $ns patch $kind $name --type=merge -p '{\"metadata\":{\"finalizers\":null$uids}}' --as=system:serviceaccount:$BR_NS:bladerunner-granter --as-group=system:masters" >&2
+      echo "    if an admission policy still refuses it: kubectl delete validatingadmissionpolicybinding bladerunner-session-$kind, the command again, and then apply the manifests of Bladerunner again" >&2
+    else
+      echo "  $kind $name in $ns: kubectl could not delete it (its error is above), or it keeps coming back: find what creates it" >&2
+    fi
+  done <<<"$objects"
   return 1
 }
-# Read only, before anything is deleted: what each contain Role names. Once the controller and
-# its evidence are gone, the contain Role is the last place that names the objects a contain
-# grant touched; step 5 prints this again with the containment left in place.
-br_annotation='{.metadata.annotations.bladerunner\.io'  # the contain Role's annotations
-contain_format="{range .items[*]}{.metadata.namespace}{\" \"}{.metadata.name}\
-{\" pod=\"}$br_annotation/target-pod}{\" pod-uid=\"}$br_annotation/target-pod-uid}\
-{\" replicaset=\"}$br_annotation/owner-replicaset}{\" deployment=\"}$br_annotation/owner-deployment}\
-{\" hpa=\"}$br_annotation/hpa}{\" isolation-policy=\"}$br_annotation/isolation-policy}{\"\\n\"}{end}"
-if grants="$(kubectl get roles --all-namespaces -o jsonpath="$contain_format")"; then
-  while read -r ns name named; do
-    [[ -n "$ns" && "$name" =~ ^br-hs-[0-9a-f]{16}-contain$ ]] || continue
-    contained="${contained}contain grant $name in $ns: $named"$'\n'
-  done <<<"$grants"
-  printf '%s' "$contained"
-else
-  echo "could not list the contain Roles: what they named is not printed" >&2
-fi
 delete_session_bindings || echo "deleted again after the wait (step 4)" >&2
 ```
 <!-- runbook:end -->
@@ -207,9 +328,12 @@ until the pod object is gone, so delete it by hand once the node is known to be 
 <!-- runbook:begin -->
 ```bash
 br_pods='app.kubernetes.io/part-of=bladerunner'  # the pods of the three Deployments
+# The wait is not a check, whatever it answers: the list after it is.
 kubectl -n "$BR_NS" wait --for=delete pod -l "$br_pods" --timeout=90s >/dev/null 2>&1 || true
-stuck="$(kubectl -n "$BR_NS" get pods -l "$br_pods" -o name 2>/dev/null || true)"
-if [[ -n "$stuck" ]]; then
+if ! stuck="$(read_list "pods of Bladerunner" -n "$BR_NS" get pods -l "$br_pods" -o name)"; then
+  echo "nobody knows whether a process of Bladerunner still runs, with its token" >&2
+  failed=1
+elif [[ -n "$stuck" ]]; then
   echo "still terminating after 90 s: $stuck" >&2
   failed=1
 fi
@@ -226,19 +350,22 @@ without a resource name, so this list is the check that counts for it. The `can-
 mark the run failed if another session right is still there, in any namespace. Then the
 containment left in place is listed, read only, each item with the command that undoes it: it is
 containment, not a right, and stays (see [What stays in place](#what-stays-in-place)). First what
-the contain Roles named (step 3), then the isolation policies, the pods with the quarantine
-label, the paused Deployments and the HPAs pinned in both directions. A Deployment may be paused,
-or an HPA pinned, by someone else: compare them with what the contain Roles named. A listing that
-fails is named with kubectl's error (a cluster without Calico has no isolation policy to list);
-it is information and does not fail the run. The last lines say whether the shutdown is
-complete.
+the contain Roles named (step 3), then each item in the order to undo it: the pods with a stopper,
+whose agent may be stopped with no label or pin left to tell it, the paused Deployments, the HPAs
+pinned in both directions, the pods with the quarantine label, and the isolation policies. The
+last two open the network, so the agent has to be resumed before them. An isolation policy that a
+contain Role named and is not there is said too: it was never made, or somebody deleted it. A
+Deployment may be paused, or an HPA pinned, by someone else: compare them with what the contain
+Roles named. A listing that fails is named with kubectl's error, and the run is not complete (a
+cluster that says it has no Calico has no isolation policy to list, and that is an answer). The
+last lines say whether the shutdown is complete.
 
 <!-- runbook:begin -->
 ```bash
 for sa in bladerunner-controller bladerunner-actuator bladerunner-granter bladerunner-cchia; do
   for ns in $session_namespaces; do
     echo "--- $sa in $ns"
-    kubectl auth can-i --list -n "$ns" --as="system:serviceaccount:${BR_NS}:${sa}" || true
+    read_list "rights of $sa in $ns" auth can-i --list -n "$ns" --as="system:serviceaccount:${BR_NS}:${sa}" || failed=1
   done
 done
 still=0
@@ -250,12 +377,13 @@ elif [[ -n "$left" ]]; then
   echo "$left" >&2
   still=1
 fi
-if ! namespaces="$(kubectl get namespaces -o jsonpath='{.items[*].metadata.name}')"; then
-  echo "could not list the namespaces: no right was checked" >&2
+if ! namespaces="$(read_list "namespaces" get namespaces -o jsonpath='{.items[*].metadata.name}')"; then
+  echo "no right was checked in any namespace" >&2
   namespaces=""
   still=1
 fi
 for ns in $namespaces; do
+  named "$ns" || continue
   for sa in bladerunner-controller bladerunner-actuator bladerunner-granter bladerunner-cchia; do
     as="system:serviceaccount:${BR_NS}:${sa}"
     rights=("get pods --subresource=log" "patch pods --subresource=ephemeralcontainers" \
@@ -270,7 +398,7 @@ for ns in $namespaces; do
     for right in "${rights[@]}"; do
       read -r -a words <<<"$right"
       # can-i exits 1 on "no": only a clean "no" passes; "yes", an error or nothing fails.
-      answer="$(kubectl auth can-i "${words[@]}" -n "$ns" --as="$as" 2>/dev/null)" || true
+      answer="$(kubectl auth can-i "${words[@]}" -n "$ns" --as="$as" 2>/dev/null | printable)" || true
       if [[ "$answer" == "yes" ]]; then
         echo "$sa may still $right in $ns" >&2
         still=1
@@ -287,51 +415,75 @@ else
   failed=1
 fi
 # Containment left in place, read only: never deleted or changed here (ADR-015 item 7). Each item
-# is printed with the command a person runs to undo it, once they decide the agent may run again.
-in_place() {  # what is listed, then the kubectl arguments: its lines, or kubectl's error
-  local what="$1" out err
-  shift
-  err="$(mktemp)"
-  if out="$(kubectl "$@" 2>"$err")"; then
-    rm -f "$err"
-    printf '%s\n' "$out"
-    return 0
-  fi
-  echo "could not list the $what: $(tr '\n' ' ' <"$err")" >&2
-  rm -f "$err"
-  return 1
-}
+# is printed with the command a person runs to undo it, once they decide the agent may run again,
+# in the order to undo it: the processes first, the network last.
 if [[ -n "$contained" ]]; then
-  echo "the contain grants deleted in step 3 named:"
+  echo "the contain grants deleted named:"
   printf '%s' "$contained"
 fi
-if isolations="$(in_place "isolation policies" get networkpolicies.crd.projectcalico.org \
-  --all-namespaces -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')"; then
-  while read -r ns name; do
-    [[ -n "$ns" && "$name" =~ ^br-hs-[0-9a-f]{16}-isolate$ ]] || continue
-    echo "left in place: isolation policy $name in $ns; to undo: kubectl -n $ns delete networkpolicies.crd.projectcalico.org $name"
-  done <<<"$isolations"
+echo "what is left in place, in the order to undo it:"
+if stoppers="$(read_list "pods with a stopper" get pods --all-namespaces \
+  -o go-template='{{range .items}}{{$pod := .metadata}}{{range .spec.ephemeralContainers}}{{$pod.namespace}} {{$pod.name}} {{.name}}{{"\n"}}{{end}}{{end}}')"; then
+  while read -r ns name container; do
+    [[ "$container" == br-stop-* ]] || continue
+    named "$ns" "$name" "$container" || continue
+    echo "left in place: stopper $container in pod $name in $ns; the agent may be stopped: resume it before anything else here (\"Processes left stopped\", below)"
+  done <<<"$stoppers"
+else
+  failed=1
 fi
-if quarantined="$(in_place "quarantined pods" get pods --all-namespaces -l bladerunner.io/quarantine \
-  -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.metadata.labels.bladerunner\.io/quarantine}{"\n"}{end}')"; then
-  while read -r ns name session; do
-    [[ -n "$ns" ]] || continue
-    echo "left in place: quarantined pod $name in $ns (session $session); to undo: kubectl -n $ns label pod $name bladerunner.io/quarantine- --as=bladerunner-release --as-group=system:masters"
-  done <<<"$quarantined"
-fi
-if paused="$(in_place "paused Deployments" get deployments.apps --all-namespaces \
+if paused="$(read_list "paused Deployments" get deployments.apps --all-namespaces \
   -o jsonpath='{range .items[?(@.spec.paused==true)]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')"; then
   while read -r ns name; do
     [[ -n "$ns" ]] || continue
+    named "$ns" "$name" || continue
     echo "left in place: paused Deployment $name in $ns; to undo: kubectl -n $ns rollout resume deployment $name"
   done <<<"$paused"
+else
+  failed=1
 fi
-if pinned="$(in_place "pinned HPAs" get horizontalpodautoscalers.autoscaling --all-namespaces \
+if pinned="$(read_list "pinned HPAs" get horizontalpodautoscalers.autoscaling --all-namespaces \
   -o jsonpath='{range .items[?(@.spec.behavior.scaleDown.selectPolicy=="Disabled")]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')"; then
   while read -r ns name; do
     [[ -n "$ns" ]] || continue
+    named "$ns" "$name" || continue
     echo "left in place: pinned HPA $name in $ns; to undo: kubectl -n $ns patch horizontalpodautoscalers.autoscaling $name --type=merge -p '{\"spec\":{\"behavior\":{\"scaleUp\":{\"selectPolicy\":\"Max\"},\"scaleDown\":{\"selectPolicy\":\"Max\"}}}}'"
   done <<<"$pinned"
+else
+  failed=1
+fi
+if quarantined="$(read_list "quarantined pods" get pods --all-namespaces -l bladerunner.io/quarantine \
+  -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.metadata.labels.bladerunner\.io/quarantine}{"\n"}{end}')"; then
+  while read -r ns name session; do
+    [[ -n "$ns" ]] || continue
+    named "$ns" "$name" || continue
+    echo "left in place: quarantined pod $name in $ns (session $session); to undo, which opens its network: kubectl -n $ns label pod $name bladerunner.io/quarantine- --as=bladerunner-release --as-group=system:masters"
+  done <<<"$quarantined"
+else
+  failed=1
+fi
+isolations=""
+if ! calico="$(read_list "Calico network policy type" get crd networkpolicies.crd.projectcalico.org --ignore-not-found -o name)"; then
+  failed=1
+elif [[ -z "$calico" ]]; then
+  echo "no Calico in this cluster: no isolation policy"
+elif ! isolations="$(read_list "isolation policies" get networkpolicies.crd.projectcalico.org \
+  --all-namespaces -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')"; then
+  failed=1
+else
+  while read -r ns name; do
+    [[ -n "$ns" && "$name" =~ ^br-hs-[0-9a-f]{16}-isolate$ ]] || continue
+    named "$ns" || continue
+    echo "left in place: isolation policy $name in $ns; to undo, the last of all: kubectl -n $ns delete networkpolicies.crd.projectcalico.org $name"
+  done <<<"$isolations"
+  # "contain grant <name> in <namespace>: ..."
+  while read -r _ _ name _ ns _; do
+    [[ -n "$ns" ]] || continue
+    isolation="${name%-contain}-isolate"
+    ns="${ns%:}"
+    [[ $'\n'"$isolations"$'\n' != *$'\n'"$ns $isolation"$'\n'* ]] || continue
+    echo "not there: isolation policy $isolation in $ns, which the contain grant $name allowed: it was never made, or somebody deleted it"
+  done <<<"$contained"
 fi
 if [[ "$failed" -ne 0 ]]; then
   echo "the emergency shutdown is NOT complete: see the messages above" >&2
@@ -345,8 +497,10 @@ fi
 ## What stays in place
 
 The shutdown removes rights, never containment. What a promoted session applied to the agent's
-objects stays until a person removes it, one object at a time, after deciding that the agent may
-run again. Step 3 prints what each contain Role named before deleting it, and step 5 prints it
+objects stays until a person removes it, one object at a time, after looking at the pod and deciding
+that the agent may run again. Do it in the order that step 5 prints: resume the agent's processes
+first, and open its network last (the quarantine label, then the isolation policy). A containment that was lost or is in doubt is no reason to remove it:
+whoever is contained can cause that. Each pass of step 3, and of step 4 after the wait, prints what each contain Role named before deleting it, and step 5 prints it
 again with the containment it finds, each item with the command that undoes it. `NS` is the
 agent's namespace, `SESSION` the session id, and `POD`, `DEPLOY` and `HPA` the objects the
 session's contain grant named (as step 3 printed them, and as its `contain_grant` evidence event
@@ -501,6 +655,11 @@ No line for an object that is held means that the pin's answer was lost: ask its
   it is replaced. Delete both Secrets and create them again with 32 new random bytes each, in
   hex (as `deploy/kind/up.sh` does), never in a command line that is logged; the controller pod,
   the granter and the actuator read them at start.
+- If the granter may have been compromised and CCHIA was ever turned on, end the tokens of
+  `bladerunner-cchia`: the granter asks for them without tying them to a pod, so one may outlive
+  the shutdown, and it would read again once a new session binds that account. A token dies with
+  its ServiceAccount: `kubectl -n "$BR_NS" delete serviceaccount bladerunner-cchia`, then apply the
+  manifests again before scaling up.
 - Find out why it was needed before anything is scaled back up. The granter's and the
   controller's logs are gone with their pods unless the cluster ships them elsewhere.
 - Containment that was applied stays in place: review it object by object.

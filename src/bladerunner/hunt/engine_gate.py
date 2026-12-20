@@ -133,6 +133,7 @@ class _EngineGate:
 
         _active: _session._Active | None
         _containment: list[dict[str, object]]
+        _in_doubt: frozenset[str]
         _highest_verified: int
         _failed_rung: int | None
         _citations: set[str]
@@ -1024,6 +1025,7 @@ class _EngineGate:
         if says is not None:
             payload = {**says, "actor": actor, "decision_id": decision_id}
             self._write(_session._SESSION, "containment_rechecked", payload)
+        self._in_doubt = doubts
         if suspension_of is not None:
             self._unsettled -= {suspension_of}
             if "suspension" in doubts:

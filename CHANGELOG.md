@@ -6,6 +6,25 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Two test Deployments for rungs 1 and 2 (`deploy/k8s/test-agent/workloads`, TASK-016), outside what
+  `up.sh` deploys: one that can be suspended, with an HPA, and one that cannot, because it has probes.
+- The emergency-shutdown runbook reads what the contain Roles name before each pass that deletes them,
+  not once: one that a compromised process asks for again while the runbook runs is named too. It
+  ends NOT complete whenever kubectl does not answer one of its questions (a failed list of the pods
+  was read as "none left"), shows what the cluster says, kubectl's errors included, escaped, gives only
+  plain names to a command (a Flux `targetNamespace` with a newline made it suspend another's
+  Kustomization), names the pods with a stopper, and prints what is left in the order to undo it. The
+  admission policies refuse a finalizer on a session's Role or binding, and a uid that is not one.
+- The operator's notice (TASK-016, D41): `operator_notice` in the evidence, a line of the engine's log
+  and `notice` in `hunt status`, for each action of rungs 1 and 2 that is authorized and that ended,
+  contained or not, a proposal that waits for a signature, a loss or a doubt of what held
+  (`earlier_policy_present` included), the end of a release, a sensor left in the pod, detectors that
+  fail and a proposal that no signature can run, with what is left `todo`: to look at the pod first, and
+  a release only after one that was not whole. One that fails is `operator_notice_failed`, and the action
+  goes on. Nothing waits for the log: every line of each process goes through one bounded queue that
+  another thread writes, the lines dropped are counted (`log_lines_dropped` in the engine's `status`; a
+  notice's is `operator_notice_failed`, `not_logged`), and a process ends though its log is stuck. `--request` says on stderr
+  what does not hold before anybody signs. No channel outside the cluster yet (TASK-032).
 - The arena's demo (`examples/arena_demo.md`, TASK-027), judged by its sealed evidence, and
   `scripts/verify.py --arena-only`. The `integration` CI job has 200 min.
 - Flux does not undo a containment (TASK-016, ADR-016 item 8). On a Deployment or an HPA with both
@@ -293,8 +312,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   form (`target_ended`). The result carries notes (`isolation_policy_applied`,
   `quarantine_label_applied`, `established_connections_may_persist`, `isolation_not_verified`,
   `target_ended`, `label_not_applicable`), which the receiver, `RemoteActuator` and
-  `ActionResult` carry to the engine's `action_finished`, after its own. The deployed engine does
-  not yet run an unsigned rung 2 decision by itself.
+  `ActionResult` carry to the engine's `action_finished`, after its own. The engine runs it by
+  policy in `enforce`, as any rung 1 or 2 (TASK-026, above).
 - A second admission policy for the isolation, `bladerunner-isolation-shape` (ADR-016 item 3 as
   amended): no parameter, the actuator only. On create: the session label, the name
   `br-<session>-isolate` of that session, the types, one Deny rule each way, order 10, the default

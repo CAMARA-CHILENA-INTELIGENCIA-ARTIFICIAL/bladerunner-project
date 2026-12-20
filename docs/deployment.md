@@ -108,7 +108,10 @@ git-ignored and owner-only, listed as `kind-operator@operator` in a copy of `all
 goes to the cluster) so a promotion can be signed on a workstation; it exists only on kind, and a
 real deployment lists its own people's keys and never this one. `deploy/kind/up.sh`
 also deploys the benign test agent (`deploy/k8s/test-agent`, TASK-014 E6) with a fake-credential
-Secret `fake-creds` made at deploy time, never committed. The engine orders `grant_observe` when a session opens, `grant_contain` once
+Secret `fake-creds` made at deploy time, never committed. It does not deploy
+`deploy/k8s/test-agent/workloads`, the two Deployments that the kind tests of rungs 1 and 2 make and
+remove: `contain-shared`, which can be suspended and has an HPA, and `contain-probed`, which cannot,
+because of its liveness probe. The engine orders `grant_observe` when a session opens, `grant_contain` once
 when a signed promotion to `enforce` is accepted (marked `promoted`; the granter refuses it
 otherwise, and answers the scope it resolved, which the engine records),
 `regrant` on a signed extension (marked `promoted` for a session that holds contain, which is

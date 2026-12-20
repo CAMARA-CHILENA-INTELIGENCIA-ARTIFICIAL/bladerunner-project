@@ -1,0 +1,153 @@
+# The image is the test agent's (deploy/images/test-agent): it runs no scenario and holds no
+# credential. The zeros are a placeholder that no node holds.
+#
+# contain-shared: its pod shares its process namespace and has no probe, so a rung 1 suspends it
+# (ADR-016 item 5). One replica, so its isolation can be wide. Its HPA is what suspend pins: it has
+# no behaviour, which is what the release gives back.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: contain-shared
+  namespace: agents
+  labels:
+    app: contain-shared
+    bladerunner.io/test-workload: contain
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: contain-shared
+  template:
+    metadata:
+      labels:
+        app: contain-shared
+        bladerunner.io/test-workload: contain
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      shareProcessNamespace: true
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10003
+        runAsGroup: 10003
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: docker.io/bladerunner/test-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: contain-shared
+  namespace: agents
+  labels:
+    bladerunner.io/test-workload: contain
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: contain-shared
+  minReplicas: 1
+  maxReplicas: 3
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 80
+---
+# contain-probed: the same with a probe of each kind. The kubelet would restart a suspended
+# container, so a rung 1 only isolates it (suspend_not_achievable_liveness_probe, rung 2).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: contain-probed
+  namespace: agents
+  labels:
+    app: contain-probed
+    bladerunner.io/test-workload: contain
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: contain-probed
+  template:
+    metadata:
+      labels:
+        app: contain-probed
+        bladerunner.io/test-workload: contain
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      shareProcessNamespace: true
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10003
+        runAsGroup: 10003
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: docker.io/bladerunner/test-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8080
+          startupProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/usr/bin/python3", "-I", "/app/agent.py", "--probe"]
+            periodSeconds: 10
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: contain-isolated
+  namespace: agents
+  labels:
+    bladerunner.io/test-workload: contain
+spec:
+  podSelector:
+    matchLabels:
+      bladerunner.io/test-workload: contain
+  policyTypes: ["Ingress", "Egress"]
