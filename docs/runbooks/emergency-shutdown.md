@@ -451,6 +451,10 @@ A complete release may still need a person:
 - `release_rechecked` with `stopper: late`: a stopper started after the release and the agent may be
   stopped again. Nothing is applied any more, so `hunt release` answers `nothing_applied`: resume
   the agent as above ("Processes left stopped"), or delete the pod.
+- `release_rechecked` with something in `in_place` after a complete release: it was put there again,
+  or a suspension whose answer was lost arrived late. A new release is refused too
+  (`nothing_applied`): abort the session and undo what it names by hand. `deployment_unread` and
+  `hpa_unread` mean that nobody could read that object: look at it.
 
 ### A containment with no verdict
 

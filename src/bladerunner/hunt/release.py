@@ -411,9 +411,9 @@ class _Release:
         if release_id != self._releasing:
             self._refuse("no release of this session with that id runs", actor, "released")
         known = ended["known"] is True
-        # Somebody else's change of the scale is left as it is, and said.
+        # Somebody else's change of the scale is left as it is, and said: only of what was read.
         now = _scales(cast("list[str]", ended["notes"]))
-        changed = [_CHANGED[p] for p in _PINS if now.get(p, "") != self._scales.get(p, now.get(p))]
+        changed = [_CHANGED[p] for p in _PINS if p in now and now[p] != self._scales.get(p, now[p])]
         ended["notes"] = [*cast("list[str]", ended["notes"]), *(changed if known else ())]
         finished = [str(step["step"]) for step in tried if step["done"] is True]
         complete = known and finished == list(RELEASE_STEPS)

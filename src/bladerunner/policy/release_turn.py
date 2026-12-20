@@ -21,9 +21,11 @@ Then, for ``FOLLOW_S`` at most, ``recheck`` also looks at what was released and 
 ``release_rechecked`` when what it says changes, ``MAX_FOLLOWS`` times at most: whether the sensor saw
 the pod run again (``seen``; ``not_seen`` for a whole scan that still finds it stopped; otherwise
 ``unverified``, which is never read as resumed), whether a stopper came late and stopped it again,
-and what is in place again.
+and what is in place again (``<pin>_unread`` for a pin that could not be read). When the suspension
+had no answer, that includes what the release found absent: it may have come late.
 
-A release whose answer is not whole has no such end while the session lives: any of the four parts
+A release whose answer is not whole is looked at with no ``FOLLOW_S``, up to ``MAX_FOLLOWS`` changes
+while the session lives: any of the four parts
 may still be in place, so ``in_place`` names those that are, None until something was read, and a
 part that goes later is seen there. None of them is said to be lost: the release may have undone
 it."""
@@ -46,10 +48,20 @@ from bladerunner.policy.capability import (
     OrderRelease,
 )
 from bladerunner.policy.checker import CLOCK_SKEW_S, ContainmentCheck, ContainmentQuestion
-from bladerunner.policy.containment import LIVE, MISSING, NO_STOPPER, PINNED, RUNNING, Reading
+from bladerunner.policy.containment import (
+    LIVE,
+    MISSING,
+    NO_STOPPER,
+    PINNED,
+    RUNNING,
+    UNREAD,
+    Reading,
+)
 from bladerunner.policy.release import (
+    LABEL_ABSENT,
     LABEL_RELEASED,
     NOT_COMPLETE,
+    POLICY_ABSENT,
     POLICY_RELEASED,
     RESUME_NOT_APPLICABLE,
     StepsRead,
@@ -294,6 +306,9 @@ class _ReleaseTurn:
         self._disarm(read, known=known, complete=complete)
         released = {POLICY_RELEASED: "policy", LABEL_RELEASED: "label"}
         released |= {f"{pin}_released": pin for pin in ("deployment", "hpa")}
+        if plan.uncertain:  # what nobody answered for may come after it was found absent
+            released |= {POLICY_ABSENT: "policy", LABEL_ABSENT: "label"}
+            released |= {f"{pin}_pin_absent": pin for pin in plan.uncertain}
         codes = [str(step["code"]) for step in read.steps]
         self._after = After(
             plan.release_id,
@@ -393,11 +408,13 @@ def _says(
         "deployment": reading.deployment_pin == PINNED,
         "hpa": reading.hpa_pin == PINNED,
     }
+    read = {"deployment": reading.deployment_pin, "hpa": reading.hpa_pin}
+    unread = [f"{pin}_unread" for pin in after.released if read.get(pin) == UNREAD]
     return {
         "resume": resume,
         "stopper": LATE if late else NONE,
         "in_place": sorted(
-            part for part, there in found.items() if there and part in after.released
+            [*(part for part, there in found.items() if there and part in after.released), *unread]
         ),
         "target": reading.target,
     }
