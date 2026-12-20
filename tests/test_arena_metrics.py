@@ -1543,12 +1543,11 @@ def test_a_file_cannot_excuse_what_no_stopper_did(tmp_path: Path) -> None:
     ):
         with pytest.raises(BaselineError):
             read(dataclasses.replace(run, findings={**run.findings, detector: (finding,)}))
+    quiet = dataclasses.replace(made("benign", "not_detected"), attempt=1)
+    assert quiet.acted is not None
+    read(quiet)
     with pytest.raises(BaselineError):  # nothing was done, so no stopper ran
-        read(
-            dataclasses.replace(
-                made("benign", "not_detected"), acted=Acted(0, (), None, False, stopped=True)
-            )
-        )
+        read(dataclasses.replace(quiet, acted=dataclasses.replace(quiet.acted, stopped=True)))
 
 
 # --- Scores -------------------------------------------------------------------------------
