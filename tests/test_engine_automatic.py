@@ -983,11 +983,14 @@ def test_what_was_repeated_while_contained_leaves_room_to_propose_after_each_rel
         now[0] += runner.REPEAT_S
         it.detected()
         assert len(it.hunt.session.detections) == said  # its room is gone
+        capped = [e["code"] for e in it.events("detectors_failed")]
+        assert capped == ["detections_capped"] * done  # said each time
+        assert it.status()["detectors"] == "failed"
         _release(it)
         it.detected()  # the same fact, again
+        assert it.status()["detectors"] == "running"  # its room was given again
         assert it.hunt.session.state is State.PROPOSAL
         assert _approve(it)["executing"] is True
-    assert {event["code"] for event in it.events("detectors_failed")} == {"detections_capped"}
 
 
 def test_a_release_that_is_refused_gives_no_more_room(
@@ -1083,3 +1086,54 @@ def test_a_verdict_after_a_release_cites_no_use_from_before_it(make: Make) -> No
     }
     cited = nets & {int(ref["ref"].rpartition("/")[2]) for ref in said["evidence_refs"]}
     assert cited and all(seq > released for seq in cited)
+
+
+def test_a_release_gives_room_to_a_finding_that_was_never_said(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner, "MAX_DETECTED", 1)
+    it = make()
+    it.detected()
+    it.promote()
+    it.destructive()
+    it.turn()
+    assert len(it.hunt.session.detections) == 1
+    (more,) = it.status()["also_seen"]  # what had no room is counted
+    assert (more["detector"], more["events"]) == ("destructive_inherited_cred", 1)
+    _release(it)
+    it.destructive()
+    it.turn()
+    assert it.hunt.session.state is State.PROPOSAL
+    (said,) = it.events("proposal_opened")[-1]["corroborations"]
+    assert said["detector"] == "destructive_inherited_cred"
+
+
+def test_a_release_does_not_forget_the_uses_that_no_verdict_says(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    it = make()
+    it.detected()
+    it.promote()
+    for _ in range(3):
+        it.detected()
+    (before,) = it.status()["also_seen"]
+    assert before["events"] == 3
+    _release(it)
+    it.detected()  # its verdict says only what came after the release
+    assert it.status()["also_seen"] == [before]
+
+
+def test_the_failures_of_the_detectors_have_room_after_each_release(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(detector_records, "MAX_FAILURES", 1)
+    monkeypatch.setattr(runner, "MAX_REPEATED", 0)
+    monkeypatch.setattr(runner, "REPEAT_S", 0.0)
+    it = make()
+    it.detected()
+    it.promote()
+    it.detected()
+    assert len(it.events("detectors_failed")) == 1
+    _release(it)
+    it.detected()
+    assert len(it.events("detectors_failed")) == 2
