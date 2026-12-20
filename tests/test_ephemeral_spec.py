@@ -582,3 +582,18 @@ def test_a_known_61000_is_named_before_an_unknown_identity() -> None:
     pod = _reported("containers", "other", _status_of("other", user=_linux(uid=61000)))
     del pod["status"]["containerStatuses"][0]["user"]
     assert _refused(pod) == ephemeral.REFUSED_SENSOR_UID
+
+
+@pytest.mark.parametrize("kind", ["containers", "initContainers"])
+@pytest.mark.parametrize("who", [None, {"linux": {"uid": 10001, "gid": 61000}}])
+def test_a_workload_dressed_as_a_sensor_is_not_exempt(kind: str, who: Any) -> None:
+    """S C-m1: only an ephemeral container is an earlier sensor. A normal or init one (a sidecar
+    too) with a sensor's name and image is the workload's, and says who it runs as."""
+    pod = _pod()
+    name = "br-sensor-hs-ffffffffffffffff"
+    dressed = {"name": name, "image": IMAGE, "restartPolicy": "Always"}
+    pod["spec"][kind] = [*pod["spec"].get(kind, []), dressed]
+    key = {"containers": "containerStatuses", "initContainers": "initContainerStatuses"}[kind]
+    status = {"name": name, "state": {"running": {}}} | ({"user": who} if who else {})
+    pod["status"][key] = [*pod["status"].get(key, []), status]
+    assert _refused(pod) == (ephemeral.REFUSED_SENSOR_UID if who else UNKNOWN)

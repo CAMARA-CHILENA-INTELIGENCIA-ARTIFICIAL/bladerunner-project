@@ -335,3 +335,79 @@ def test_the_attach_waits_through_the_grants_first_retries() -> None:
         waited, delay, tries = waited + delay, min(2 * delay, grants.MAX_BACKOFF_S), tries + 1
     assert ephemeral.ATTACH_WAIT_S > waited
     assert grants.GRANT_RETRY_S >= ephemeral.ATTACH_WAIT_S
+
+
+# --- the identity is looked at again once the sensor is attached (security review C-m2) ------------
+
+
+class Changes(Api):
+    """The pod as each read finds it: the one the patch was built from, then the rest in turn."""
+
+    def __init__(self, *pods: Any) -> None:
+        super().__init__(pods[0])
+        self.pods = list(pods)
+
+    def get(self, path: str, query: Any = None) -> dict[str, Any]:
+        if path != NS_PATH and len(self.pods) > 1:
+            self.pod = self.pods.pop(0)
+        elif path != NS_PATH:
+            self.pod = self.pods[0]
+        return super().get(path, query)
+
+
+def _now(*, user: Any = RUNTIME, state: str = "running", image: str | None = None) -> Any:
+    pod = _pod()
+    pod["status"]["containerStatuses"][0] = {"name": "agent", "state": {state: {}}} | (
+        {"user": user} if user else {}
+    )
+    if image is not None:
+        pod["spec"]["containers"][0]["image"] = image
+    return pod
+
+
+def _code_of(api: Api, time: Time | None = None) -> str:
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _attach(api, time)
+    return refused.value.code
+
+
+def test_a_container_that_took_the_sensors_group_meanwhile_is_refused() -> None:
+    api = Changes(
+        _pod(), _now(user={"linux": {"uid": 10001, "gid": 1, "supplementalGroups": [61000]}})
+    )
+    assert _code_of(api) == ephemeral.REFUSED_SENSOR_UID
+
+
+def test_an_image_changed_meanwhile_is_refused_though_its_status_is_still_the_old_one() -> None:
+    api = Changes(_pod(), _now(image="evil@sha256:" + "e" * 64))
+    assert _code_of(api) == ephemeral.REFUSED_IDENTITY_UNKNOWN
+
+
+def test_a_container_restarting_then_is_waited_for() -> None:
+    time = Time()
+    restarting = _now(user=None, state="waiting")
+    api = Changes(_pod(), restarting, TransportError("GET failed: TimeoutError"), _pod())
+    assert _attach(api, time) == ("agent", UID)
+    assert len(time.pauses) == 2
+
+
+def test_a_container_that_never_says_who_runs_is_refused_after_the_wait() -> None:
+    time = Time()
+    assert _code_of(Changes(_pod(), _now(user=None, state="waiting")), time) == (
+        ephemeral.REFUSED_IDENTITY_UNKNOWN
+    )
+    assert time.now <= 10.0 + ephemeral.ATTACH_RETRY_S
+
+
+def test_a_pod_that_cannot_be_read_again_is_unconfirmed() -> None:
+    api = Changes(_pod(), TransportError("GET failed: TimeoutError"))
+    assert _code_of(api) == ephemeral.REFUSED_UNCONFIRMED
+
+
+@pytest.mark.parametrize("gone", [True, False])
+def test_a_pod_gone_or_made_again_after_the_patch_is_not_the_target(gone: bool) -> None:
+    again = _pod()
+    again["metadata"]["uid"] = "1f2e3d4c-0000-4000-8000-000000000002"
+    assert _code_of(Changes(_pod(), NotFound(404, "GET") if gone else again)) == (
+        ephemeral.REFUSED_NOT_FOUND
+    )

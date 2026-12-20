@@ -493,6 +493,81 @@ def test_a_successor_that_cannot_be_attached_is_declared(monkeypatch: pytest.Mon
     assert f"sensor-read-{SID}-1" not in _names(spawned)
 
 
+def _restarting(last: int = 0) -> dict[str, Any]:
+    """The sensors ended while the target's container is between two of its runs."""
+    pod = _ended(last)
+    waiting = {"name": "agent", "state": {"waiting": {"reason": "CrashLoopBackOff"}}}
+    return {**pod, "status": {**pod["status"], "containerStatuses": [waiting]}}
+
+
+def _waits(monkeypatch: pytest.MonkeyPatch, turn: Callable[[int], None]) -> list[float]:
+    waits: list[float] = []
+
+    def wait(self: sensor_stream.SensorStream, seconds: float) -> bool:
+        waits.append(seconds)
+        turn(len(waits))
+        return self.closed
+
+    monkeypatch.setattr(sensor_stream.SensorStream, "wait", wait)
+    return waits
+
+
+def test_a_successor_waits_for_a_container_that_restarts_at_the_hand_over(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C M-3: the suspect chooses when its container restarts. One between two runs when the sensor
+    changes delays the next sensor, declared, and does not leave the session without one."""
+    sensors, api, ingest, spawned, readers = _extended(monkeypatch)
+    api.pod = _restarting()
+    assert readers.asked[0]() is True
+
+    def turn(n: int) -> None:
+        if n == 3:
+            api.pod = _ended(0)
+
+    waits = _waits(monkeypatch, turn)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert waits == [1.0, 2.0, 4.0]
+    assert _patched(api) == [f"br-sensor-{SID}", f"br-sensor-{SID}-1"]
+    assert sensors.stream(SID).generation == 1
+    assert ingest.statuses == [
+        (SID, "DEGRADED", "handover_gap_1"),
+        (SID, "DEGRADED", "extension_sensor_delayed"),
+    ]
+
+
+def test_a_successor_that_waits_in_vain_is_declared(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, api, ingest, spawned, readers = _extended(monkeypatch)
+    api.pod = _restarting()
+    assert readers.asked[0]() is True
+    waits = _waits(monkeypatch, lambda n: None)
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert sum(waits) == sensors_module.SUCCESSOR_WAIT_S
+    assert waits[:-1] == sorted(waits[:-1]) and max(waits) <= sensors_module.SUCCESSOR_MAX_DELAY_S
+    assert ingest.statuses[-1] == (SID, "UNAVAILABLE", "extension_sensor_not_attached")
+
+
+def test_a_successor_is_not_waited_for_once_the_session_ended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sensors, api, ingest, spawned, readers = _extended(monkeypatch)
+    api.pod = _restarting()
+    assert readers.asked[0]() is True
+    waits = _waits(monkeypatch, lambda n: sensors.stop(SID))
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert waits == [1.0]
+    assert _patched(api) == [f"br-sensor-{SID}"]
+    assert (SID, "UNAVAILABLE", "extension_sensor_not_attached") not in ingest.statuses
+
+
+def test_an_open_does_not_wait_for_a_container_that_restarts() -> None:
+    sensors, api, _, _ = _sensors(Patches({**_restarting(), "spec": POD["spec"]}))
+    with pytest.raises(AttachRefused) as refused:
+        sensors.attach(OPENED)
+    assert refused.value.code == ephemeral.REFUSED_IDENTITY_UNKNOWN
+    assert [method for method, _ in api.calls] == ["GET"]
+
+
 def test_the_last_sensor_has_no_successor(monkeypatch: pytest.MonkeyPatch) -> None:
     sensors, api, ingest, spawned, readers = _extended(monkeypatch)
     for n in range(ephemeral.MAX_GENERATION):
