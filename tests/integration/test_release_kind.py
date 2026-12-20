@@ -37,7 +37,7 @@ from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine.operator import Operations, operator_handlers
 from bladerunner.engine.sessions import RECHECK_PERIOD_S, engine_handlers
 from bladerunner.hunt.lifecycle import State
-from bladerunner.hunt.session import HuntSession, TransitionRejected
+from bladerunner.hunt.session import HuntSession
 from bladerunner.k8s.actuator import ContainActuator, make_server
 from bladerunner.k8s.client import ApiConfig, KubeClient
 from bladerunner.k8s.session_rbac import isolation_name
@@ -56,7 +56,7 @@ from bladerunner.policy.capability import (
     new_order,
     sign_order,
 )
-from bladerunner.policy.engine import DecisionRefused
+from bladerunner.policy.engine import SIGNATURE_AFTER_RELEASE, SIGNATURE_MISSING, DecisionRefused
 from bladerunner.policy.remote import RemoteReleaser
 from tests.integration.cluster import AGENTS, CONTEXT, SYSTEM, Cluster
 from tests.integration.contain import CALICO_POLICIES, MASTERS, can_i, until
@@ -66,6 +66,7 @@ from tests.integration.test_rungs_kind import (
     Hunt,
     Scene,
     _deployment,
+    _finished,
     _hpa,
     _reaching,
     _restarts,
@@ -116,6 +117,20 @@ class Desk:
         found = self.call("session.status", session_id=session_id)["release"]
         print(f"release on kind: {found['state']}, {[s['code'] for s in found['steps']]}")
         return dict(found)
+
+    def approve(self, session_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Sign the open proposal and send it: the answer, and how its action ended."""
+        session = self.hunt.sessions.session(session_id)
+        assert session is not None and session.current_proposal is not None
+        proposal_id = session.current_proposal.proposal_id
+        ids = {"session_id": session_id, "proposal_id": proposal_id}
+        request = self.call("proposals.show", **ids, actor="carol")["request"]
+        signature = sshsig.sign(request.encode("ascii"), self._key).decode("ascii")
+        answer = self.call(
+            "proposals.submit_approval", **ids, request=request, signatures=[signature]
+        )
+        outcomes = self.call("session.status", session_id=session_id)["outcomes"]
+        return dict(answer), dict(outcomes[proposal_id]["action"])
 
 
 def _desk(
@@ -191,6 +206,30 @@ def _contain(desk: Desk, session: HuntSession, pod: dict[str, Any]) -> None:
     engine.continue_hunt(desk.hunt.decision)
 
 
+def _refused_without_a_signature(desk: Desk, session: HuntSession, pod: dict[str, Any]) -> None:
+    """After a signed release the policy does not contain again by itself. The proposal stays open,
+    for a person to sign."""
+    metadata = pod["metadata"]
+    with pytest.raises(DecisionRefused, match="not_executable$"):
+        desk.hunt.suspend(session, metadata["name"], metadata["uid"])
+    decided = _events(desk, session.info.session_id, "policy_decision")[-1]["decision"]
+    assert decided["outcome"] == "propose_only"
+    assert decided["reasons"] == [SIGNATURE_AFTER_RELEASE, SIGNATURE_MISSING]
+
+
+def _contain_signed(desk: Desk, session: HuntSession, pod: dict[str, Any]) -> None:
+    """Contain again after a release: refused with no signature, then with one."""
+    session_id = session.info.session_id
+    _refused_without_a_signature(desk, session, pod)
+    answer, action = desk.approve(session_id)
+    assert (answer["outcome"], answer["executing"]) == ("execute", True), answer
+    assert (action["ok"], action["detail"]) == (True, "suspended_and_isolated"), action
+    assert action["verification"] == "held", action
+    notes = _finished(desk.hunt, session_id)["notes"]
+    assert {"deployment_pinned", "hpa_pinned", "signal_sent"} <= set(notes), notes
+    assert session.state is State.OBSERVING
+
+
 def _steps(found: dict[str, Any]) -> list[tuple[str, bool]]:
     return [(step["code"], step["done"]) for step in found["steps"]]
 
@@ -232,11 +271,12 @@ def _events(desk: Desk, session_id: str, kind: str) -> list[dict[str, Any]]:
 def test_a_signed_release_gives_the_agent_back_as_it_was(
     cluster: Cluster, checked_desk: Desk, scene: Scene
 ) -> None:
-    """Twice in one session, with its real sensor: the sensor sees the agent run after each."""
+    """Twice in one session, with its real sensor: the sensor sees the agent run after each. The
+    second containment needs a signature, because a person signed the release."""
     session, name, pod = _hunted(cluster, checked_desk, scene)
     with _sensed(cluster, checked_desk.hunt, session):
         for attempt in (1, 2):
-            _contain(checked_desk, session, pod)
+            (_contain if attempt == 1 else _contain_signed)(checked_desk, session, pod)
             assert set(_states(cluster, pod["metadata"]["name"])) == {"T"}
             _released(cluster, checked_desk, scene, session.info.session_id, name, pod, attempt)
 
@@ -574,15 +614,30 @@ def test_a_session_that_closes_between_the_policy_and_the_pins_left_no_stopped_a
 
 
 def test_no_suspension_starts_while_a_release_runs(
-    cluster: Cluster, desk: Desk, scene: Scene
+    cluster: Cluster, paused_desk: tuple[Desk, _Paused], scene: Scene
 ) -> None:
+    """Not even a signed one: the release is held half way, so it is what refuses it."""
+    desk, client = paused_desk
     session, name, pod = _contained(cluster, desk, scene)
     session_id, metadata = session.info.session_id, pod["metadata"]
-    with (
-        _running_release(cluster, desk, session_id, str(metadata["name"])),
-        pytest.raises((DecisionRefused, TransitionRejected)),
-    ):
-        desk.hunt.suspend(session, metadata["name"], metadata["uid"])
+    request = desk.request(session_id)
+    client.armed = True
+    thread = threading.Thread(target=lambda: desk.release(session_id, request))
+    thread.start()
+    try:
+        assert client.deleted.wait(60), "the policy was not deleted"
+        _refused_without_a_signature(desk, session, pod)
+        answer, action = desk.approve(session_id)
+        running = session.release
+    finally:
+        client.go.set()
+        thread.join(60)
+    assert not thread.is_alive()
+    assert running is not None and running["state"] == "started", running
+    assert (answer["outcome"], answer["executing"]) == ("execute", True), answer
+    assert action["status"] == "refused", action
+    (refused,) = [e["reason"] for e in _events(desk, session_id, "transition_rejected")]
+    assert refused == "a release is in progress"
     found = session.release
     assert found is not None and found["state"] == "released", found
     _as_it_was(cluster, name, session_id)
