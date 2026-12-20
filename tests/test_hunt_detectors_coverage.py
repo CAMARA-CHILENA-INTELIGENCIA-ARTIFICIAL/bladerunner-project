@@ -401,3 +401,30 @@ def test_a_real_session_whose_sensor_is_cut_proves_nothing(tmp_path: Path) -> No
         hunt.skip()
         hunt.beat()
         assert "sensor_degraded" in report(hunt.read()).gaps
+
+
+def _capped(line: Timeline, at: float) -> ReadEvent:
+    reason = "repeat cap reached: 9 connections seen again wait for a later scan"
+    return line.observation("pod", "sensor_report", {"status": "AVAILABLE", "reason": reason}, at)
+
+
+@pytest.mark.parametrize("capped_at", [5, 20])
+def test_the_sensors_cap_on_repeated_uses_is_a_gap_only_in_a_session_that_was_released(
+    capped_at: int,
+) -> None:
+    """Each was said before: only a use after a release can have gone by with no event at all."""
+    line = started()
+    if capped_at < 10:
+        capped = _capped(line, capped_at)
+    line.session("release_accepted", {}, 9)  # not a release that started
+    line.covered(12)
+    assert report(line.events).complete
+    line.session("release_started", {}, 13)
+    if capped_at > 10:
+        line.covered(19)
+        assert report(line.events).complete
+        capped = _capped(line, capped_at)
+    line.covered(60)
+    result = report(line.events)
+    assert result.gaps == ("repeat_cap_reached",)
+    assert capped.seq in cited(result)

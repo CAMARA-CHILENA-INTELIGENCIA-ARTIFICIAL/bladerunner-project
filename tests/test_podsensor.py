@@ -877,7 +877,7 @@ def test_the_heartbeat_reports_the_longest_poll_and_comes_at_once_after_a_slow_o
     beats = [e for e in _lines(out) if e["kind"] == "heartbeat"]
     polls = [b["data"]["poll_s"] for b in beats]
     assert all(b["data"]["sensor"] == "pod" for b in beats)
-    assert polls[0] == sensor.INTERVAL_S  # a normal half-minute
+    assert polls[:2] == [0.0, sensor.INTERVAL_S]  # the first scan, and a normal half-minute
     slow_beat = next(b for b in beats if b["data"]["poll_s"] > sensor.SCAN_SLOW_S)
     assert slow_beat["data"]["poll_s"] == 68.0 + sensor.INTERVAL_S
     started_slow = 1000.0 + 19 * sensor.INTERVAL_S
@@ -1850,6 +1850,7 @@ def test_that_some_wait_to_be_said_again_is_written_once_and_is_no_gap(tmp_path:
     )
     (said,) = [s for s in _statuses(events) if "repeat cap" in str(s["reason"])]
     assert said["status"] == "AVAILABLE"
+    assert str(said["reason"]).startswith("repeat cap reached: ")  # coverage reads it
 
 
 def test_who_waited_longest_is_said_first_when_many_come_back(tmp_path: Path) -> None:

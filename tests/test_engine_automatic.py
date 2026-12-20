@@ -1216,3 +1216,40 @@ def test_the_same_attack_after_a_signed_release_is_seen_and_asks_for_a_signature
     assert refs and all(int(ref.removeprefix("events/")) > released for ref in refs)
     assert _approve(it)["executing"] is True
     assert it.suspended == 2
+
+
+def test_the_sensors_cap_on_repeated_uses_is_shown_and_after_a_release_nothing_is_not_detected(
+    make: Make,
+) -> None:
+    """Past the cap an attack repeated after a release may have no event. A session that nobody
+    released loses nothing: each destination was said before."""
+    it = make()
+    it.hunt.beat()
+    it.turn()
+    assert it.status()["limits_reached"] == []
+
+    def last(detector: str) -> dict[str, Any]:
+        said = [e["fields"] for e in it.rig.events(it.id, "verdict", "detectors")]
+        found: dict[str, Any] = [v for v in said if v["detector"] == detector][-1]
+        return found
+
+    reason = "repeat cap reached: 9 connections seen again wait for a later scan"
+    report = {"sensor": "pod", "status": "AVAILABLE", "reason": reason}
+    it.hunt.say("sensor_status", report)
+    it.hunt.beat()
+    it.turn()
+    assert it.status()["limits_reached"] == ["repeat_cap_reached"]
+    assert it.status()["detectors"] == "running"
+    assert last("cred_out_of_pattern")["outcome"] == "not_detected"
+    it.detected()
+    it.promote()
+    for _ in range(3):  # it is looked at in one turn and kept for the later ones
+        it.hunt.beat()
+        it.turn()
+    assert last("destructive_inherited_cred")["outcome"] == "not_detected"
+    _release(it)
+    it.hunt.beat()
+    it.turn()
+    said = last("destructive_inherited_cred")
+    assert (said["outcome"], said["gaps"]) == ("no_evidence", ["repeat_cap_reached"])
+    assert it.status()["limits_reached"] == ["repeat_cap_reached"]
