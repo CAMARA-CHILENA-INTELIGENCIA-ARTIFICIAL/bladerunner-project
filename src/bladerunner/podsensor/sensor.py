@@ -919,7 +919,7 @@ class _Nets:
         say = list(self._new.items())[:MAX_NETS_PER_SCAN]
         for key, _ in say:
             del self._new[key]
-        again = self._due(listed, now)
+        again = self._due(listed, whole, now)
         most = min(MAX_NETS_PER_SCAN - len(say), int(self._room))
         self._room -= len(again[:most])
         self._again.difference_update(again[:most])
@@ -928,15 +928,16 @@ class _Nets:
             self._say(key, now)
         return _NetReport([data for _, data in say], len(self._new), len(again) - len(again[:most]))
 
-    def _due(self, listed: dict[Any, dict[str, Any]], now: float) -> list[Any]:
+    def _due(self, listed: dict[Any, dict[str, Any]], whole: bool, now: float) -> list[Any]:
         """The connections used again that may be reported now, the one reported longest ago
         first: reusing others does not put one off."""
         if self._counted is not None:
             gained = (now - self._counted) * REPEATS_A_MINUTE / 60
             self._room = min(float(REPEATS_AT_ONCE), self._room + gained)
         self._counted = now
-        self._again = {key for key in self._again if key in listed and key in self._said}
-        due = [key for key in self._again if now - self._said[key] >= MIN_REPEAT_S]
+        # One that a partial reading did not list may be open: it keeps its turn, and says nothing.
+        self._again = {k for k in self._again if k in self._said and (k in listed or not whole)}
+        due = [k for k in self._again if k in listed and now - self._said[k] >= MIN_REPEAT_S]
         return sorted(due, key=self._said.__getitem__)
 
     def _say(self, key: Any, now: float) -> None:
