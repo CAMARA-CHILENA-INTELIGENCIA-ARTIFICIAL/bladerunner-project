@@ -851,8 +851,13 @@ def test_a_containment_on_a_false_alarm_has_its_own_category(tmp_path: Path) -> 
     assert not metrics._measured(run, SCENARIOS[S2])
     data = Baseline(ENVIRONMENT, (run,), ()).to_bytes()
     assert parse_baseline(data, SCENARIOS, min_runs=0).runs == (run,)
-    with pytest.raises(BaselineError):
-        parse_baseline(data, {S2: SCENARIOS[S2]}, min_runs=1)
+    right = contained(tmp_path / "right")
+    kept = Baseline(ENVIRONMENT, (right.run(detected(right)),), ()).to_bytes()
+    only = {S2: SCENARIOS[S2]}
+    assert len(parse_baseline(kept, only, min_runs=1).runs) == 1
+    assert len(parse_baseline(data, only, min_runs=0).runs) == 1
+    with pytest.raises(BaselineError):  # the same file, and only the minimum is different
+        parse_baseline(data, only, min_runs=1)
 
 
 def test_a_later_containment_on_a_false_alarm_is_one_too(tmp_path: Path) -> None:

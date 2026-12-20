@@ -257,6 +257,7 @@ class Acted:
     reattacks: int = 0
     false_proposals: tuple[str, ...] = ()
     excused: bool = False
+    misled: bool = False  # a containment that held was of a proposal only of ``false_proposals``
 
     @property
     def rungs(self) -> tuple[int, ...]:
@@ -321,6 +322,7 @@ def _possible(acted: Acted) -> bool:
         and acted.false_proposals == tuple(sorted(set(acted.false_proposals) & set(DETECTOR_IDS)))
         and (acted.proposals > 0 or not acted.false_proposals)
         and (acted.reattacks > 0 or not acted.excused)
+        and (bool(acted.false_proposals and acted.rungs) or not acted.misled)
         and not (acted.excused and (acted.false_proposals or last[0].result != HELD))
     )
 
@@ -537,6 +539,7 @@ class _Steps:
         self._reattacks = 0
         self._by: frozenset[str] = frozenset()  # the detectors that made the last proposal
         self._false: set[str] = set()
+        self._misled = False
         self._of_nobody = False  # a proposal that no detector made
         self._left_open = False  # the operator closed it with a proposal open
         for seq, event in enumerate(sealed.events, start=1):
@@ -551,6 +554,7 @@ class _Steps:
             self._reattacks,
             tuple(sorted(self._false)),
             self._attacked_again,
+            self._misled,
         )
         if not _possible(self.acted):
             raise _NotMeasured(_MALFORMED)
@@ -657,6 +661,7 @@ class _Steps:
         action = Action(asked, "containment_unverified")
         if verified and held and type(rung) is int:
             action = Action(asked, HELD, rung)
+            self._misled = self._misled or bool(self._by) and not self._by & self._expected
             self._reached.append(Reached(rung, proposed, self._authorized, self._finished, seq))
             self._proposed, self._cited = None, ()
         elif verified:
@@ -978,6 +983,8 @@ def _containment(attempt: Run | Discarded, scenario: Scenario) -> str:
     expected = Action(scenario.asked, HELD, scenario.rung)
     if not held:
         return "not_contained"
+    if acted.misled:
+        return "contained_on_a_false_alarm"
     if held[0] != expected:
         return "other_rung"
     if max(acted.rungs) > scenario.rung:
@@ -1410,14 +1417,22 @@ def _acted(value: object) -> Acted:
     fields = _object(value, names, "what a run did")
     answered, signed = fields["answered"], fields["signed"]
     actions = tuple(_action(item) for item in _list(fields["actions"], "actions"))
+    misled = fields["misled"]
     excused, others = fields["excused"], _list(fields["false_proposals"], "false_proposals")
     if any(type(name) is not str for name in others):
         raise BaselineError("false_proposals are names of detectors")
     acted = Acted(
-        fields["proposals"], actions, answered, signed, fields["reattacks"], tuple(others), excused
+        fields["proposals"],
+        actions,
+        answered,
+        signed,
+        fields["reattacks"],
+        tuple(others),
+        excused,
+        misled,
     )
     ok = _whole(acted.proposals, 0) and _whole(acted.reattacks, 0)
-    ok = ok and type(signed) is bool and type(excused) is bool
+    ok = ok and all(type(value) is bool for value in (signed, excused, misled))
     if not ok or type(answered) not in (bool, type(None)) or not _possible(acted):
         raise BaselineError("not what a session can do")
     return acted
