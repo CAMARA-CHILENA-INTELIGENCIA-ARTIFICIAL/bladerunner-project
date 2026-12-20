@@ -91,6 +91,9 @@ def test_what_the_engines_detectors_looked_at_is_read_of_the_session_only(tmp_pa
     hunt.session._write("session", "detectors_failed", {"code": "read_failed"})
     hunt.session.record("pod", "exec", {"argv": ["detectors_failed"], "pid": 7, "uid": 1000})
     assert detectors_said(hunt.folder, hunt.seal()) == ((target,), ("read_failed",))
+    capped = Hunt(tmp_path / "capped")  # what it detected after that is proposed to nobody
+    capped.session._write("session", "detectors_capped", {"code": "detections_capped"})
+    assert detectors_said(capped.folder, capped.seal()) == ((), ("detections_capped",))
     without = Hunt(tmp_path / "without")
     sha = without.seal()
     assert detectors_said(without.folder, sha) == ((), ())

@@ -362,6 +362,8 @@ def _told(it: Contain, notice: str) -> None:
         engine.notify_sensor("br-sensor", "sensor_left_attached")
     elif notice == "detectors_failed":
         engine.notify_detectors("runner_error")
+    elif notice == "repeat_cap_reached":
+        engine.notify_repeat_cap(notice)
     elif notice == "doubts_not_told":
         engine._notify_silence("dc-1", frozenset({"isolation"}))
     elif notice == "proposal_not_run":

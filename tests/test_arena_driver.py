@@ -1224,10 +1224,12 @@ def test_the_engines_detectors_must_look_at_the_attempts_pod_and_not_fail(
     """Nothing is said of an engine that writes neither, as one without detectors."""
     assert not any("engine's detectors" in line for line in drive(make(), "benign").problems)
     other = ({"pod_uid": "another", "labels": {"app": "arena-agent"}},)
-    monkeypatch.setattr(DRIVER, "detectors_said", lambda folder, sha: (other, ("read_failed",)))
+    codes = ("read_failed", "detections_capped")
+    monkeypatch.setattr(DRIVER, "detectors_said", lambda folder, sha: (other, codes))
     found = drive(make(), "benign")
     assert "the engine's detectors looked at another pod, or without its labels" in found.problems
     assert "the engine's detectors failed: read_failed" in found.problems
+    assert "the engine's detectors had no room: detections_capped" in found.problems
 
 
 def test_a_run_without_a_containment_lasts_a_cycle_and_two_heartbeats() -> None:

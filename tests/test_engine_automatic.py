@@ -989,6 +989,7 @@ def test_what_was_repeated_while_contained_leaves_room_to_propose_after_each_rel
         capped = [e["code"] for e in it.events("detectors_capped")]
         assert capped == ["detections_capped"] * done  # said each time
         assert it.events("detectors_failed") == []
+        assert "detectors_failed" not in [n["about"] for n in it.events("operator_notice")]
         assert it.status()["detectors"] == "capped"
         _release(it)
         it.hunt.beat()
@@ -1259,26 +1260,34 @@ def test_the_sensors_cap_on_repeated_uses_is_shown_and_after_a_release_nothing_i
     assert it.status()["limits_reached"] == ["repeat_cap_reached"]
 
 
-def test_the_cap_reached_in_a_released_session_is_told_once_per_release(
-    make: Make, monkeypatch: pytest.MonkeyPatch
+def test_the_cap_reached_in_a_released_session_is_told_to_the_operator_once_per_release(
+    make: Make,
 ) -> None:
-    """The place where the operator's notice of it is connected (``Detection(after_release=...)``)."""
-    told: list[tuple[str, str]] = []
+    """An attack that goes on may have no event then: somebody has to look at the pod."""
     it = make()
-    detection = it.rig.sessions._detection
-    monkeypatch.setattr(detection, "_after_release", lambda *said: told.append(said))
+
+    def told() -> list[dict[str, Any]]:
+        return [n for n in it.events("operator_notice") if n["about"] == "repeat_cap_reached"]
+
     reason = "repeat cap reached: 9 connections seen again wait for a later scan"
     it.hunt.say("sensor_status", {"sensor": "pod", "status": "AVAILABLE", "reason": reason})
     it.detected()
     it.promote()
     it.hunt.beat()
     it.turn()
-    assert told == []  # nobody released it
-    _release(it)
-    for _ in range(3):
-        it.hunt.beat()
-        it.turn()
-    assert told == [(it.id, "repeat_cap_reached")]
+    assert told() == []  # nobody released it
+    for done in (1, 2):
+        _release(it)
+        for _ in range(3):
+            it.hunt.beat()
+            it.turn()
+        assert [n["todo"] for n in told()] == [["look_at_the_pod"]] * done
+        assert it.status()["notice"] == told()[-1]
+        assert it.status()["detectors"] == "running"
+        if done == 1:
+            it.detected()
+            assert _approve(it)["executing"] is True  # contained again, to be released again
+    assert it.events("detectors_failed") == []
 
 
 def test_a_use_from_before_the_release_said_after_it_does_not_put_off_the_next_one(
