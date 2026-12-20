@@ -36,8 +36,15 @@ container that ended for good needs none. Only an ephemeral sensor is exempt.
 It is who each first process ran as when the pod was read. The spec fixes the uid and the gid, not
 the groups: whoever can edit the pod can give a running container another image, whose
 ``/etc/group`` may add 61000. So ``attach`` looks again after the patch: an image that changed
-meanwhile, or a container that does not say who it runs as within the wait, is refused, and the
-sensor already there is never read. A change made later is not seen (SECURITY.md, C-m2).
+meanwhile, or a container that does not say who it runs as within the wait, is refused. A change
+made later is not seen (SECURITY.md, C-m2).
+
+That refusal comes **after the patch**, and an ephemeral container is never removed: the sensor
+stays in the pod. It is ``SensorLeft``, never the code of an attach that did nothing: its code is
+``sensor_left_attached`` (or ``attach_unconfirmed``, when not even the patch's answer is known) and
+``why`` is what was not confirmed. Where it can change (``later``), ``confirm`` looks once more, at
+the same pod, the same sensor and the same images, with no other patch (security review C-I2: the
+suspect chooses when its process ends).
 
 **One sensor per pod** (W1): an ephemeral container takes no resources of its own, so every
 sensor draws on the target pod's memory, and sensors left running would get the agent
@@ -96,6 +103,9 @@ REFUSED_FORBIDDEN: Final = "attach_forbidden"  # no rights (yet) after the wait
 REFUSED_INVALID: Final = "attach_invalid"  # the uid test failed, or the admission refused it
 REFUSED_FAILED: Final = "attach_failed"
 REFUSED_UNCONFIRMED: Final = "attach_unconfirmed"  # its answer was lost and the pod is unreadable
+REFUSED_LEFT: Final = (
+    "sensor_left_attached"  # it is in the pod, and who runs beside it is not known
+)
 
 # How long a refusal is tried again: the grant is on its way, and a lost one is sent again with a
 # backoff from 0.5 s (policy.grants, W5): this covers its first five tries.
@@ -118,6 +128,23 @@ class AttachRefused(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+class SensorLeft(AttachRefused):
+    """Refused after the patch: the sensor is in the pod (``sensor_left_attached``), or may be
+    (``attach_unconfirmed``). ``why`` is what was not confirmed, ``attached`` what the patch names,
+    ``before`` the images it was built from, and ``later`` whether ``confirm`` can still do it."""
+
+    def __init__(
+        self,
+        code: str,
+        why: str,
+        attached: Attached,
+        before: list[tuple[object, object]],
+        later: bool,
+    ) -> None:
+        super().__init__(code)
+        self.why, self.attached, self.before, self.later = why, attached, before, later
 
 
 def pod_path(namespace: str, pod: str) -> str:
@@ -376,8 +403,8 @@ def attach(
 ) -> Attached:
     """Attach the session's sensor to ``pod`` and return the target container's name and the uid
     the patch tested (the API attaches to that pod or to none), or ``AttachRefused`` with a fixed
-    code. A pod that is not ``expected_uid`` (the one the hunt began with) is not the target
-    (``target_not_found``). See the module."""
+    code (``SensorLeft`` once the patch was sent). A pod that is not ``expected_uid`` (the one the
+    hunt began with) is not the target (``target_not_found``). See the module."""
     if not wait_s > 0:
         raise ValueError("wait_s must be positive")
     try:
@@ -398,7 +425,7 @@ def attach(
         target_container=target,
         generation=generation,
     )
-    attached = Attached(target, str(ops[0]["value"]))
+    attached, before = Attached(target, str(ops[0]["value"])), _images(found)
     _restricted(client, namespace)
     deadline = clock() + wait_s
     while True:
@@ -417,11 +444,42 @@ def attach(
         except KubeError:
             # The answer may be lost and the patch applied: what does the pod say?
             name = sensor_name(session_id, generation)
-            if not _was_applied(client, namespace, pod, name, attached.pod_uid):
+            try:
+                applied = _was_applied(client, namespace, pod, name, attached.pod_uid)
+            except KubeError:
+                code = REFUSED_UNCONFIRMED
+                raise SensorLeft(code, code, attached, before, True) from None
+            if not applied:
                 raise AttachRefused(REFUSED_FAILED) from None
         break
-    _confirm_identity(client, namespace, pod, found, deadline, pause=pause, clock=clock)
-    return attached
+    while True:
+        try:
+            _confirm_identity(client, namespace, pod, attached, before)
+            return attached
+        except SensorLeft as left_there:
+            left = deadline - clock()
+            if not left_there.later or left <= 0:
+                raise
+        pause(min(ATTACH_RETRY_S, left))
+
+
+def confirm(
+    client: _PodApi,
+    namespace: str,
+    pod: str,
+    left: SensorLeft,
+    *,
+    session_id: str,
+    generation: int = 0,
+) -> Attached:
+    """Look once more at the pod that ``left`` (this session's, this generation's) was left in, and
+    patch nothing. ``SensorLeft`` again while it is not confirmed; ``attach_failed`` if the pod does
+    not hold the sensor."""
+    name = sensor_name(session_id, generation)
+    _confirm_identity(
+        client, namespace, pod, left.attached, left.before, name=name, unread=left.code
+    )
+    return left.attached
 
 
 def _images(pod: Mapping[str, Any]) -> list[tuple[object, object]]:
@@ -436,48 +494,38 @@ def _confirm_identity(
     client: _PodApi,
     namespace: str,
     pod: str,
-    before: Mapping[str, Any],
-    deadline: float,
+    attached: Attached,
+    before: list[tuple[object, object]],
     *,
-    pause: Callable[[float], None],
-    clock: Callable[[], float],
+    name: str | None = None,
+    unread: str = REFUSED_LEFT,
 ) -> None:
-    """Look again, once the sensor is attached, at who runs in the pod the patch was built from
-    (``before``); see the module. A container that is restarting is waited for until ``deadline``."""
-    while True:
-        try:
-            now = client.get(pod_path(namespace, pod))
-        except NotFound:
-            raise AttachRefused(REFUSED_NOT_FOUND) from None
-        except KubeError:
-            code = REFUSED_UNCONFIRMED
-        else:
-            if pod_uid(now) != pod_uid(before):
-                raise AttachRefused(REFUSED_NOT_FOUND)
-            if _images(now) != _images(before):
-                raise AttachRefused(REFUSED_IDENTITY_UNKNOWN)
-            spec = now.get("spec")
-            try:
-                _check_runtime_identity(now, spec if isinstance(spec, Mapping) else {})
-            except AttachRefused as refused:
-                if refused.code != REFUSED_IDENTITY_UNKNOWN:
-                    raise
-                code = refused.code
-            else:
-                return
-        left = deadline - clock()
-        if left <= 0:
-            raise AttachRefused(code)
-        pause(min(ATTACH_RETRY_S, left))
+    """Look, once the patch was sent, at who runs in the pod it was built from (``before``, its
+    images); see the module. With ``name``, the pod must also hold that sensor. ``unread`` is the
+    code when the pod cannot be read: what was known of the patch before."""
+    try:
+        now = client.get(pod_path(namespace, pod))
+    except NotFound:
+        raise AttachRefused(REFUSED_NOT_FOUND) from None
+    except KubeError:
+        raise SensorLeft(unread, REFUSED_UNCONFIRMED, attached, before, True) from None
+    if pod_uid(now) != attached.pod_uid:
+        raise AttachRefused(REFUSED_NOT_FOUND)
+    if name is not None and not _holds(now, name):
+        raise AttachRefused(REFUSED_FAILED)  # a patch whose answer was lost was never applied
+    if _images(now) != before:
+        raise SensorLeft(REFUSED_LEFT, REFUSED_IDENTITY_UNKNOWN, attached, before, False)
+    spec = now.get("spec")
+    try:
+        _check_runtime_identity(now, spec if isinstance(spec, Mapping) else {})
+    except AttachRefused as refused:
+        later = refused.code == REFUSED_IDENTITY_UNKNOWN
+        raise SensorLeft(REFUSED_LEFT, refused.code, attached, before, later) from None
 
 
 def _was_applied(client: _PodApi, namespace: str, pod: str, name: str, uid: str) -> bool:
-    """Whether the pod is still ``uid`` and holds the sensor ``name``; ``attach_unconfirmed`` if it
-    cannot be read."""
-    try:
-        found = client.get(pod_path(namespace, pod))
-    except KubeError:
-        raise AttachRefused(REFUSED_UNCONFIRMED) from None
+    """Whether the pod is still ``uid`` and holds the sensor ``name``."""
+    found = client.get(pod_path(namespace, pod))
     return pod_uid(found) == uid and _holds(found, name)
 
 

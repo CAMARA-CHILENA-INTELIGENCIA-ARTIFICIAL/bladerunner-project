@@ -447,7 +447,7 @@ def _left_restarting() -> ephemeral.SensorLeft:
 def test_a_sensor_left_is_confirmed_by_one_read_and_no_patch() -> None:
     api = Changes(_placed())
     assert _confirm(api, _left_restarting()) == ("agent", UID)
-    assert [method for method, _ in api.calls] == ["GET"]
+    assert [call[0] for call in api.calls] == ["GET"]
 
 
 @pytest.mark.parametrize(
@@ -508,6 +508,9 @@ def test_an_attach_whose_answer_was_lost_can_be_confirmed_later() -> None:
     left = _left(api)
     assert (left.code, left.why, left.later) == ("attach_unconfirmed", "attach_unconfirmed", True)
     assert _confirm(Changes(_placed()), left) == ("agent", UID)
+    with pytest.raises(ephemeral.SensorLeft) as unread:  # still not known to be there
+        _confirm(Changes(TransportError("GET failed: TimeoutError")), left)
+    assert unread.value.code == "attach_unconfirmed"
     with pytest.raises(ephemeral.AttachRefused) as refused:  # it was never applied
         _confirm(Changes(_now()), left)
     assert refused.value.code == "attach_failed"

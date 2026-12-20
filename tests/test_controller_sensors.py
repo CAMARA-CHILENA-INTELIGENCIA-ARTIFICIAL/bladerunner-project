@@ -666,7 +666,7 @@ def test_a_sensor_placed_beside_another_image_is_never_read(
 def test_a_next_sensor_whose_patch_was_never_confirmed_says_so(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sensors, api, ingest, spawned, readers = _extended(monkeypatch)
+    _, api, ingest, spawned, readers = _extended(monkeypatch)
     api.pod = _ended(0)
     assert readers.asked[0]() is True
     _waits(monkeypatch, lambda n: None)

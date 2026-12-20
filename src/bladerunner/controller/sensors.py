@@ -26,8 +26,10 @@ The lifecycle hooks of the operator's commands (``controller.operator``) drive i
   starts at 1). The gap from the end to the new sensor's first line is declared DEGRADED
   (``handover_gap_<n>``, one code per sensor); an end that is not the sensor's own (a non-zero
   exit code) is declared UNAVAILABLE first (``sensor_terminated``). A target whose container is restarting
-  is waited for (``_attach_patiently``, DEGRADED ``extension_sensor_delayed``). An attach that fails is
-  declared UNAVAILABLE (``extension_sensor_not_attached``) by a stream that only keeps that status
+  is waited for (``_attach_patiently``, DEGRADED ``extension_sensor_delayed``), before the patch or
+  after it: a sensor that is already in the pod is only confirmed, never attached again, and one
+  that is not confirmed in time is declared UNAVAILABLE (``sensor_left_attached``) and never read. An
+  attach that fails is declared UNAVAILABLE (``extension_sensor_not_attached``) by a stream that only keeps that status
   sent, never a heartbeat; a signed extension is never rolled back. If the reading had stopped at
   the old expiry before the extension came (the controller's clock passed it while the engine
   still verified the extension), the same sensor is read again, skipping what was read.
@@ -83,6 +85,8 @@ SUCCESSOR_WAIT_S: Final = 360.0
 SUCCESSOR_FIRST_DELAY_S: Final = 1.0
 SUCCESSOR_MAX_DELAY_S: Final = 30.0
 TARGET_GONE: Final = "target_gone"
+SENSOR_LEFT: Final = ephemeral.REFUSED_LEFT  # in the pod, and never read
+SENSOR_UNCONFIRMED: Final = "sensor_unconfirmed"  # an attach whose answer was lost
 STUCK_WAITING: Final = "sensor_stuck_waiting"  # never started (its image never pulled): restart
 SENSOR_WAITING_S: Final = 120.0  # how long a sensor may wait to start before it is declared
 
@@ -110,6 +114,8 @@ DECLARED: Final = sensor_stream.DECLARED | frozenset(
     {
         (sensor_stream.UNAVAILABLE, TARGET_GONE),
         (sensor_stream.UNAVAILABLE, NOT_ATTACHED_ON_EXTENSION),
+        (sensor_stream.UNAVAILABLE, SENSOR_LEFT),
+        (sensor_stream.UNAVAILABLE, SENSOR_UNCONFIRMED),
         (sensor_stream.DEGRADED, DELAYED_ON_EXTENSION),
         (sensor_stream.DEGRADED, SENSOR_NOT_NAMED),
         (sensor_stream.UNAVAILABLE, STUCK_WAITING),
@@ -390,8 +396,14 @@ class PodSensors:
             code = exc.code if isinstance(exc, AttachRefused) else type(exc).__name__
             logger.error("%s: the next sensor was not attached: %s", session_id, code)
             stream.retry_only()  # no sensor to hear from: only its status is kept sent
-            gone = code == ephemeral.REFUSED_NOT_FOUND
-            stream.ended(TARGET_GONE if gone else NOT_ATTACHED_ON_EXTENSION)
+            if code == ephemeral.REFUSED_NOT_FOUND:
+                stream.ended(TARGET_GONE)
+            elif code == ephemeral.REFUSED_LEFT:
+                stream.ended(SENSOR_LEFT)
+            elif code == ephemeral.REFUSED_UNCONFIRMED:
+                stream.ended(SENSOR_UNCONFIRMED)
+            else:
+                stream.ended(NOT_ATTACHED_ON_EXTENSION)
             self._check(session_id, stream)
             return
         with self._lock:
@@ -413,10 +425,21 @@ class PodSensors:
     ) -> Attached | None:
         """Attach the next sensor. The suspect chooses when its container restarts, so one that
         does not say who it runs as at the hand-over is declared and waited for, longer each time
-        and ``SUCCESSOR_WAIT_S`` in all. None if the session ended meanwhile."""
+        and ``SUCCESSOR_WAIT_S`` in all. Once the patch was sent there is never another one: only
+        who runs is asked again. None if the session ended meanwhile."""
         delay, left = SUCCESSOR_FIRST_DELAY_S, SUCCESSOR_WAIT_S
+        placed: ephemeral.SensorLeft | None = None
         while not stream.closed:
             try:
+                if placed is not None:
+                    return ephemeral.confirm(
+                        self._client,
+                        sensor.namespace,
+                        sensor.pod,
+                        placed,
+                        session_id=session_id,
+                        generation=stream.generation,
+                    )
                 return ephemeral.attach(
                     self._client,
                     sensor.namespace,
@@ -427,6 +450,10 @@ class PodSensors:
                     generation=stream.generation,
                     expected_uid=sensor.pod_uid,
                 )
+            except ephemeral.SensorLeft as there:
+                if not there.later or left <= 0:
+                    raise
+                placed = there
             except AttachRefused as refused:
                 if refused.code != ephemeral.REFUSED_IDENTITY_UNKNOWN or left <= 0:
                     raise

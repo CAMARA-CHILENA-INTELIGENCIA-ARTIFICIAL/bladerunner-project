@@ -58,6 +58,7 @@ from bladerunner.k8s.ephemeral import (
     REFUSED_UNCONFIRMED,
     Attached,
     AttachRefused,
+    SensorLeft,
     sensor_name,
 )
 
@@ -71,8 +72,8 @@ SIGNED_DEADLINE_S: Final = 25.0
 OPEN_DEADLINE_S: Final = 25.0
 CLOSE_DEADLINE_S: Final = 135.0
 CONTROLLER_ACTOR: Final = "controller"
-SENSOR_LEFT: Final = "sensor_left_attached"  # a rolled-back start whose sensor runs on
-SENSOR_UNCONFIRMED: Final = "sensor_unconfirmed"  # an attach whose answer was lost
+SENSOR_LEFT: Final = pod_sensors.SENSOR_LEFT  # a rolled-back start whose sensor runs on
+SENSOR_UNCONFIRMED: Final = pod_sensors.SENSOR_UNCONFIRMED
 EXTENSION_SENSOR: Final = "extension_sensor_not_attached"  # an extension whose sensor can't follow
 READER_LOST: Final = "reader_lost"  # an open session whose sensor nobody reads
 OPEN_LOCK_WAIT_S: Final = 10.0  # an open behind another one waits this long, then is refused
@@ -235,7 +236,12 @@ def operator_service(
             attached = pods.attach(opened)
         except Exception as exc:  # noqa: BLE001 - no sensor, no hunt
             code = exc.code if isinstance(exc, AttachRefused) else "sensor_not_attached"
-            logger.error("%s: the sensor was not attached: %s", session_id, code)
+            if isinstance(exc, SensorLeft):  # the patch was sent: the sensor runs on (C-I2)
+                logger.error("%s: the sensor is not to be read: %s", session_id, exc.why)
+            else:
+                logger.error("%s: the sensor was not attached: %s", session_id, code)
+            if code == SENSOR_LEFT:
+                leave(session_id, opened)
             if code == REFUSED_UNCONFIRMED:  # it may run in the pod: on the record
                 declare(session_id, SENSOR_UNCONFIRMED)
             ingest.close(session_id)
@@ -266,27 +272,33 @@ def operator_service(
             return False
         return True
 
+    def leave(session_id: str, opened: Mapping[str, object]) -> None:
+        """Record the sensor that stays in the pod (an ephemeral container is never removed). If
+        the session is closed already (a close raced the open, final review m-10), the record
+        cannot take it: the controller's log names the sensor and its pod instead."""
+        if declare(session_id, SENSOR_LEFT):
+            return
+        scope = opened.get("scope")
+        where = (
+            f"{scope.get('namespace')}/{scope.get('name')}"
+            if isinstance(scope, dict)
+            else "its target pod"
+        )
+        logger.error(
+            "%s: sensor %s left attached in %s after the session closed: not on its record",
+            session_id,
+            sensor_name(session_id),
+            where,
+        )
+
     def not_started(
         session_id: str, attached: Attached | None, opened: Mapping[str, object]
     ) -> NoReturn:
-        """Undo a start past the attach: the sensor runs on in the pod (an ephemeral container
-        is never removed), which the session's evidence records before its abort. If the
-        session is closed already (a close raced the open, final review m-10), the record cannot
-        take it: the controller's log names the sensor and its pod instead."""
+        """Undo a start past the attach: the session's evidence records the sensor that runs on
+        before its abort."""
         pods.stop(session_id)
-        if attached is not None and not declare(session_id, SENSOR_LEFT):
-            scope = opened.get("scope")
-            where = (
-                f"{scope.get('namespace')}/{scope.get('name')}"
-                if isinstance(scope, dict)
-                else "its target pod"
-            )
-            logger.error(
-                "%s: sensor %s left attached in %s after the session closed: not on its record",
-                session_id,
-                sensor_name(session_id),
-                where,
-            )
+        if attached is not None:
+            leave(session_id, opened)
         ingest.close(session_id)
         roll_back(session_id)
         raise RequestRefused("not_started") from None
