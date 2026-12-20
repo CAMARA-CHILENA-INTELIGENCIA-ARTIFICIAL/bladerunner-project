@@ -625,6 +625,28 @@ def test_a_flood_bounds_each_turn_and_hides_no_later_use(
     assert len(watched.runner._carry) <= runner.MAX_CARRY
 
 
+def test_a_turn_reads_one_batch_and_not_all_that_waits(
+    watched: Watched, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.hunt.detectors import reader
+
+    watched.runner._reader._max_events = 10
+    for port in range(60):
+        watched.hunt.say("net", {**HONEY, "dst": "10.9.9.9", "port": 1024 + port})
+    reads: list[int] = []
+    real = reader.read_event
+
+    def counting(path: Path, seq: int) -> Any:
+        reads.append(seq)
+        return real(path, seq)
+
+    monkeypatch.setattr(reader, "read_event", counting)
+    for _ in range(3):
+        reads.clear()
+        watched.turn()
+        assert 10 <= len(reads) <= 12
+
+
 def test_the_verdicts_of_a_session_are_bounded(
     watched: Watched, monkeypatch: pytest.MonkeyPatch
 ) -> None:
