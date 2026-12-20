@@ -121,7 +121,7 @@ def test_default_limits_are_the_design_values() -> None:
     limits = SensorLimits()
     assert (limits.rate, limits.burst) == (50, 200)
     assert (limits.sensor_bytes, limits.session_bytes) == (50_000_000, 500_000_000)
-    assert (limits.inventory_reserve, limits.heartbeat_reserve) == (18_000_000, 4_000_000)
+    assert (limits.inventory_reserve, limits.heartbeat_reserve) == (11_900_000, 4_100_000)
 
 
 @pytest.mark.parametrize("name", ["rate", "burst", "sensor_bytes", "session_bytes"])
@@ -341,8 +341,42 @@ def test_a_flood_of_events_leaves_room_for_the_heartbeats_and_inventories() -> N
     assert hunt.statuses() == [{"sensor": "pod", "status": "DEGRADED", "reason": "limit_exceeded"}]
     assert hunt.session.limit_counts("pod")["sensor_bytes"] == 1
     assert _flood(hunt, "inventory", {"processes": []}) == 3
-    assert _flood(hunt, "heartbeat", {"stopped": 1}) == 2
+    assert [_beat(hunt, after=30) for _ in range(3)] == [True, True, False]
     assert hunt.session._uses["pod"].bytes == blocks.sensor_bytes  # the total is what it was
+
+
+def _beat(hunt: Hunt, *, after: float) -> bool:
+    """One heartbeat ``after`` seconds; whether it was stored."""
+    hunt.later(after)
+    try:
+        hunt.session.record("pod", "heartbeat", {"stopped": 1})
+    except LimitExceeded:
+        return False
+    return True
+
+
+def test_the_suspect_cannot_spend_what_is_kept_for_the_heartbeats() -> None:
+    """C R-1: the sensor sends a heartbeat at once when something stops or starts, and the suspect
+    chooses how often. Those are charged to the events' part: the reserve takes one each 30 s, so
+    with the rest spent one in 30 s is stored, for the longest life of a session."""
+    hunt = Hunt(limits=SensorLimits(sensor_bytes=4_100_000 + 6 * BLOCK_BYTES, inventory_reserve=0))
+    stored = [_beat(hunt, after=2) for _ in range(15 * 60)]  # half an hour, one each poll
+    assert sum(stored) == pytest.approx(6 + 1800 / 30, abs=4)
+    assert sum(stored[-450:]) == pytest.approx(900 / 30, abs=2)  # it never stops for good
+    assert all(_beat(hunt, after=30) for _ in range(900))  # and the 7.5 h that are left
+
+
+def test_the_early_heartbeats_are_the_events_while_there_is_room() -> None:
+    """They say at once that something woke, so nothing is dropped before it has to be."""
+    hunt = Hunt()
+    assert all(_beat(hunt, after=2) for _ in range(600))
+
+
+def test_a_heartbeat_a_little_late_or_early_is_at_its_rhythm() -> None:
+    """The log and the sockets delay each one differently."""
+    limits = SensorLimits(sensor_bytes=4_100_000, inventory_reserve=0, heartbeat_reserve=4_099_999)
+    hunt = Hunt(limits=limits)
+    assert all(_beat(hunt, after=delay) for _ in range(100) for delay in (33.0, 28.0, 30.0))
 
 
 def test_the_reserve_is_the_pod_sensors_only() -> None:
@@ -369,16 +403,39 @@ def test_a_flood_does_not_take_the_rate_of_the_heartbeats() -> None:
 
 
 def test_the_reserve_holds_what_the_longest_ttl_can_take() -> None:
-    """The inventories of a whole ``MAX_TTL``, each as large as the sensor can print, and the
+    """The inventories of a whole ``MAX_TTL``, each with all that the sensor lists, and the
     heartbeats of a whole ``MAX_LIFETIME``."""
+    from bladerunner.hunt import sensor_limits
     from bladerunner.hunt.session import MAX_LIFETIME, MAX_TTL
     from bladerunner.podsensor import sensor
 
     limits = SensorLimits()
-    inventories = MAX_TTL.total_seconds() / sensor.INVENTORY_S
-    heartbeats = MAX_LIFETIME.total_seconds() / sensor.HEARTBEAT_S
-    assert inventories * stored_bytes(sensor.MAX_LINE_BYTES) <= limits.inventory_reserve
-    assert heartbeats * BLOCK_BYTES <= limits.heartbeat_reserve
+    process = {"pid": 4_194_303, "uid": 2**32 - 2, "state": "S", "start": 2**53 - 1}
+    connection = {"dst": ":".join(["ffff"] * 8), "port": 65_535, "proto": "tcp"}
+    largest = {
+        "processes": [{**process, "threads": 4_194_303}] * sensor.MAX_INVENTORY_PROCS,
+        "processes_total": 4_194_303,
+        "connections": [{**connection, "state": "ESTABLISHED"}] * sensor.MAX_INVENTORY_NETS,
+        "connections_total": 4_194_303,
+        "truncated": False,
+        "pod_uid": "1f2e3d4c-0000-4000-8000-000000000001",
+    }
+    hunt = Hunt()
+    hunt.session.record("pod", "inventory", largest)
+    ((_, _, payload),) = hunt.recorder.events
+    assert (
+        len(payload["fields"]["processes"]) == 256 and len(payload["fields"]["connections"]) == 128
+    )
+    one = hunt.session._uses["pod"].bytes
+    assert one == 12 * BLOCK_BYTES
+    assert MAX_TTL.total_seconds() / sensor.INVENTORY_S * one <= limits.inventory_reserve
+
+    # the reserve takes one a little more often than the sensor sends them: a late one is not early
+    assert 0 < sensor.HEARTBEAT_S - sensor_limits.HEARTBEAT_EVERY_S <= 1
+    beats = MAX_LIFETIME.total_seconds() / sensor_limits.HEARTBEAT_EVERY_S
+    beats += sensor_limits.HEARTBEATS_AT_ONCE
+    assert beats * BLOCK_BYTES <= limits.heartbeat_reserve
+    assert limits.inventory_reserve + limits.heartbeat_reserve == 16_000_000
 
 
 def test_no_envelope_is_larger_than_what_is_charged_for_it(tmp_path: Path) -> None:

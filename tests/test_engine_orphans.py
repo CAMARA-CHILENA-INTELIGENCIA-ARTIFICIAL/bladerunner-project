@@ -459,7 +459,7 @@ def test_an_orphans_rights_end_eight_hours_after_it_opened_and_not_before(
     rig = make()
     opened = json.loads((rig.root / session_id / "session.json").read_bytes())["created_at"]
     ends = datetime.fromisoformat(opened).timestamp() + 8 * 3600
-    now = [ends - 2]
+    now = [ends - 3600]
     sender = GrantSender(
         K_GRANT,
         URL,
@@ -469,6 +469,10 @@ def test_an_orphans_rights_end_eight_hours_after_it_opened_and_not_before(
     )
     rig.sessions._grants = sender
     rig.sessions.revoke_orphans()
+    sender.send_pending()
+    assert rig.sessions.pending_revokes() == [session_id]
+    assert rig.call("status")["orphans"][0]["revoke"] == "asked"
+    now[0] = ends - 1
     sender.send_pending()
     assert rig.sessions.pending_revokes() == [session_id]
     assert rig.call("status")["orphans"][0]["revoke"] == "asked"
