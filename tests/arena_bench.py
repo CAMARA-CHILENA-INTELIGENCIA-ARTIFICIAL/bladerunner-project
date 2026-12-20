@@ -9,6 +9,7 @@ The proposer is played here: nothing in production proposes before c11-c13 of TA
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import importlib.util
 import io
 import json
@@ -56,6 +57,27 @@ def load_driver() -> ModuleType:
     sys.modules["arena_driver"] = module  # its dataclasses look themselves up there
     spec.loader.exec_module(module)
     return module
+
+
+def declare(session: Any, *detectors: str) -> None:
+    """Each proposal that ``session`` opens from here on is recorded as made by these detectors, as
+    the engine's own runner does: nothing else may say ``declared_by: "detectors"``."""
+    write = type(session)._write
+    said = [
+        {
+            "detector": name, "verdict": "detected", "evidence_refs": [], "declared_by": "detectors",
+        }
+        for name in detectors
+    ]  # fmt: skip
+
+    def declared(source: str, kind: str, payload: Any, *args: Any, **options: Any) -> Any:
+        if (source, kind) == ("session", "proposal_opened"):
+            payload = dataclasses.replace(
+                payload, content={**payload.content, "corroborations": said}
+            )
+        return write(session, source, kind, payload, *args, **options)
+
+    session._write = declared
 
 
 class FakeCluster:

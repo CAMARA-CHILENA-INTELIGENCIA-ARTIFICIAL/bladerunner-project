@@ -1122,3 +1122,47 @@ def test_the_engines_detectors_must_look_at_the_attempts_pod_and_not_fail(
 
 def test_a_run_without_a_containment_lasts_a_cycle_and_two_heartbeats() -> None:
     assert min(s.cycle_s for s in SCENARIOS.values()) * (DRIVER.CYCLES - 1) >= 2 * 30
+
+
+def test_an_unreachable_engine_without_evidence_may_have_left_a_containment(
+    make: Make, drive: Drive
+) -> None:
+    """Nothing was exported, so only the answer to the promotion can tell."""
+    cluster = make(unreachable=("promote", "--signed"), broken=(DRIVER.EVIDENCE,))
+    found = drive(cluster, S2)
+    assert isinstance(found.attempt, Discarded)
+    assert "promotion: refused: engine_unreachable" in found.problems
+    assert found.left and DRIVER.LEFT in DRIVER.report(found, SCENARIOS[S2])
+
+
+def test_a_false_alarm_after_the_release_is_a_problem_of_the_attempt(
+    make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    measure = DRIVER.measure_run
+
+    def again(*args: Any, **options: Any) -> Any:
+        run = measure(*args, **options)
+        acted = dataclasses.replace(
+            run.acted, proposals=run.acted.proposals + 1, reattacks=1, false_proposals=("x",)
+        )
+        return dataclasses.replace(run, acted=acted)
+
+    monkeypatch.setattr(DRIVER, "measure_run", again)
+    found = drive(make(), S2)
+    assert "x: proposed after the release, a false alarm" in found.problems
+
+
+def test_the_arenas_module_takes_it_down_even_if_the_cleaning_before_hangs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.integration import test_arena_kind as kind
+
+    class Hangs:
+        def kubectl(self, *args: str, **options: Any) -> Any:
+            raise subprocess.TimeoutExpired("kubectl", 180)
+
+    verbs: list[str] = []
+    monkeypatch.setattr(kind, "_arena", lambda verb, limit: verbs.append(verb))
+    with pytest.raises(subprocess.TimeoutExpired):
+        kind._unmount(Hangs(), ["hs-0123456789abcdef"])
+    assert verbs == ["down"]

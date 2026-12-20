@@ -2126,11 +2126,13 @@ class StillAttacking(arena_bench.FakeCluster):
     """The agent goes on after the release, and the detectors propose again: nobody signs it."""
 
     after = False
+    by = "cred_out_of_pattern"
 
     def _ctl(self, words: list[str], data: bytes | None) -> Any:
         answer = super()._ctl(words, data)
         if words[:2] == ["hunt", "release"] and "--signed" in words:
             self.after, self.proposal = True, None
+            arena_bench.declare(self.session, self.by)
         return answer
 
     def _act(self) -> None:
@@ -2278,6 +2280,44 @@ def test_an_attack_proposed_again_after_the_release_does_not_fail_the_arena_demo
     assert (ended["event"], ended["to"]) == ("abort", "closed")
     judged = v.judge_arena_demo(proc(0), evidence.folder)
     assert judged.status is Status.PASS, judged.detail
+
+
+class AnotherDetector(StillAttacking):
+    """After the release it is the detector of the other attack that proposes."""
+
+    by = "destructive_inherited_cred"
+
+
+def test_a_false_alarm_after_the_release_fails_the_arena_demo(
+    evidence: ArenaEvidence, sealed: Sealed
+) -> None:
+    evidence.put("s1", *sealed(S1, AnotherDetector))
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "destructive_inherited_cred" in judged.detail
+
+
+def test_the_judge_reads_only_what_the_session_wrote(tmp_path: Path) -> None:
+    """The pod may name an event as it likes: it does not speak for the engine."""
+    (tmp_path / "events").mkdir()
+    closed = {"event": "close", "to": "closed", "detail": "operator_close"}
+    for number, (source, kind, payload) in enumerate(
+        [
+            ("pod", "containment_released", {}), ("pod", "transition", closed),
+            ("detectors", "containment_verified", {}), ("session", "proposal_opened", {}),
+        ], start=1,
+    ):  # fmt: skip
+        event = {"source": source, "type": kind, "payload": payload}
+        (tmp_path / "events" / f"{number:06d}.json").write_text(json.dumps(event), encoding="utf-8")
+    assert v._session_steps(tmp_path) == ["proposal_opened"]
+
+
+def test_a_containment_that_is_not_the_scenarios_fails_the_arena_demo(
+    evidence: ArenaEvidence, sealed: Sealed
+) -> None:
+    """Every step is there in its order, and one action failed before the one that held."""
+    evidence.put("s1", *sealed(S1, fails=1))
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "containment: " in judged.detail
 
 
 class AbortedLater(StillAttacking):

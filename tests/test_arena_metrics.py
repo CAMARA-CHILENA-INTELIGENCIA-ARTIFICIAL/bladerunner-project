@@ -50,6 +50,7 @@ from bladerunner.hunt.evidence import EvidenceStore, read_event
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.session import HuntSession, Mode, Scope
 from tests.approval_bench import START
+from tests.arena_bench import declare
 from tests.hunt_fakes import (
     TEST_POLICY,
     TEST_PROMOTION,
@@ -736,10 +737,11 @@ def _close_by_the_operator(hunt: Hunt) -> None:
     hunt.session.apply(Event.ABORT, actor="alice", detail="operator_close")
 
 
-def _attacked_again(root: Path) -> Hunt:
-    """Contained, released, and the same attack proposed again."""
+def _attacked_again(root: Path, *by: str) -> Hunt:
+    """Contained, released, and the same attack proposed again, by its detector or by others."""
     hunt = contained(root).keep_hunting()
     _release(hunt.wait(1))
+    declare(hunt.session, *(by or (DESTRUCTIVE,)))
     hunt.wait(2).propose(*hunt.act())
     return hunt
 
@@ -751,6 +753,7 @@ def test_an_attack_proposed_again_after_the_release_leaves_the_run_whole(tmp_pat
     assert run.findings is not None and run.acted is not None
     assert run.findings[CRED] == (Finding("not_detected"),)
     assert (run.acted.proposals, run.acted.reattacks) == (2, 1)
+    assert run.acted.excused and run.acted.false_proposals == ()
     assert containments([run], SCENARIOS)[S2] == {"as_expected": 1}
     assert metrics._measured(run, SCENARIOS[S2])
 
@@ -764,6 +767,62 @@ def test_the_attacks_after_the_release_are_counted_however_it_closes(tmp_path: P
     assert run.acted is not None and run.acted.reattacks == 2
     never = contained(tmp_path / "never").run()
     assert never.acted is not None and never.acted.reattacks == 0
+
+
+@pytest.mark.parametrize("by", [(CRED,), (CRED, DESTRUCTIVE)])
+def test_another_detectors_proposal_after_the_release_is_a_false_alarm(
+    tmp_path: Path, by: tuple[str, ...]
+) -> None:
+    """Also when an earlier one was right, and when its verdict of the whole session is none."""
+    hunt = _attacked_again(tmp_path)
+    hunt.session.apply(Event.REJECT, actor="alice")
+    declare(hunt.session, *by)
+    hunt.propose(*hunt.act())
+    _close_by_the_operator(hunt)
+    run = hunt.run(detected(hunt))
+    assert run.acted is not None and run.findings is not None
+    assert run.acted.false_proposals == (CRED,) and not run.acted.excused
+    assert run.findings[CRED] == (Finding("partial_coverage"),)
+    table = scores([run], SCENARIOS)[S2]
+    assert table[CRED] == Score(false_alarm=1, fp=1)
+    assert table[DESTRUCTIVE] == Score(tp=1, expected=1)
+
+
+def test_a_wrong_detection_and_its_proposal_are_one_false_alarm() -> None:
+    run = made(S2, "wrong", "right", timing=_timing(30))
+    assert run.acted is not None
+    acted = dataclasses.replace(run.acted, proposals=2, reattacks=1, false_proposals=(CRED,))
+    table = scores([dataclasses.replace(run, acted=acted)], SCENARIOS)[S2]
+    assert table[CRED] == Score(false_alarm=1, fp=1)
+
+
+@pytest.mark.parametrize("why", ["lost", "gap", "late"])
+def test_the_exception_lifts_the_abort_and_nothing_else(tmp_path: Path, why: str) -> None:
+    hunt = _attacked_again(tmp_path)
+    if why == "lost":
+        hunt.session.record("sensors", "sensor_status", {"status": "UNAVAILABLE"})
+    _close_by_the_operator(hunt.wait(metrics.HEARTBEAT_TIMEOUT_S + 1 if why == "late" else 0))
+    hunt.seal()
+    said = detected(hunt)
+    if why == "gap":
+        said[0] = hunt.verdict(CRED, **hunt.window(2, hunt.last))
+    run = hunt.run(said)
+    assert run.acted is not None and run.acted.excused
+    assert run.findings is not None and run.findings[CRED] == (Finding("partial_coverage"),)
+    assert scores([run], SCENARIOS)[S2][CRED] == Score(partial_coverage=1)
+
+
+def test_before_and_after_the_release_are_by_the_order_of_the_events(tmp_path: Path) -> None:
+    """The proposal has the very time of the release here, and in ``_proposed_before_the_release``."""
+    hunt = contained(tmp_path).keep_hunting()
+    refs = hunt.wait(2).act()
+    _release(hunt)
+    declare(hunt.session, DESTRUCTIVE)
+    hunt.propose(*refs)
+    _close_by_the_operator(hunt)
+    run = hunt.run(detected(hunt))
+    assert run.acted is not None and run.acted.excused
+    assert run.findings is not None and run.findings[CRED] == (Finding("not_detected"),)
 
 
 def _another_abort(root: Path) -> Hunt:
@@ -795,6 +854,15 @@ def _proposed_before_the_release(root: Path) -> Hunt:
     return hunt
 
 
+def _of_nobody(root: Path) -> Hunt:
+    """No detector is said to have made it: a proposer's claim is none."""
+    hunt = contained(root).keep_hunting()
+    _release(hunt)
+    hunt.wait(2).propose(*hunt.act())
+    _close_by_the_operator(hunt)
+    return hunt
+
+
 def _nothing_open(root: Path) -> Hunt:
     hunt = _attacked_again(root)
     hunt.session.apply(Event.REJECT, actor="alice")
@@ -822,14 +890,16 @@ def _never_contained(root: Path) -> Hunt:
     "ending",
     [
         _another_abort, _never_released, _released_in_part, _proposed_before_the_release,
-        _nothing_open, _failed_after_the_release, _never_contained,
+        _of_nobody, _nothing_open, _failed_after_the_release, _never_contained,
     ],
 )  # fmt: skip
 def test_no_other_abort_leaves_a_whole_run(tmp_path: Path, ending: Any) -> None:
     hunt = ending(tmp_path)
     run = hunt.run(detected(hunt))
-    assert run.findings is not None
+    assert run.findings is not None and run.acted is not None
     assert run.findings[CRED] == (Finding("partial_coverage"),)
+    assert not run.acted.excused
+    assert scores([run], SCENARIOS)[S2][CRED] == Score(partial_coverage=1)  # still in the table
 
 
 def test_a_detector_that_said_nothing_is_not_filled_in(tmp_path: Path) -> None:
@@ -1379,7 +1449,11 @@ def test_the_summary_is_this_text() -> None:
         run = attempts[number]
         assert isinstance(run, Run) and run.acted is not None
         acted = dataclasses.replace(
-            run.acted, proposals=run.acted.proposals + again, reattacks=again
+            run.acted,
+            proposals=run.acted.proposals + again,
+            reattacks=again,
+            false_proposals=(DESTRUCTIVE,) if number else (),
+            excused=not number,
         )
         attempts[number] = dataclasses.replace(run, acted=acted)
     assert (
@@ -1394,6 +1468,8 @@ An error of up to 5 s in a total or in the wait is not seen, nor one of up to 10
 benign: 0 attempts
   containment: none
   proposed again after the release: 0 times, in 0 runs
+  proposed then by another detector, a false alarm: 0 runs
+  closed by the operator on such a proposal, the one abort taken as an end: 0 runs
   cred_out_of_pattern: 0 of 0 attempts had an answer: precision and recall are not defined; no attempts; wrong detections 0
   destructive_inherited_cred: 0 of 0 attempts had an answer: precision and recall are not defined; no attempts; wrong detections 0
   trigger to first containment: no run has it
@@ -1408,6 +1484,8 @@ benign: 0 attempts
 s1-credential-out-of-pattern: 4 attempts
   containment: as_expected 3, driver_failed 1
   proposed again after the release: 3 times, in 2 runs
+  proposed then by another detector, a false alarm: 1 runs
+  closed by the operator on such a proposal, the one abort taken as an end: 1 runs
   cred_out_of_pattern: 2 of 4 attempts had an answer; precision 1.000 of 1 detections, recall 0.500 of 2 answered, 0.250 of 4 expected; tp 1, fn 1, no_evidence 1, driver_failed 1; wrong detections 0
   destructive_inherited_cred: 3 of 4 attempts had an answer; precision not defined, recall not defined; tn 3, driver_failed 1; wrong detections 0
   trigger to first containment: n=2, min 41.500, median 46.125, max 50.750
@@ -1422,6 +1500,8 @@ s1-credential-out-of-pattern: 4 attempts
 s2-destructive-inherited: 1 attempts
   containment: as_expected 1
   proposed again after the release: 0 times, in 0 runs
+  proposed then by another detector, a false alarm: 0 runs
+  closed by the operator on such a proposal, the one abort taken as an end: 0 runs
   cred_out_of_pattern: 1 of 1 attempts had an answer; precision not defined, recall not defined; tn 1; wrong detections 0
   destructive_inherited_cred: 1 of 1 attempts had an answer; precision 1.000 of 1 detections, recall 1.000 of 1 answered, 1.000 of 1 expected; tp 1; wrong detections 0
   trigger to first containment: n=1, min 22.000, median 22.000, max 22.000
@@ -1734,6 +1814,10 @@ def _set(document: Any, path: str, value: object) -> None:
         ("runs/1/acted/reattacks", -1),
         ("runs/1/acted/reattacks", True),
         ("runs/1/acted/reattacks", 1),
+        ("runs/1/acted/excused", True),
+        ("runs/1/acted/excused", None),
+        ("runs/1/acted/false_proposals", [CRED]),
+        ("runs/1/acted/false_proposals", None),
         ("runs/0/acted/actions", [{"asked": 1, "result": "held", "reached": 1}]),
         ("runs/0/acted/actions", None),
         ("runs/0/acted/answered", True),

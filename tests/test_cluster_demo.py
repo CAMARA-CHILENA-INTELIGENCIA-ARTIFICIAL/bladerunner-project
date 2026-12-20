@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
+import shlex
 import subprocess  # nosec B404 - bash -n on the demo's own blocks
 import sys
 from pathlib import Path
@@ -188,6 +190,46 @@ def test_the_arena_demos_functions_open_sign_close_and_verify() -> None:
         assert needed in setup.code, needed
     for needed in ("SID=", "hunt start", "hunt close", "evidence verify", "--manifest-sha256"):
         assert needed in setup.code, needed
+
+
+@pytest.mark.parametrize(
+    ("changed", "value"),
+    [(None, ""), ("action", "release_containment"), ("session_id", "hs-2"), ("uid", "uid-2")],
+)
+def test_the_arena_demo_signs_only_what_it_asked_for(
+    tmp_path: Path, changed: str | None, value: str
+) -> None:
+    (setup,) = [b for b in _arena_blocks() if b.label == "setup"]
+    request: dict[str, Any] = {
+        "action": "promote_enforce", "session_id": "hs-1", "target": {"uid": "uid-1"},
+    }  # fmt: skip
+    if changed == "uid":
+        request["target"]["uid"] = value
+    elif changed is not None:
+        request[changed] = value
+    functions = "".join(
+        setup.code[setup.code.index(f"{name}() {{") :].partition("\n}\n")[0] + "\n}\n"
+        for name in ("pick", "sign_and_send")
+    )
+    script = f"""set -euo pipefail
+work={shlex.quote(tmp_path.as_posix())} repo=. SID=hs-1 POD_UID=uid-1
+real={shlex.quote(Path(sys.executable).as_posix())}
+PYTHON=python_or_signer
+python_or_signer() {{
+  if [[ "$1" == -m ]]; then echo signed >> "$work/signed"; echo SIG > "$4.sig"; else "$real" "$@"; fi
+}}
+ctl() {{ printf '%s' {shlex.quote(json.dumps(request))}; }}
+ctl_stdin() {{ cat > "$work/sent"; }}
+{functions}
+sign_and_send promote
+"""
+    done = subprocess.run(  # nosec B603 - the demo's own functions, with no cluster
+        [_bash(), "-s"], input=script, capture_output=True, text=True, check=False
+    )
+    right = changed is None
+    assert (done.returncode == 0) is right, done.stderr
+    assert (tmp_path / "signed").exists() is (tmp_path / "sent").exists() is right
+    assert right or "not what was asked to sign" in done.stderr
 
 
 def test_the_arena_document_says_what_it_does_not_show() -> None:
