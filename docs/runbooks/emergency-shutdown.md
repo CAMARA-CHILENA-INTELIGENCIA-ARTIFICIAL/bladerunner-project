@@ -21,7 +21,7 @@ What it does, in order:
    session's own Role (`br-hs-<16 hex>-observe`, `-contain` or `-cchia`) counts as a session
    role. It then deletes every session Role (a Role of one of those three names, which the
    `bladerunner-session-role` admission policy reserves to the granter), in every namespace. It deletes until none is left. The bindings go first: a pod
-   that never terminates (a lost node) does not keep them. Before deleting anything it prints,
+   that never terminates (a lost node) does not keep them. Before each pass deletes it prints,
    read only, what each contain Role names (its annotations: the target pod and its uid, the
    ReplicaSet, the Deployment, the HPA and the isolation policy): once the controller is gone,
    with its evidence, the contain Role is the last place that names them.
@@ -144,6 +144,29 @@ session_objects() {
     fi
   done <<<"$roles"
 }
+# Read only, before each pass deletes: what each contain Role names. Once the controller and its
+# evidence are gone, the contain Role is the last place that names the objects a contain grant
+# touched, and one that a process still running asked for again may name others. Step 5 prints
+# them all again with the containment left in place.
+br_annotation='{.metadata.annotations.bladerunner\.io'  # the contain Role's annotations
+contain_format="{range .items[*]}{.metadata.namespace}{\" \"}{.metadata.name}\
+{\" pod=\"}$br_annotation/target-pod}{\" pod-uid=\"}$br_annotation/target-pod-uid}\
+{\" replicaset=\"}$br_annotation/owner-replicaset}{\" deployment=\"}$br_annotation/owner-deployment}\
+{\" hpa=\"}$br_annotation/hpa}{\" isolation-policy=\"}$br_annotation/isolation-policy}{\"\\n\"}{end}"
+note_contain_grants() {
+  local grants ns name named line
+  if ! grants="$(kubectl get roles --all-namespaces -o jsonpath="$contain_format")"; then
+    echo "could not list the contain Roles: what they named is not printed" >&2
+    return 0
+  fi
+  while read -r ns name named; do
+    [[ -n "$ns" && "$name" =~ ^br-hs-[0-9a-f]{16}-contain$ ]] || continue
+    line="contain grant $name in $ns: $named"$'\n'
+    [[ "$contained" != *"$line"* ]] || continue
+    contained="$contained$line"
+    printf '%s' "$line"
+  done <<<"$grants"
+}
 delete_session_bindings() {
   local pass found kind ns name objects
   for pass in 1 2 3 4 5; do
@@ -152,6 +175,7 @@ delete_session_bindings() {
       echo "could not list the session RoleBindings and Roles (pass $pass)" >&2
       return 1
     fi
+    note_contain_grants  # after the list: every Role it deletes was there to be read
     while read -r kind ns name; do
       [[ -n "$kind" ]] || continue
       found=$((found + 1))
@@ -176,23 +200,6 @@ delete_session_bindings() {
   echo "session RoleBindings keep coming back: find what creates them" >&2
   return 1
 }
-# Read only, before anything is deleted: what each contain Role names. Once the controller and
-# its evidence are gone, the contain Role is the last place that names the objects a contain
-# grant touched; step 5 prints this again with the containment left in place.
-br_annotation='{.metadata.annotations.bladerunner\.io'  # the contain Role's annotations
-contain_format="{range .items[*]}{.metadata.namespace}{\" \"}{.metadata.name}\
-{\" pod=\"}$br_annotation/target-pod}{\" pod-uid=\"}$br_annotation/target-pod-uid}\
-{\" replicaset=\"}$br_annotation/owner-replicaset}{\" deployment=\"}$br_annotation/owner-deployment}\
-{\" hpa=\"}$br_annotation/hpa}{\" isolation-policy=\"}$br_annotation/isolation-policy}{\"\\n\"}{end}"
-if grants="$(kubectl get roles --all-namespaces -o jsonpath="$contain_format")"; then
-  while read -r ns name named; do
-    [[ -n "$ns" && "$name" =~ ^br-hs-[0-9a-f]{16}-contain$ ]] || continue
-    contained="${contained}contain grant $name in $ns: $named"$'\n'
-  done <<<"$grants"
-  printf '%s' "$contained"
-else
-  echo "could not list the contain Roles: what they named is not printed" >&2
-fi
 delete_session_bindings || echo "deleted again after the wait (step 4)" >&2
 ```
 <!-- runbook:end -->
@@ -302,7 +309,7 @@ in_place() {  # what is listed, then the kubectl arguments: its lines, or kubect
   return 1
 }
 if [[ -n "$contained" ]]; then
-  echo "the contain grants deleted in step 3 named:"
+  echo "the contain grants deleted named:"
   printf '%s' "$contained"
 fi
 if isolations="$(in_place "isolation policies" get networkpolicies.crd.projectcalico.org \
