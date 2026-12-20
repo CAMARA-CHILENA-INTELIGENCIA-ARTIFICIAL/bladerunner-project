@@ -78,8 +78,8 @@ _RUN_ID: Final = re.compile(r"run-[0-9a-f]{32}", re.ASCII)
 _NAMESPACE: Final = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?", re.ASCII)
 _SIGKILL: Final = 9
 # Before CCHIA's argv. The limits are hard, so nothing of the run can raise them. RLIMIT_NPROC counts
-# every thread of this uid on the node (the granter's too, in its own pod); this process itself has no such limit, so
-# it still starts the threads that cancel a run and sweeps.
+# every thread of this uid on the node (the granter's too, in its own pod); this process itself
+# has no such limit, so it still starts the threads that cancel a run and sweeps.
 LAUNCHER: Final = (
     sys.executable,
     "-I",

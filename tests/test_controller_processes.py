@@ -316,6 +316,36 @@ def test_the_granter_process_serves_orders_signed_with_k_grant(tmp_path: Path) -
         runtime.stop()
 
 
+@pytest.mark.parametrize(
+    ("env", "answer"),
+    [({}, "cchia_off"), ({"BLADERUNNER_CCHIA": "on"}, "no_cchia_binding")],
+)
+def test_the_granter_process_issues_cchias_token_only_when_told_that_cchia_is_on(
+    tmp_path: Path, env: dict[str, str], answer: str
+) -> None:
+    port = _free_port()
+    fields = {"k_grant_file": "/keys/k_grant", "namespaces": ["agents"]}
+    fields = {**fields, "listen_host": "127.0.0.1", "listen_port": port}
+    settings = GranterSettings.load(_write(tmp_path, "granter.json", fields))
+    spy = SpyClient(
+        {"/apis/rbac.authorization.k8s.io/v1/namespaces/agents/rolebindings": {"items": []}}
+    )
+    runtime = build_granter(settings, env=env, load_key=_keys, client_factory=lambda env: spy)
+    runtime.start()
+    try:
+        order = new_order(
+            kind=KIND_GRANT,
+            session_id="hs-0123456789abcdef",
+            decision_id=None,
+            action="cchia_token",
+            target=POD,
+            now=__import__("time").time() + 1,
+        )
+        assert _post(port, sign_order(K_GRANT, order))["detail"] == answer
+    finally:
+        runtime.stop()
+
+
 def test_the_granter_process_reaps_the_session_bindings_of_its_namespaces(tmp_path: Path) -> None:
     settings = GranterSettings.load(
         _write(

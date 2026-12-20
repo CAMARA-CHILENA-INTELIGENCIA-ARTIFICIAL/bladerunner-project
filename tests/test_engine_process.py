@@ -24,6 +24,7 @@ from bladerunner.controller.settings import (
     EngineSettings,
     cchia_switch,
 )
+from bladerunner.engine import engine_process
 from bladerunner.engine.engine_process import build_engine
 from bladerunner.hunt.evidence import timeline
 from bladerunner.hunt.lifecycle import Event
@@ -90,6 +91,22 @@ def test_a_session_with_cchia_off_says_so_in_its_evidence(
     assert [(e["type"], e["payload"]) for e in found] == [
         ("cchia_off", {"status": "not_run", "reason": "disabled_by_configuration"})
     ]
+
+
+def test_the_engine_command_reads_the_switch_from_its_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _with_cchia(tmp_path, _section(tmp_path))
+    built: list[Any] = []
+    monkeypatch.setattr(engine_process, "load_order_key", _keys)
+    monkeypatch.setattr(
+        engine_process, "_main", lambda argv, name, load, build: built.append(build(settings)) or 0
+    )
+    monkeypatch.delenv("BLADERUNNER_CCHIA", raising=False)
+    assert engine_process.main([]) == 0
+    monkeypatch.setenv("BLADERUNNER_CCHIA", "on")
+    assert engine_process.main([]) == 0
+    assert [runtime.sessions.assessed for runtime in built] == [False, True]
 
 
 def test_the_switch_takes_on_or_off_and_on_needs_the_section(tmp_path: Path) -> None:
