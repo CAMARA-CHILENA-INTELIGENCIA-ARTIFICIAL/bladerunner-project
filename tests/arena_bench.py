@@ -63,7 +63,9 @@ class FakeCluster:
 
     ``proposer``: play the detectors' proposals. An action is applied and only ``verify_s`` later
     verified, as the product's checker does; the first ``fails`` of them do not hold. Without
-    ``shared`` the pod does not share its processes: it is isolated, and not suspended. ``cut``: words
+    ``shared`` the pod does not share its processes: it is isolated, and not suspended.
+    ``jumps``: the engine's machine counts 0.9 s a second and puts its wall clock 3 s forward every
+    30 s, as kind's did. ``cut``: words
     of a call that is carried out but whose answer never comes. ``broken``: calls that fail, by a text their
     arguments hold. ``tamper`` changes the bytes of an answer."""
 
@@ -80,6 +82,7 @@ class FakeCluster:
         verify_s: float = 20.0,
         fails: int = 0,
         shared: bool = True,
+        jumps: bool = False,
         cut: tuple[str, ...] = (),
     ) -> None:
         self.clock = ManualClock(datetime.now(timezone.utc), 1000.0)
@@ -93,7 +96,7 @@ class FakeCluster:
         self.proposer, self.cchia, self.broken = proposer, cchia, broken
         self.tamper = tamper or (lambda args, data: data)
         self.verify_s, self.fails, self.cut = verify_s, fails, cut
-        self.shared = shared
+        self.shared, self.jumps = shared, jumps
         self.applied: tuple[Any, float] | None = None  # the action not verified yet, and when it is
         self.calls: list[list[str]] = []
         self.scenario: dict[str, Any] = {}
@@ -318,6 +321,12 @@ class FakeCluster:
             stream = io.BytesIO()
             _export_session(str(self.rig.root), session_id, stream)
             return 0, self.tamper(["export"], stream.getvalue()), ""
+        if script == getattr(DRIVER, "CLOCK_SCRIPT", None):
+            real = self.clock.monotonic()
+            jumps = 3.0 * int(real // 30) if self.jumps else 0.0
+            wall, mono = (0.9 * real + jumps, 0.9 * real) if self.jumps else (real, real)
+            answer = json.dumps({"wall": 1_800_000_000 + wall, "mono": 500 + mono}).encode()
+            return 0, self.tamper(["clocks"], answer), ""
         assert script == DRIVER.HASH_SCRIPT
         text, argv = io.StringIO(), sys.argv
         sys.argv = ["-c", str(self.rig.root), session_id]

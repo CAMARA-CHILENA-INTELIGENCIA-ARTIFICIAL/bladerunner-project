@@ -936,3 +936,66 @@ def test_a_single_run_is_kept_with_its_commit(
     (record,) = tmp_path.glob("benign-*.json")
     kept = json.loads(record.read_text(encoding="utf-8"))
     assert (kept["commit"], kept["batch"]) == ("c" * 40, None)
+
+
+# --- The engine's clock -------------------------------------------------------------------
+
+
+def test_the_engines_clocks_are_read_next_to_the_drivers_through_the_session(
+    make: Make, drive: Drive, tmp_path: Path
+) -> None:
+    found = drive(make(jumps=True), "benign")
+    ours = [(one.before, one.after) for one in found.clocks]
+    assert all(before <= after for before, after in ours) and ours == sorted(ours)
+    assert ours[-1][1] - ours[0][0] >= 40  # from the opening to the close
+    assert max(b[0] - a[0] for a, b in zip(ours, ours[1:])) < DRIVER.CLOCKS_S + 2
+    drift = DRIVER.drift(found.clocks)
+    assert drift.rate == pytest.approx(0.9, abs=0.02)
+    assert drift.jump == pytest.approx(3.0, abs=0.01)
+    assert 2 < drift.interval < 5
+    (record,) = (tmp_path / "out").glob("*.json")
+    kept = json.loads(record.read_text(encoding="utf-8"))["clocks"]
+    assert len(kept) == len(ours)
+    assert set(kept[0]) == {"before", "after", "host_wall", "wall", "mono"}
+    said = DRIVER.report(found, SCENARIOS["benign"])
+    assert "the engine's wall clock: largest jump 3.0 s" in said
+
+
+def test_a_steady_clock_says_so() -> None:
+    read = [DRIVER.Clocks(t, t + 0.2, 9 + t, 70 + t, 5 + t) for t in (0.0, 5.0, 10.0)]
+    drift = DRIVER.drift(read)
+    assert drift.rate == pytest.approx(1) and drift.jump == pytest.approx(0)
+    assert drift.interval == pytest.approx(0)
+    assert DRIVER.drift(read[:1]) is None and DRIVER.drift([]) is None
+
+
+def test_the_largest_error_of_an_interval_can_be_between_any_two_readings() -> None:
+    # It goes 2 s back and then 3 s forward: the ends alone would say 1.
+    walls = [(0.0, 0.0), (10.0, 8.0), (20.0, 21.0)]
+    read = [DRIVER.Clocks(t, t, t, wall, t) for t, wall in walls]
+    assert DRIVER.drift(read).interval == pytest.approx(3)
+
+
+@pytest.mark.parametrize("answer", [b"", b"{}", b"[]", b'{"wall": "x", "mono": 1}'])
+def test_clocks_that_cannot_be_read_do_not_spoil_the_attempt(
+    make: Make, drive: Drive, answer: bytes
+) -> None:
+    cluster = make(tamper=lambda args, data: answer if args == ["clocks"] else data)
+    found = drive(cluster, "benign")
+    assert isinstance(found.attempt, Run)
+    assert found.clocks == []
+    assert "the engine's wall clock: not compared" in DRIVER.report(found, SCENARIOS["benign"])
+
+
+def test_the_baseline_says_the_largest_error_of_its_engines_clock(tmp_path: Path) -> None:
+    class Jumpy(Batch):
+        def attempt(self, scenario: Any, number: int, *, propose: bool = True) -> Any:
+            found = super().attempt(scenario, number, propose=propose)
+            if scenario.id == S2:
+                found.clocks = [DRIVER.Clocks(t, t, t, w, t) for t, w in ((0.0, 0.0), (9.0, 11.5))]
+            return found
+
+    run_baseline(Jumpy(), tmp_path, [])
+    text = (tmp_path / "b" / "m1-kind.md").read_text(encoding="utf-8")
+    assert "Largest error seen in an interval of the engine's wall clock: 2.5 s" in text
+    assert "in 2 of 6 attempts" in text
