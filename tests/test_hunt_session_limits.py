@@ -20,6 +20,7 @@ from bladerunner.hunt.events.schema import validate_event
 from bladerunner.hunt.events.windows import evidence_windows
 from bladerunner.hunt.evidence import EvidenceStore
 from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.quota import BLOCK_BYTES, EVENT_ENVELOPE_BYTES, stored_bytes
 from bladerunner.hunt.session import (
     EvidenceError,
     HuntSession,
@@ -105,7 +106,7 @@ def size_of_one(source: str = "pod") -> int:
     hunt = Hunt()
     hunt.record(source)
     [(_, _, payload)] = hunt.recorder.events
-    return len(json.dumps(payload, separators=(",", ":")))
+    return stored_bytes(len(json.dumps(payload, separators=(",", ":"))))
 
 
 # --- SensorLimits -------------------------------------------------------------------------------
@@ -283,6 +284,58 @@ def test_the_session_writes_about_sensors_without_their_bucket() -> None:
 # --- bytes --------------------------------------------------------------------------------------
 
 
+def test_sensor_limits_charge_4_kib_blocks() -> None:
+    """A small event takes a whole block of the evidence volume, and is charged one: a sensor
+    cannot spend more of the shared quota than its limit says."""
+    assert size_of_one() == BLOCK_BYTES == 4096
+    hunt = Hunt(limits=SensorLimits(sensor_bytes=3 * BLOCK_BYTES - 1))
+    hunt.record()
+    hunt.record()
+    hunt.drop()  # two blocks and a byte less than one more
+    assert hunt.stored() == 2
+    shared = Hunt(limits=SensorLimits(session_bytes=2 * BLOCK_BYTES))
+    shared.record("pod-a")
+    shared.record("pod-b")
+    shared.drop("pod-a")
+
+
+@pytest.mark.parametrize(
+    ("size", "blocks"),
+    [
+        (0, 1),
+        (BLOCK_BYTES - EVENT_ENVELOPE_BYTES, 1),
+        (BLOCK_BYTES - EVENT_ENVELOPE_BYTES + 1, 2),
+        (256 * 1024, 65),
+    ],
+)
+def test_an_event_is_charged_with_what_the_evidence_adds_to_it(size: int, blocks: int) -> None:
+    assert stored_bytes(size) == blocks * BLOCK_BYTES
+
+
+def test_a_sensors_events_take_no_more_disk_than_its_limit(tmp_path: Path) -> None:
+    """Measured on the files: what the limit charges is at least what the volume loses."""
+    limit = 8 * BLOCK_BYTES
+    clock = ManualClock(START, 1000.0)
+    session = HuntSession(
+        SCOPE,
+        TTL,
+        opened_by="alice",
+        open_recorder=lambda info: EvidenceStore(tmp_path, info, clock=clock),
+        clock=clock,
+        limits=SensorLimits(sensor_bytes=limit),
+        policy=TEST_POLICY,
+    )
+    for n in range(20):
+        with contextlib.suppress(LimitExceeded):
+            session.record("pod", "exec", {"pid": n, "cwd": "/d" * (400 * (n % 4))})
+    used = stored = 0
+    for path in (tmp_path / session.info.session_id / "events").iterdir():
+        if json.loads(path.read_bytes())["source"] == "pod":
+            stored += 1
+            used += -(-path.stat().st_size // BLOCK_BYTES) * BLOCK_BYTES
+    assert stored >= 4 and used <= limit
+
+
 def test_a_sensor_stores_up_to_its_bytes_exactly() -> None:
     one = size_of_one()
     hunt = Hunt(limits=SensorLimits(sensor_bytes=2 * one))
@@ -301,7 +354,7 @@ def test_an_event_bigger_than_the_room_left_is_not_stored() -> None:
     hunt = Hunt(limits=SensorLimits(sensor_bytes=2 * one))
     hunt.record()
     with pytest.raises(LimitExceeded):
-        hunt.session.record("pod", "exec", {"pid": 1, "cwd": "/a/long/working/directory"})
+        hunt.session.record("pod", "exec", {"pid": 1, "argv": ["x" * 500] * 10})  # two blocks
     hunt.record()  # what fits is still accepted
     assert hunt.stored() == 2
 
@@ -519,7 +572,7 @@ def test_rotating_source_names_write_a_bounded_number_of_files(tmp_path: Path) -
         opened_by="alice",
         open_recorder=lambda info: EvidenceStore(tmp_path, info, clock=clock),
         clock=clock,
-        limits=SensorLimits(session_bytes=1000),
+        limits=SensorLimits(session_bytes=5 * BLOCK_BYTES),
         policy=TEST_POLICY,
     )
     logging.disable(logging.CRITICAL)
