@@ -58,6 +58,7 @@ WHOLE = (
     "resume_unverified",
     "isolation_policy_released",
     "quarantine_label_released",
+    "deployment_replicas_1",
     "deployment_released",
     "hpa_released",
 )

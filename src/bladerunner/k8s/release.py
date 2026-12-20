@@ -22,7 +22,8 @@ release that is repeated writes only what is left.
 2. **Policy.** Deleted by the uid read, only if it is the one the session made, and gone when a
    read after it says so.
 3. **Label.** Removed only while it names the session.
-4. **Pins.** ``k8s.pins``, with the prior values of the order, which come from the evidence.
+4. **Pins.** ``k8s.pins``, with the prior values of the order, which come from the evidence, and
+   the pins it may have with no answer (``uncertain``): held and with no record, those are not done.
 
 A pod that is gone or was replaced (another uid) has nothing to resume nor a label: both steps are
 ``not_applicable`` and the rest goes on.
@@ -89,13 +90,17 @@ def release_steps(
     if order.scope.deployment is not None:
         paused = None if what.deployment is None else pin_verbs.prior_of(what.deployment)
         prior = paused if type(paused) is bool else None
-        deployment = pin_verbs.release_deployment(cluster, order.session_id, prior, note)
+        deployment = pin_verbs.release_deployment(
+            cluster, order.session_id, prior, note, uncertain="deployment" in what.uncertain
+        )
     whole = done(deployment)
     hpa = f"hpa_{codes.PIN_NOT_IN_SCOPE}"
     if order.scope.hpa is not None:
         policies = None if what.hpa is None else pin_verbs.prior_of(what.hpa)
         before = policies if type(policies) is dict else None
-        hpa = pin_verbs.release_hpa(cluster, order.session_id, before, note)
+        hpa = pin_verbs.release_hpa(
+            cluster, order.session_id, before, note, uncertain="hpa" in what.uncertain
+        )
     return done(hpa) and whole
 
 

@@ -556,12 +556,12 @@ def test_release_is_idempotent() -> None:
 def test_a_release_of_an_object_pinned_before_the_session_without_a_record_writes_nothing() -> None:
     """The prior value was the pinned one (a Deployment paused by its owner, an HPA already
     Disabled both ways): with no record, the object still pinned is the prior value, not a pin
-    left in place, so the release is absent (released already), never a mismatch."""
+    left in place, so nothing is written, and the answer says that it is left so."""
     spy = _spy(deployment={"paused": True}, hpa={"behavior": _behaviour("Disabled", "Disabled")})
     cluster = _cluster(spy)
     for _ in range(2):
-        assert pins.release_deployment(cluster, SESSION, True) == pins.DEPLOYMENT_PIN_ABSENT
-        assert pins.release_hpa(cluster, SESSION, dict(BOTH_DISABLED)) == pins.HPA_PIN_ABSENT
+        assert pins.release_deployment(cluster, SESSION, True) == pins.DEPLOYMENT_LEFT_PAUSED
+        assert pins.release_hpa(cluster, SESSION, dict(BOTH_DISABLED)) == pins.HPA_LEFT_DISABLED
     assert spy.calls == []
 
 
@@ -608,7 +608,11 @@ def test_a_record_that_disagrees_with_the_evidence_is_declared_and_not_followed(
         released = pins.release_deployment(cluster, SESSION, False, notes.append)
         assert released == pins.DEPLOYMENT_RELEASED
         assert pins.release_hpa(cluster, SESSION, MAX, notes.append) == pins.HPA_RELEASED
-        assert notes == [pins.DEPLOYMENT_RECORD_DIFFERS, pins.HPA_RECORD_DIFFERS]
+        said = [note for note in notes if "_record_" in note]
+        if forged:
+            assert said == [pins.DEPLOYMENT_RECORD_DIFFERS, pins.HPA_RECORD_DIFFERS]
+        else:
+            assert said == [pins.DEPLOYMENT_RECORD_MISSING, pins.HPA_RECORD_MISSING]
         assert _obj(spy, DEPLOY_PATH)["spec"]["paused"] is False
         assert KEY not in (_obj(spy, DEPLOY_PATH)["metadata"].get("annotations") or {})
 
@@ -827,7 +831,7 @@ def test_the_codes_are_identifier_codes_and_each_is_classified() -> None:
             "PRIOR" not in k or k.endswith("_PRIOR_UNKNOWN")
         )  # the prior values' notes (b9): test_k8s_rung1
     }
-    assert len(codes) == 37  # suspend pins the HPA (Lb9 fix round 1): nothing deferred
+    assert len(codes) == 41  # suspend pins the HPA (Lb9 fix round 1): nothing deferred
     for code in codes:
         assert re.fullmatch(r"(deployment|hpa|pin_replicaset)_[a-z]+(_[a-z]+)*", code), code
         assert Outcome(True, code).detail == code
@@ -842,6 +846,10 @@ def test_the_codes_are_identifier_codes_and_each_is_classified() -> None:
         pins.HPA_PIN_CHANGED,
         pins.DEPLOYMENT_RECORD_DIFFERS,
         pins.HPA_RECORD_DIFFERS,
+        pins.DEPLOYMENT_RECORD_MISSING,
+        pins.HPA_RECORD_MISSING,
+        pins.DEPLOYMENT_STILL_PAUSED,
+        pins.HPA_STILL_DISABLED,
         pins.PIN_REPLICASET_NOT_ADMITTED,
         pins.PIN_REPLICASET_INEFFECTIVE_NOTREADY,
         pins.PIN_REPLICASET_NOT_APPLICABLE,

@@ -595,6 +595,18 @@ def test_the_suspend_result_says_when_a_stopper_may_have_signalled() -> None:
     )
 
 
+def test_a_suspension_says_the_scale_its_pins_found() -> None:
+    """The release compares them: a change made meanwhile by somebody else is said."""
+    spy = Rung1Spy(exit_code=7)
+    _hpa_behavior(spy)
+    for path, scale in ((DEPLOY_PATH, {"replicas": 2}), (HPA_PATH, {"maxReplicas": 5})):
+        found = spy.objects[path]
+        assert isinstance(found, dict)
+        found["spec"].update(scale)
+    outcome = _suspend(spy)
+    assert outcome.ok and {"deployment_replicas_2", "hpa_bounds_1_5"} <= set(outcome.notes)
+
+
 # --- the pins' prior values travel as notes --------------------------------------------------
 
 

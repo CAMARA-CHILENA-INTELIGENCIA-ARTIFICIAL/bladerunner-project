@@ -606,8 +606,23 @@ def test_a_release_order_carries_what_the_evidence_says_was_applied() -> None:
         "signal": True,
         "deployment": "deployment_prior_unpaused",
         "hpa": "hpa_prior_up_max_down_min",
+        "uncertain": [],
     }
+    unsure = _order(action="release_containment", release=OrderRelease(True, uncertain=("hpa",)))
+    assert _releasing().verify(sign_order(K_ACT, unsure)) == unsure
     assert _releasing().verify(envelope) == order
+
+
+@pytest.mark.parametrize(
+    "value", [None, "hpa", ["pod"], ["hpa", "deployment"], ["hpa", "hpa"], [["hpa"]]]
+)
+def test_a_release_order_with_other_uncertain_pins_is_refused(value: object) -> None:
+    from bladerunner.hunt.canonical import canonical
+
+    fields = json.loads(sign_order(K_ACT, _order(action="release_containment", release=RELEASE)))
+    fields["order"]["release"]["uncertain"] = value
+    fields["mac"] = K_ACT._mac(canonical(fields["order"]))
+    assert _refused(_releasing(), json.dumps(fields).encode()) == "malformed"
 
 
 def test_only_a_release_carries_one_and_it_always_does() -> None:

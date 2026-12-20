@@ -123,7 +123,8 @@ _TARGET_FIELDS: Final = frozenset({"kind", "namespace", "name", "uid"})
 _SCOPE_FIELDS: Final = frozenset({"pod", "replicaset", "deployment", "hpa"})
 _OBJECT_FIELDS: Final = frozenset({"name", "uid"})
 _ISOLATION_FIELDS: Final = frozenset({"form", "hash"})
-_RELEASE_FIELDS: Final = frozenset({"signal", "deployment", "hpa"})
+_RELEASE_FIELDS: Final = frozenset({"signal", "deployment", "hpa", "uncertain"})
+_PINS: Final = ("deployment", "hpa")
 _PRIOR: Final = re.compile(r"^(deployment|hpa)_prior_[a-z_]{1,48}$")  # ``k8s.pins``
 _HASH: Final = re.compile(r"^[a-z0-9]{1,63}$")  # a ``pod-template-hash``
 
@@ -300,14 +301,17 @@ def _read_isolation(value: object) -> OrderIsolation:
 class OrderRelease:
     """What a release has to undo, as the session's evidence has it (``hunt.release``): whether a
     stopper may have signalled, and the note of the value each pin changed (``k8s.pins``), None
-    when the evidence has none."""
+    when the evidence has none. ``uncertain`` are the pins, in this order, that may have been
+    applied with no answer that says so and no prior value: held, they are not "never pinned"."""
 
     signal: bool
     deployment: str | None = None
     hpa: str | None = None
+    uncertain: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        ok = type(self.signal) is bool
+        ok = type(self.signal) is bool and type(self.uncertain) is tuple
+        ok = ok and self.uncertain == tuple(pin for pin in _PINS if pin in self.uncertain)
         for pin, note in (("deployment", self.deployment), ("hpa", self.hpa)):
             if note is not None:
                 found = _PRIOR.fullmatch(note) if type(note) is str else None
@@ -316,13 +320,20 @@ class OrderRelease:
             raise ValueError("malformed release")
 
     def fields(self) -> dict[str, object]:
-        return {"signal": self.signal, "deployment": self.deployment, "hpa": self.hpa}
+        return {
+            "signal": self.signal,
+            "deployment": self.deployment,
+            "hpa": self.hpa,
+            "uncertain": list(self.uncertain),
+        }
 
 
 def _read_release(value: object) -> OrderRelease:
     if type(value) is not dict or set(value) != _RELEASE_FIELDS:
         raise ValueError("release fields")
-    return OrderRelease(**value)
+    if type(value["uncertain"]) is not list:
+        raise ValueError("release fields")
+    return OrderRelease(**{**value, "uncertain": tuple(value["uncertain"])})
 
 
 @dataclass(frozen=True)
