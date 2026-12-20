@@ -10,7 +10,8 @@ give the same decision. It runs these steps, in this order:
 1. the proposal is valid;
 2. the session is in ``proposal`` and has not expired on either clock;
 3. the target is the session's scope object, and its namespace is huntable;
-4. every evidence reference, the proposal's and its corroborations', exists in the session;
+4. every evidence reference, the proposal's and its corroborations', exists in the session, and a
+   corroboration that cites a detector's verdict says what that verdict says (ADR-012);
 5. the action belongs to the rung in the policy, and the rung is not below the action's own
    (``ACTION_RUNGS``), even in a ``Policy`` built by hand;
 6. ``observe`` mode only proposes, at every rung;
@@ -81,8 +82,8 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, NoReturn, cast
 
@@ -97,7 +98,7 @@ from bladerunner.approval.verifier import (
     VerifiedApproval,
 )
 from bladerunner.hunt.clock import Clock
-from bladerunner.hunt.corroborations import corroborations_sha256
+from bladerunner.hunt.corroborations import corroborates, corroborations_sha256, declared_by
 from bladerunner.hunt.gate import (
     CANCELED_AFTER_START,
     CancelToken,
@@ -208,6 +209,7 @@ SESSION_EXPIRED = "session_expired"
 TARGET_OUT_OF_SCOPE = "target_out_of_scope"
 NAMESPACE_NOT_HUNTABLE = "namespace_not_huntable"
 EVIDENCE_MISSING = "evidence_missing"
+DETECTOR_VERDICT_MISMATCH = "detector_verdict_mismatch"
 TARGET_NOT_FOUND = "target_not_found"
 TARGET_UID_MISMATCH = "target_uid_mismatch"
 # The resolver failed (not a 404, which is ``target_not_found``): nothing is opened or authorized.
@@ -232,6 +234,7 @@ REJECT_REASONS = frozenset(
         TARGET_OUT_OF_SCOPE,
         NAMESPACE_NOT_HUNTABLE,
         EVIDENCE_MISSING,
+        DETECTOR_VERDICT_MISMATCH,
         TARGET_NOT_FOUND,
         TARGET_UID_MISMATCH,
         TARGET_UNRESOLVED,
@@ -325,6 +328,7 @@ class SessionView:
     transitions: int
     evidence_ids: frozenset[str]
     justifications: frozenset[str]
+    detector_verdicts: Mapping[str, tuple[str, str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         checks: tuple[tuple[bool, str], ...] = (
@@ -346,6 +350,7 @@ class SessionView:
                 and all(_matches(_SHA256, item) for item in self.justifications),
                 "justifications",
             ),
+            (_verdict_events(self.detector_verdicts), "detector_verdicts"),
         )
         for ok, name in checks:
             _require(ok, f"session view: {name} is malformed")
@@ -353,6 +358,16 @@ class SessionView:
 
 def _matches(pattern: str, value: object) -> bool:
     return type(value) is str and re.fullmatch(pattern, value) is not None
+
+
+def _verdict_events(value: object) -> bool:
+    return isinstance(value, Mapping) and all(
+        type(ref) is str
+        and type(said) is tuple
+        and len(said) == 2
+        and all(type(text) is str for text in said)
+        for ref, said in value.items()
+    )
 
 
 def _strings(value: object) -> bool:
@@ -403,10 +418,20 @@ def _hard_failure(
         refs.update(verdict.evidence_refs)
     if not refs <= session.evidence_ids:
         return EVIDENCE_MISSING
+    if _contradicts(proposal, session.detector_verdicts):
+        return DETECTOR_VERDICT_MISMATCH
     rung, action = Rung(proposal.rung), ActionName(proposal.action)
     if action not in policy.rung_actions.get(rung, ()) or rung < ACTION_RUNGS[action]:
         return ACTION_NOT_IN_RUNG
     return None
+
+
+def _contradicts(proposal: Proposal, written: Mapping[str, tuple[str, str]]) -> bool:
+    """Whether a corroboration cites the event of a detector that says something else."""
+    return any(
+        declared_by(verdict.detector, verdict.verdict, verdict.evidence_refs, written) is None
+        for verdict in proposal.corroborations
+    )
 
 
 # What ``evaluate`` reads of an approval: its payload and who signed it. ``decide`` passes
@@ -522,8 +547,9 @@ def evaluate(
     # Step 6.
     if session.mode is Mode.OBSERVE:
         reasons.append(OBSERVE_MODE)
-    # Step 7: distinct detectors, every reference already checked in step 4.
-    detectors = len({verdict.detector for verdict in valid.corroborations})
+    # Step 7: distinct detectors, every reference already checked in step 4. What a detector did
+    # not detect supports nothing, whoever says it.
+    detectors = len({v.detector for v in valid.corroborations if corroborates(v.verdict)})
     eligible = int(requested)
     while eligible > Rung.OBSERVE and _threshold(policy, Rung(eligible)) > detectors:
         eligible -= 1
@@ -538,7 +564,7 @@ def evaluate(
         eligible = next_rung
         reasons.append(SKIP_NOT_SIGNED)
     # Step 9.
-    if requested >= Rung.REVOKE and not valid.corroborations:
+    if requested >= Rung.REVOKE and not detectors:
         reasons.append(CORROBORATION_MISSING)
     if requires_signature and not matching:
         reasons.append(SIGNATURE_MISSING)
@@ -686,6 +712,8 @@ def _scope_failure(proposal: Proposal, view: EngineView, policy: Policy) -> str 
         refs.update(verdict.evidence_refs)
     if not refs <= view.evidence_ids:
         return EVIDENCE_MISSING
+    if _contradicts(proposal, view.detector_verdicts):
+        return DETECTOR_VERDICT_MISMATCH
     return None
 
 
@@ -1021,7 +1049,8 @@ class PolicyEngine(_ReleaseTurn):
         """Open ``proposal`` in the session, the only way to ``propose``.
 
         It checks the proposal (step 1), its target against the scope and the allow-list
-        (step 3), and that everything it cites is stored (step 4). If any fails, the session
+        (step 3), and that everything it cites is stored and no detector's verdict it cites says
+        something else (step 4). If any fails, the session
         records a ``policy_decision`` with outcome ``reject`` and the reason, nothing is opened,
         and ``ProposalRejected`` is raised. Otherwise ``proposal_opened`` holds the whole
         proposal: its corroborations and its skip justification as well as the draft.
@@ -1136,6 +1165,7 @@ class PolicyEngine(_ReleaseTurn):
                 transitions=view.transitions,
                 evidence_ids=view.evidence_ids,
                 justifications=view.justifications,
+                detector_verdicts=view.detector_verdicts,
             )
             decision = evaluate(
                 proposal, ladder, seen, self._policy, checked, view.now_wall, view.now_mono

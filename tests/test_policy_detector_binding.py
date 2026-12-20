@@ -26,7 +26,7 @@ from bladerunner.policy.models import Outcome, Proposal, Verdict
 from tests.detector_events import PROFILE
 from tests.detector_hunt import Hunt, real_hunt
 from tests.operator_rig import UID
-from tests.test_policy_evaluate import approval, decide, proposal, session
+from tests.test_policy_evaluate import approval, proposal, run, session
 
 CRED, DESTRUCTIVE = "cred_out_of_pattern", "destructive_inherited_cred"
 
@@ -153,7 +153,7 @@ def rung_3(*verdicts: Verdict) -> Proposal:
 def outcome_of(of: Proposal, **view: Any) -> tuple[Outcome, tuple[str, ...]]:
     from bladerunner.policy.engine import LadderState
 
-    decision = decide(of, approval(of), ladder=LadderState(2, None), view=session(**view))
+    decision = run(of, approval(of), ladder=LadderState(2, None), view=session(**view))
     return decision.outcome, decision.reasons
 
 

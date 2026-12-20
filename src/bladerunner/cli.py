@@ -31,7 +31,12 @@ from bladerunner.core.orchestrator import Orchestrator
 from bladerunner.detectors.anomaly import AnomalyDetector
 from bladerunner.detectors.rule_based import RuleBasedDetector
 from bladerunner.hunt.canonical import CanonicalError, canonical
-from bladerunner.hunt.corroborations import corroborations_sha256, signed_verdicts
+from bladerunner.hunt.corroborations import (
+    DECLARED_BY,
+    DETECTORS,
+    corroborations_sha256,
+    signed_verdicts,
+)
 from bladerunner.hunt.evidence import CCHIA_PHASES, verify_evidence, verify_prefix
 from bladerunner.hunt.session import SESSION_ID
 from bladerunner.sensors.process_sensor import ProcessSensor
@@ -166,7 +171,8 @@ def _recorded_verdicts(folder: Path | None, payload: ApprovalPayload) -> list[di
             "the corroborations recorded for the proposal do not match the request's"
             f" corroborations_sha256: {_NOT_SIGNED}"
         )
-    return signed_verdicts(recorded)
+    who = [item.get(DECLARED_BY) for item in cast(list[dict[str, object]], recorded)]
+    return [{**v, DECLARED_BY: name} for v, name in zip(signed_verdicts(recorded), who)]
 
 
 def _show_verdicts(verdicts: list[dict[str, object]], show_all: bool) -> bool:
@@ -174,8 +180,10 @@ def _show_verdicts(verdicts: list[dict[str, object]], show_all: bool) -> bool:
     if not verdicts:
         typer.echo("corroborations: none")
         return True
+    bound = any(verdict.get(DECLARED_BY) == DETECTORS for verdict in verdicts)
     typer.echo(
-        f"corroborations: {len(verdicts)}, declared by the proposer (no detector checked them):"
+        f"corroborations: {len(verdicts)}"
+        + (":" if bound else ", declared by the proposer (no detector checked them):")
     )
     whole = True
     for number, verdict in enumerate(verdicts, start=1):
@@ -190,6 +198,12 @@ def _show_verdicts(verdicts: list[dict[str, object]], show_all: bool) -> bool:
         if len(line) > MAX_VERDICT_CHARS and not show_all:
             line = f"{line[:MAX_VERDICT_CHARS]}...(+{len(line) - MAX_VERDICT_CHARS} characters)"
             whole = False
+        if bound:  # after the cut: the text of a verdict never hides or imitates it
+            line += (
+                " -- written by the engine's detector"
+                if verdict.get(DECLARED_BY) == DETECTORS
+                else " -- declared by the proposer (no detector checked it)"
+            )
         typer.echo(line)
     return whole
 

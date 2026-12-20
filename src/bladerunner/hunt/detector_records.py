@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn
 
 from bladerunner.hunt.lifecycle import State
@@ -72,7 +73,8 @@ class _DetectorRecords:
     """How the session records its detectors' verdicts. Mixed into ``HuntSession``."""
 
     _detectors: DetectorBinding | None = None
-    _verdicts: Mapping[str, tuple[str, str]] = {}  # replaced whole: citation -> detector, outcome
+    # By citation, the detector and its outcome; replaced whole, never changed.
+    _verdicts: Mapping[str, tuple[str, str]] = MappingProxyType({})
 
     if TYPE_CHECKING:  # what the session defines
         _lock: threading.RLock
@@ -128,7 +130,7 @@ class _DetectorRecords:
                 raise TooManyVerdicts(f"a session holds {MAX_VERDICTS} verdicts")
             citation = self._write(DETECTORS, VERDICT, event)
             self._citations.add(citation)
-            self._verdicts = {**self._verdicts, citation: said}
+            self._verdicts = MappingProxyType({**self._verdicts, citation: said})
             return citation
 
         with self._lock:

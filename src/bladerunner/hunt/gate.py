@@ -269,3 +269,4 @@ class EngineView:
     failed_rung: int | None
     now_wall: datetime
     now_mono: float
+    detector_verdicts: Mapping[str, tuple[str, str]]  # by citation: the detector and its outcome

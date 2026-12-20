@@ -129,6 +129,7 @@ class _EngineGate:
         _highest_verified: int
         _failed_rung: int | None
         _citations: set[str]
+        _verdicts: Mapping[str, tuple[str, str]]
         _justifications: set[str]
         _expires_at: datetime
         _deadline: float
@@ -575,6 +576,7 @@ class _EngineGate:
             failed_rung=self._failed_rung,
             now_wall=self._clock.now(),
             now_mono=self._clock.monotonic(),
+            detector_verdicts=self._verdicts,
         )
 
     def _engine_record(self, binding: object, actor: str, payload: dict[str, object]) -> None:

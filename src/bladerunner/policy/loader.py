@@ -63,8 +63,9 @@ from bladerunner.policy.remote import (
 MAX_FILE_BYTES = 1024 * 1024
 MAX_REPORTED_ERRORS = 3
 MIN_CORROBORATIONS_FLOOR: Mapping[Rung, int] = MappingProxyType({Rung.REVOKE: 1, Rung.TERMINATE: 1})
-# Until TASK-026 a verdict is declared by the proposer (ADR-012): no rung that runs without a
-# signature may count one, so a threshold there would promise a protection it does not give.
+# A proposer can declare a verdict that no detector wrote (ADR-012): no rung that runs without a
+# signature may count one, so a threshold there would promise a protection it does not give. The
+# verdicts bound to a detector's event (TASK-026) are not counted apart in M1.
 MAX_DECLARED_CORROBORATIONS: Mapping[Rung, int] = MappingProxyType(
     {Rung.SUSPEND: 0, Rung.ISOLATE: 0}
 )
