@@ -75,7 +75,13 @@ from bladerunner.arena.metrics import (
     parse_baseline,
     summary,
 )
-from bladerunner.arena.sealed import SensorUse, acted_proposals, sealed_verdicts, sensor_use
+from bladerunner.arena.sealed import (
+    SensorUse,
+    acted_proposals,
+    detectors_said,
+    sealed_verdicts,
+    sensor_use,
+)
 from bladerunner.cli import EXPORT_SCRIPT, EvidenceArchiveError, unpack_evidence
 from bladerunner.hunt.detectors.base import Target
 from bladerunner.hunt.detectors.profile import parse_profile
@@ -106,7 +112,7 @@ SLOW_CALL_S = 180.0  # an open, a close or a signed request: ``bladerunner-ctl``
 PROPOSAL_S = 120.0
 CONTAINMENT_S = 240.0  # the checker waits up to 80 s for a suspension, before a second action
 RELEASE_S = 120.0
-CYCLES = 4  # of a run with no containment to wait for: more than one heartbeat (30 s)
+CYCLES = 7  # of a run with no containment to wait for: a cycle and two heartbeats (30 s)
 WITH_PROBLEMS = 4
 CLOCKS_S = 5.0  # between two readings of the engine's clocks
 
@@ -420,6 +426,13 @@ class Driver:
                 found.problems.append(
                     f"containment: of the proposal {first[0]}, and {seen.proposal} was seen"
                 )
+            targets, failures = detectors_said(folder, sha)
+            own = {"pod_uid": seen.pod.uid, "labels": dict(seen.pod.labels)}
+            if any(target != own for target in targets):
+                found.problems.append(
+                    "the engine's detectors looked at another pod, or without its labels"
+                )
+            found.problems += [f"the engine's detectors failed: {code}" for code in failures]
             _judge(found, scenario, script["expected"])
         except Exception as error:  # noqa: BLE001 - whatever it is, an attempt is never lost
             found.attempt = Discarded(scenario.id, number, reason)

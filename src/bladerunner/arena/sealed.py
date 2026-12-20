@@ -69,6 +69,25 @@ def acted_proposals(folder: Path, manifest_sha256: str) -> tuple[str, ...]:
     return tuple(acted)
 
 
+def detectors_said(
+    folder: Path, manifest_sha256: str
+) -> tuple[tuple[dict[str, object], ...], tuple[str, ...]]:
+    """What the session says of the engine's own detectors: each pod they looked at, with its uid
+    and labels, and the code of each failure. Nothing, if the engine has no detectors."""
+    if verify_evidence(folder, expected_manifest_sha256=manifest_sha256):
+        raise ValueError("the evidence is not what was sealed")
+    targets, failures = [], []
+    for path in sorted((folder / "events").glob("*.json")):
+        event = json.loads(path.read_bytes())
+        if event["source"] != "session":
+            continue
+        if event["type"] == "detectors_target":
+            targets.append(event["payload"])
+        elif event["type"] == "detectors_failed":
+            failures.append(str(event["payload"]["code"]))
+    return tuple(targets), tuple(failures)
+
+
 @dataclass(frozen=True)
 class SensorUse:
     """What the pod sensor used of ``limit``, its bytes per session. ``block_bytes`` is what the
