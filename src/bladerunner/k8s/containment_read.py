@@ -21,7 +21,8 @@ session's contain Role was granted on and the form the order carries:
   label that the target and its replicas have. Anything else about a selector counts as applying;
 * whether the Deployment and the HPA of the scope still hold their pins.
 
-A ReplicaSet that is gone and a list that does not fit leave their own fact unknown
+A ReplicaSet that is gone or selects by expressions alone, and a list that does not fit, leave
+their own fact unknown
 (``others_known``, ``earlier_known``, ``unread``) and the others stand: whoever deletes a ReplicaSet
 or fills a list does not hide what the pod, its label and the policy say. An API error or an answer
 of another shape (``ValueError``) raises: the granter answers the code and no reading, and the
@@ -197,7 +198,8 @@ def _others(
     client: ReadClient, namespace: str, scope: ContainScope
 ) -> tuple[list[dict[str, Any]], bool]:
     """The live pods, but for the target, that the target's ReplicaSet owns, and whether they are
-    known: without its ReplicaSet, or in a list that does not fit, they are not."""
+    known: without its ReplicaSet, with a selector that has no ``matchLabels``, or in a list that does
+    not fit, they are not."""
     owner = scope.replicaset
     if owner is None:
         return [], True
@@ -211,7 +213,7 @@ def _others(
         return [], False
     labels = _dict(_dict(replicaset.get("spec")).get("selector")).get("matchLabels")
     if type(labels) is not dict or not labels:
-        raise ValueError("a selector")
+        return [], False  # only expressions, say: anyone who may write one chooses its selector
     if not all(type(k) is str and type(v) is str for k, v in labels.items()):
         raise ValueError("a selector")
     query = {

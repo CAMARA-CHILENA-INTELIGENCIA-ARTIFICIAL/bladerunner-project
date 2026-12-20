@@ -40,7 +40,14 @@ there is another. The codes are ``ran_<the sensor's code>`` and ``ran_and_stoppe
 ``GranterChecker`` asks until it can answer or its time is over (``SUSPENSION_WAIT_S``: two
 heartbeats, 30 s apart, after the stop, and the slack of a scan and a log read), on the caller's
 thread and with no lock: an abort, the TTL and the other sessions go on. Each turn reads again, so
-what it answers is never older than its last turn, and one reading that fails is asked again."""
+what it answers is never older than its last turn, and one reading that fails is asked again. Not
+every unknown is worth all that time: a container whose start is not known gets
+``REPLACEMENT_WAIT_S``, as the pod that replaces a target.
+
+``look`` judges one reading, with no wait for a better one. The granter reads for few sessions at
+once (``READINGS_BUSY``), so that readings never take the handlers of a contain or a revoke: a look
+that finds them all taken asks again, for ``READING_TURN_S`` at most. That is no doubt about the
+containment, only a turn to wait for."""
 
 from __future__ import annotations
 
@@ -61,6 +68,7 @@ from bladerunner.policy.containment import (
     MISSING,
     NO_STOPPER,
     OPEN,
+    READINGS_BUSY,
     RUNNING,
     UNREAD,
     Reading,
@@ -143,6 +151,10 @@ SUSPENSION_WAIT_S: Final = 80.0
 REPLACEMENT_WAIT_S: Final = 20.0  # for the pod that replaces the target, from when it went
 POLL_S: Final = 2.0
 READ_TIMEOUT_S: Final = 5.0
+# For a look's turn to read: two readings that take ``READ_TIMEOUT_S`` end before it, so ten sessions
+# looked at at once are all read, four at a time (``k8s.granter.MAX_READINGS``).
+READING_TURN_S: Final = 13.0
+TURN_POLL_S: Final = 0.5
 
 _CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
 
@@ -360,6 +372,15 @@ def _unusable(last: Beat, after: float, now_wall: datetime, now_mono: float) -> 
     return None if last.complete else SCAN_PARTIAL
 
 
+def _short_wait(found: ContainmentCheck) -> bool:
+    """Whether what ``found`` waits for comes soon or never: the pod that replaces the target, or a
+    container whose start is not known (the same second as the stopper's never changes)."""
+    if found.isolation.state == NOT_HELD:
+        return True
+    suspension = found.suspension
+    return suspension is not None and suspension.code == RESTART_UNKNOWN
+
+
 class GranterChecker:
     """The containment checker of the deployment. See the module."""
 
@@ -371,6 +392,7 @@ class GranterChecker:
         suspension_wait_s: float = SUSPENSION_WAIT_S,
         replacement_wait_s: float = REPLACEMENT_WAIT_S,
         poll_s: float = POLL_S,
+        reading_turn_s: float = READING_TURN_S,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if not callable(getattr(reader, "read_containment", None)):
@@ -380,34 +402,39 @@ class GranterChecker:
         self._replacement_wait_s = replacement_wait_s
         self._suspension_wait_s = suspension_wait_s
         self._poll_s = poll_s
+        self._reading_turn_s = reading_turn_s
         self._sleep = sleep
 
     def check(self, question: ContainmentQuestion) -> ContainmentCheck:
         """Ask until both answers are final or the time is over; what is unknown then is
         ``unverified``."""
         began = self._clock.monotonic()
-        lost_at: float | None = None  # since when the isolation does not hold
+        short_at: float | None = None  # since when the wait is a short one
         while True:
-            found = self.look(question)
+            found = self._read(question, None)
             now = self._clock.monotonic()
-            if found.isolation.state != NOT_HELD:
-                lost_at = None
-            elif lost_at is None:
-                lost_at = now
+            if not _short_wait(found):
+                short_at = None
+            elif short_at is None:
+                short_at = now
             over = now - began >= self._suspension_wait_s or question.stopped()
-            if over or not self._worth_waiting(found, now - (now if lost_at is None else lost_at)):
+            if over or not self._worth_waiting(
+                found, now - (now if short_at is None else short_at)
+            ):
                 return found
             self._sleep(self._poll_s)
 
-    def _worth_waiting(self, found: ContainmentCheck, lost_for: float) -> bool:
+    def _worth_waiting(self, found: ContainmentCheck, short_for: float) -> bool:
         """Whether another turn may answer what this one did not: a reading that failed, the pod
-        that replaces the target, or the next heartbeat."""
+        that replaces the target, a container that starts again, or the next heartbeat."""
         isolation, suspension = found.isolation, found.suspension
         if isolation.state == UNVERIFIED:
             return isolation.code not in (NO_CHECK, EARLIER_POLICY)
         if isolation.state == NOT_HELD:
             coming = isolation.code in (TARGET_LOST, POD_REPLACED_NOT_ISOLATED)
-            return coming and lost_for < self._replacement_wait_s
+            return coming and short_for < self._replacement_wait_s
+        if _short_wait(found):
+            return short_for < self._replacement_wait_s
         return (
             suspension is not None
             and suspension.state == UNVERIFIED
@@ -417,7 +444,17 @@ class GranterChecker:
     def look(
         self, question: ContainmentQuestion, baseline: Baseline | None = None
     ) -> ContainmentCheck:
-        """One reading, judged now, with no wait for another."""
+        """One reading, judged now, with no wait for a better one: only for its turn."""
+        until = self._clock.monotonic() + self._reading_turn_s
+        while True:
+            found = self._read(question, baseline)
+            if found.isolation.code != READINGS_BUSY or question.stopped():
+                return found
+            if self._clock.monotonic() >= until:
+                return found
+            self._sleep(TURN_POLL_S)
+
+    def _read(self, question: ContainmentQuestion, baseline: Baseline | None) -> ContainmentCheck:
         if question.isolation is None:
             return ContainmentCheck(Answer(UNVERIFIED, NO_CHECK))
         ref = question.target

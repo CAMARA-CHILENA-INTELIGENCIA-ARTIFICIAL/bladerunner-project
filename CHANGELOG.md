@@ -27,6 +27,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   its own fact unknown; a heartbeat stored twice is one scan; a reading that fails is asked again;
   the policy's `verifying_s` is 90 s at least. `bladerunner-reserved-exec` refuses everybody an exec
   in or an attach to a `br-*` container, and the pod sensor is not dumpable (new image digest).
+  Then: a look waits its turn, 13 s at most, when the granter already reads for four other sessions;
+  a second `suspend` that is verified does not take back the doubt of the first;
+  `containment_unverified` also says what was found of the suspension; a ReplicaSet with no
+  `matchLabels` leaves only the other pods unknown; `deploy/kind/up.sh` takes back CCHIA's earlier
+  rights right after the apply, before its checks.
 - The arena's metrics (TASK-027, `bladerunner.arena.metrics`): trigger to containment from sealed
   evidence, with the signature wait apart and both backed by the driver's monotonic clock; scores per
   scenario that count every attempt once, with `no_evidence` and insufficient coverage in their own

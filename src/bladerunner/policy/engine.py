@@ -1734,6 +1734,7 @@ class PolicyEngine:
                 actor=ENGINE_ACTOR,
                 doubts=doubts,
                 says=says,
+                suspension_of=None if watch.suspension is None else watch.suspension.decision_id,
             )
             watch.doubted = doubts
         if losses or says is not None:
@@ -1777,6 +1778,8 @@ class PolicyEngine:
         said: dict[str, Any] = {}
         if check is not None:
             said = {"reason": check.isolation.code, "found": _found(check)}
+            if check.suspension is not None:
+                said["suspension"] = (check.suspension.state, check.suspension.code)
         try:
             try:
                 state = session.engine_unverified(binding, decision, actor=ENGINE_ACTOR, **said)

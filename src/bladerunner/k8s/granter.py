@@ -182,6 +182,7 @@ from bladerunner.policy.capability import (
     OrderVerifier,
 )
 from bladerunner.policy.cchia_token import CchiaToken, seal_token
+from bladerunner.policy.containment import READINGS_BUSY
 from bladerunner.policy.isolation import (
     CONTAIN_IN_NAMESPACE,
     GRANTED_NARROW,
@@ -234,7 +235,6 @@ READ: Final = "read"
 # API that hangs keeps the thread: past these, one is refused and the other handlers stay free for
 # the grants (Lb11 review M-5).
 MAX_READINGS: Final = 4
-READINGS_BUSY: Final = "readings_busy"
 # Orders that grant nothing and carry no binding expiry.
 _NO_EXPIRY: Final = frozenset({REVOKE, CHECK_ISOLATION, CHECK_CONTAINMENT, CCHIA_TOKEN})
 

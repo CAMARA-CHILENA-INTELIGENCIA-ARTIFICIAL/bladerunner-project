@@ -290,8 +290,9 @@ def _read_isolation(value: object) -> OrderIsolation:
 @dataclass(frozen=True)
 class Order:
     """One order. Granter orders (``KIND_GRANT``) have no ``decision_id``; actuator orders must.
-    Only an actuator order carries ``scope`` and ``isolation`` (all but a ``cancel``): its scope's
-    pod is its target.
+    Every actuator order but a ``cancel`` carries ``scope``, whose pod is its target, and
+    ``isolation``; of the granter's, only a ``check_containment`` carries ``isolation``, the form it
+    compares with, and none carries ``scope``.
     Only a granter order may carry ``expires_at``, the expiry of the binding it grants, and only a
     ``grant_contain`` or a ``regrant`` carries ``promoted`` (always True): the engine asks for
     contain, and regrants it, only for a session promoted to ``enforce`` (ADR-015 item 4)."""
@@ -424,7 +425,8 @@ def new_order(
 ) -> Order:
     """A fresh order with a random id and nonce, valid ``ttl_s`` seconds from ``now``, which it
     carries as ``issued_at``. ``expires_at`` is the expiry of the binding a granter
-    order grants; ``scope`` and ``isolation`` are those of an actuator order."""
+    order grants; ``scope`` and ``isolation`` are those of an actuator order, and ``isolation`` also
+    that of a ``check_containment``."""
     if type(ttl_s) is not int or not 0 < ttl_s <= MAX_ORDER_TTL_S:
         raise ValueError(f"ttl_s must be in (0, {MAX_ORDER_TTL_S}]")
     return Order(

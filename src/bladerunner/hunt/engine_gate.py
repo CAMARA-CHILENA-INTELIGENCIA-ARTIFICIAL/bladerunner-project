@@ -99,6 +99,9 @@ class _EngineGate:
     _inventory_dropped = False  # one came after it and was not stored
     _beats: tuple[Beat, ...] = ()  # the pod sensor's last heartbeats, stored (``hunt.heartbeats``)
 
+    # The suspensions whose own last look could not verify them (``engine_rechecked``).
+    _unsettled: frozenset[str] = frozenset()
+
     if TYPE_CHECKING:  # what the session defines
         _lock: threading.RLock
         _info: SessionInfo
@@ -393,10 +396,12 @@ class _EngineGate:
         actor: str,
         reason: str = NO_CHECKER,
         found: Mapping[str, object] | None = None,
+        suspension: tuple[str, str] | None = None,
     ) -> State:
         """Write ``containment_unverified`` for the action of ``decision``, which finished, when
         nobody could say whether it holds: there is no containment checker, or it did not get its
-        isolation read (``reason``). The session stays in ``verifying``: nothing is reached
+        isolation read (``reason``). ``suspension`` is what it did say of the suspension, if it was
+        asked: its state and code. The session stays in ``verifying``: nothing is reached
         or failed, and its verifying deadline closes it with ``unverified_action``. A later
         verification of the same action may still say one or the other."""
         _session._require_text("actor", actor)
@@ -404,6 +409,10 @@ class _EngineGate:
         if type(reason) is not str or not _session._CODE.fullmatch(reason):
             raise ValueError("reason must be an identifier code")
         extra = _found_payload(found)
+        if suspension is not None:
+            if not all(type(v) is str and _session._CODE.fullmatch(v) for v in suspension):
+                raise ValueError("the suspension must be a state and a code")
+            extra |= {"suspension": suspension[0], "suspension_reason": suspension[1]}
         return self._engine_step(
             lambda: self._engine_unverified(binding, decision, actor, reason, extra)
         )
@@ -459,11 +468,14 @@ class _EngineGate:
         actor: str,
         doubts: frozenset[str],
         says: Mapping[str, object] | None,
+        suspension_of: str | None = None,
     ) -> State:
         """Take what a later look at the containment of ``decision_id`` could not verify
         (``doubts``, of ``LOST_PARTS``): what rests on those parts is ``unverified`` in
         ``containment_active``, with them as its ``doubt``, and the session cannot conclude on it,
-        until a look without that doubt. ``says`` (plain JSON) is written as
+        until a look without that doubt. ``suspension_of`` is the decision whose suspension was
+        looked at: an earlier one that was in doubt of its own stays so, whatever holds now (a later
+        stop says nothing of the time before it). ``says`` (plain JSON) is written as
         ``containment_rechecked``; None when nothing changed since the last one written. It is no
         second verification of the decision, and the state and the ladder do not move."""
         _session._require_text("actor", actor)
@@ -474,7 +486,9 @@ class _EngineGate:
         if says is not None:
             plain = cast("dict[str, object]", _session._plain_json(dict(says), "says"))
         return self._engine_step(
-            lambda: self._engine_rechecked(binding, decision_id, actor, doubts, plain)
+            lambda: self._engine_rechecked(
+                binding, decision_id, actor, doubts, plain, suspension_of
+            )
         )
 
     def engine_conclude(
@@ -903,15 +917,21 @@ class _EngineGate:
         actor: str,
         doubts: frozenset[str],
         says: dict[str, object] | None,
+        suspension_of: str | None,
     ) -> State:
         self._verified_entry(binding, decision_id, actor, "containment_rechecked")
         if says is not None:
             payload = {**says, "actor": actor, "decision_id": decision_id}
             self._write(_session._SESSION, "containment_rechecked", payload)
+        if suspension_of is not None:
+            self._unsettled -= {suspension_of}
+            if "suspension" in doubts:
+                self._unsettled |= {suspension_of}
         for entry in self._containment:
             if not _looked_at(entry):
                 continue
-            parts = sorted(part for part in doubts if _depends(entry, part))
+            unsettled = {"suspension"} if entry["decision_id"] in self._unsettled else set()
+            parts = sorted(part for part in doubts | unsettled if _depends(entry, part))
             entry.pop("doubt", None)
             if parts:
                 entry["doubt"] = parts

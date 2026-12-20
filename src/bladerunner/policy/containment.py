@@ -33,6 +33,8 @@ PINNED: Final = "pinned"
 OPEN: Final = "open"
 UNREAD: Final = "unread"  # the list that would say it did not fit
 
+# The granter's code for a reading it has no place for now (``k8s.granter.MAX_READINGS``).
+READINGS_BUSY: Final = "readings_busy"
 MAX_NAMES: Final = 5  # names answered of each list; the counts are whole
 _MAX_COUNT: Final = 10_000
 _MAX_SECONDS: Final = 10**11
