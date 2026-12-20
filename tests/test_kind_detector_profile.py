@@ -109,7 +109,10 @@ docker() {{
     ip) [ "$*" = "$1 $2 ip -o addr show scope global" ] || return 99
         cat "{(tmp_path / "addresses").as_posix()}"; return {codes.get("ip", 0)} ;;
     curl) echo "${{!#}}" >> "{(tmp_path / "asked").as_posix()}"
-        case "${{!#}}" in *10.9.9.9*) return {codes.get("curl", 7)} ;; esac; echo ok ;;
+        case "${{!#}}" in *10.9.9.9*)
+          [ "$(grep -c 10.9.9.9 "{(tmp_path / "asked").as_posix()}")" -gt {codes.get("slow", 0)} ] || return 28
+          return {codes.get("curl", 7)} ;;
+        esac; echo ok ;;
   esac
 }}
 found="$(apiserver_addresses 6443)"
@@ -120,14 +123,26 @@ printf '%s\n' "$found"
     )
 
 
-@pytest.mark.parametrize("closed", [7, 28])
-def test_only_where_the_api_server_answers_is_an_address_of_it(tmp_path: Path, closed: int) -> None:
-    done = _listens(tmp_path, curl=closed)
+def test_only_where_the_api_server_answers_is_an_address_of_it(tmp_path: Path) -> None:
+    done = _listens(tmp_path)
     assert done.returncode == 0, done.stderr
     assert done.stdout.split() == ["172.18.0.2", "fc00:f853::2", "192.168.7.1"]
     asked = (tmp_path / "asked").read_text("utf-8").split()
     hosts = ("172.18.0.2", "[fc00:f853::2]", "192.168.7.1", "10.9.9.9")
     assert asked == [f"https://{host}:6443/livez" for host in hosts]
+
+
+def test_an_address_that_is_slow_is_asked_again(tmp_path: Path) -> None:
+    done = _listens(tmp_path, slow=2, curl=0)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["172.18.0.2", "fc00:f853::2", "192.168.7.1", "10.9.9.9"]
+
+
+def test_an_address_that_never_answers_is_not_left_out_in_silence(tmp_path: Path) -> None:
+    done = _listens(tmp_path, slow=99)
+    assert done.returncode != 0 and done.stdout == ""
+    assert "10.9.9.9:6443" in done.stderr and "3 times" in done.stderr
+    assert (tmp_path / "asked").read_text("utf-8").count("10.9.9.9") == 3
 
 
 @pytest.mark.parametrize("codes", [{"curl": 127}, {"ip": 1}])

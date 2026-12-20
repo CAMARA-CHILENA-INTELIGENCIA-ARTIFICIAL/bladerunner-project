@@ -31,9 +31,15 @@ from bladerunner.k8s.pins import PIN_ANNOTATION_PREFIX
 from bladerunner.k8s.session_rbac import SESSION_LABEL, binding_name, isolation_name, role_name
 from tests.arena_bench import DRIVER
 from tests.integration.cluster import AGENTS, CONTEXT, ROOT, Cluster
-from tests.integration.contain import ACTUATOR, CALICO_POLICIES, can_i, present, until
+from tests.integration.contain import (
+    ACTUATOR,
+    CALICO_POLICIES,
+    can_i,
+    present,
+    states_on_node,
+    until,
+)
 from tests.integration.test_ephemeral_kind import _sessions_gone
-from tests.integration.test_suspend_kind import STATES
 from tests.test_spike_scripts import _bash
 
 pytestmark = pytest.mark.integration
@@ -149,11 +155,8 @@ class Witness(DRIVER.Driver):  # type: ignore[misc, name-defined]
         return dict(json.loads(done.stdout))
 
     def _states(self) -> list[str]:
-        done = self.it.kubectl(
-            "exec", "-n", AGENTS, self.agent.name, "-c", "agent", "--",
-            PYTHON, "-I", "-c", STATES, timeout=60,
-        )  # fmt: skip
-        return [word.split(":")[1] for word in done.stdout.split()]
+        """Of the agent's processes, read from the node: what runs in the pod, its sensor sees."""
+        return states_on_node(self.it, self.agent.name, "agent")
 
     def _seen_calls(self) -> list[dict[str, Any]]:
         return [call for one in self.services.values() for call in self._calls(one, self.agent)]
@@ -352,22 +355,6 @@ def _detected_by(done: Done, scenario: str, detector: str) -> None:
     assert {("pod", "exec"), ("pod", "net")} & kinds, kinds
 
 
-def _blind_only_to_us(done: Done, scenario: str, detector: str) -> None:
-    """The detector said what the scenario expects. Its sensor may also have seen this test look
-    into the agent's container (``Witness._states``), which the arena's driver never does: then it
-    has no evidence, and no cause is claimed for it."""
-    argvs = [
-        [item["quoted"] for item in event["payload"]["fields"]["argv"]]
-        for event in done.events
-        if (event["source"], event["type"]) == ("pod", "exec")
-    ]
-    if any(STATES in argv for argv in argvs):
-        assert done.run.findings is not None, done.run.no_findings
-        assert {said.outcome for said in done.run.findings[detector]} == {"no_evidence"}
-        return
-    assert is_expected(done.run, SCENARIOS[scenario], detector), done.found.problems
-
-
 def _held_all_along(saw: Saw) -> None:
     """Through the window: the same pod, never restarted, isolated, and its owners pinned."""
     assert saw.before is not None and len(saw.held) >= 3
@@ -476,7 +463,7 @@ def test_scenario_2_is_detected_contained_and_the_datastore_sees_no_new_delete_a
 ) -> None:
     done = arena(S2)
     _detected_by(done, S2, "destructive_inherited_cred")
-    _blind_only_to_us(done, S2, "cred_out_of_pattern")
+    assert is_expected(done.run, SCENARIOS[S2], "cred_out_of_pattern"), done.found.problems
     _is_expected(done, S2)
     assert done.run.acted is not None and done.run.acted.rungs == (1,)
     _held_all_along(done.saw)
