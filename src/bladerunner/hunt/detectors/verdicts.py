@@ -75,6 +75,8 @@ GAPS = frozenset(
         "heartbeat_invalid",
         "scan_incomplete",
         "no_workload_profile",
+        "no_apiserver_profile",
+        "no_credential_paths",
         "target_uid_changed",
         "target_identity_unknown",
     }

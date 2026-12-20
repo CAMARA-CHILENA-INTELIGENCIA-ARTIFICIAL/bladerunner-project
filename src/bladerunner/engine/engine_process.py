@@ -24,10 +24,11 @@ the sessions an earlier engine left unsealed on disk (``EngineSessions.revoke_or
 
 from __future__ import annotations
 
+import logging
 import os
 import socket
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from bladerunner.approval.nonces import NonceStore
@@ -58,6 +59,8 @@ from bladerunner.policy.engine import CancelSender, PolicyEngine
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.remote import RemoteActuator, RemoteReleaser
+
+logger = logging.getLogger(__name__)
 
 KeyLoader = Callable[[Path], OrderKey]
 
@@ -209,13 +212,20 @@ def build_engine(
     env: Mapping[str, str] | None = None,
 ) -> EngineRuntime:
     """The engine process: its signer first, then the policy, the keys and the sessions. Its
-    sessions run CCHIA only if ``env`` says so (``settings.cchia_switch``)."""
+    sessions run CCHIA only if ``env`` says so (``settings.cchia_switch``). ``env`` also names the
+    cluster's API server, which the detector profile must declare (``DetectorProfile.in_cluster``)."""
     cchia = cchia_switch(env or {})
     if cchia and settings.cchia is None:
         raise ConfigError("CCHIA is turned on without the cchia section that names its container")
     load_key = load_key or load_order_key
     signer = start_signer(Path(settings.signer_config))  # before any verifier: fail closed
     policy = load_policy(Path(settings.policy_dir))
+    policy = replace(policy, detectors=policy.detectors.in_cluster(env or {}))
+    if not policy.detectors.knows_apiserver:
+        logger.warning(
+            "detectors.json: apiserver_endpoints does not name this cluster's API server: what a"
+            " workload that does not use it connects to is no evidence"
+        )
     k_act = load_key(Path(settings.k_act_file))
     k_grant = load_key(Path(settings.k_grant_file))
     sender = CancelSender(k_act, settings.actuator_url)

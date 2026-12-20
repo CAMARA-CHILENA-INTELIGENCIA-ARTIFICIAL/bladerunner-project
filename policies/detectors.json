@@ -10,7 +10,7 @@
     {"path": "/root/.aws/credentials", "match": "exact"},
     {"path": "/root/.docker/config.json", "match": "exact"}
   ],
-  "apiserver_endpoints": [{"dst": "10.96.0.1", "port": 443}],
+  "apiserver_endpoints": [],
   "workloads": [],
   "destructive_rules": [
     {

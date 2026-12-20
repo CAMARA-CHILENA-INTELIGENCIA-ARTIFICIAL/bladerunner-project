@@ -22,7 +22,7 @@ import hashlib
 import ipaddress
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any
 
@@ -396,6 +396,23 @@ class DetectorProfile:
     workloads: tuple[Workload, ...]
     destructive_rules: tuple[DestructiveRule, ...]
     interpreted_paths: frozenset[str] = frozenset()  # rule programs' scripts, at exact paths
+    of_another_cluster: bool = False  # the cluster's API server is not one of those declared
+
+    @property
+    def knows_apiserver(self) -> bool:
+        """Whether a connection can be told to be, or not to be, to this cluster's API server."""
+        return bool(self.apiserver_endpoints) and not self.of_another_cluster
+
+    def in_cluster(self, env: Mapping[str, str]) -> DetectorProfile:
+        """This profile in the cluster whose ``kubernetes`` Service ``env`` names, as the kubelet
+        gives it to every container. An address or port that cannot be read is not a declared one;
+        without the variable there is nothing to compare with. What is declared is kept."""
+        host, port = env.get("KUBERNETES_SERVICE_HOST"), env.get("KUBERNETES_SERVICE_PORT", "")
+        if host is None:
+            return self
+        number = int(port) if port.isascii() and port.isdecimal() and len(port) <= 5 else 0
+        named = any(endpoint.matches(host, number) for endpoint in self.apiserver_endpoints)
+        return replace(self, of_another_cluster=not named)
 
     def workload_for(self, namespace: str, labels: Mapping[str, str]) -> Workload | None:
         """The one workload that selects the pod, or None: then it has no pattern."""
