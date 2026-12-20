@@ -29,7 +29,7 @@ import secrets
 import ssl
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
@@ -52,6 +52,7 @@ from bladerunner.policy.capability import (
     NARROW,
     OrderIsolation,
     OrderObject,
+    OrderRelease,
     OrderScope,
     OrderTarget,
     new_order,
@@ -154,6 +155,7 @@ class Target:
     name: str
     uid: str
     scoped: ScopedCluster
+    release: ScopedCluster  # of a release's order, the only one that may attach a ``cont``
 
 
 def _running(cluster: Cluster, name: str) -> dict[str, Any]:
@@ -216,8 +218,12 @@ def _target(cluster: Cluster, *, observe: bool = True, **pod: Any) -> Iterator[T
             isolation=OrderIsolation(NARROW),
         )
         actuator = cluster.client("bladerunner-actuator", SYSTEM)
-        scoped = ScopedCluster(actuator, order, lambda _w: None, lambda: None, lambda _e: None)
-        yield Target(session_id, name, uid, scoped)
+        release = replace(order, action="release_containment", release=OrderRelease(True))
+        scoped, releasing = (
+            ScopedCluster(actuator, each, lambda _w: None, lambda: None, lambda _e: None)
+            for each in (order, release)
+        )
+        yield Target(session_id, name, uid, scoped, releasing)
     finally:
         for kind in ("rolebinding", "role"):
             cluster.kubectl(
@@ -471,8 +477,8 @@ def _resume(target: Target, attempt: int = 1) -> tuple[int | str, str]:
         session_id=target.session_id, action=suspend.CONT, attempt=attempt,
         image=_stopper_image(), target_container="agent", uid=UID, gid=UID,
     )  # fmt: skip
-    result = suspend.run_stopper(target.scoped, container)
-    return result, suspend.resume_outcome(result, target.scoped.read_pod())
+    result = suspend.run_stopper(target.release, container)
+    return result, suspend.resume_outcome(result, target.release.read_pod())
 
 
 def test_the_stopper_and_its_resume_need_no_observe_binding(cluster: Cluster) -> None:

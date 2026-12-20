@@ -33,7 +33,7 @@ from typing import Any
 import pytest
 
 from bladerunner.approval.nonces import NonceStore
-from bladerunner.engine.engine_process import production_engines
+from bladerunner.engine.engine_process import production_engines, production_releases
 from bladerunner.engine.sessions import EngineParts, EngineSessions
 from bladerunner.hunt.evidence import timeline
 from bladerunner.hunt.lifecycle import Event, State
@@ -56,7 +56,7 @@ from bladerunner.policy.engine import CancelSender, PolicyEngine
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.models import ACTION_RUNGS, ActionName, Proposal, Rung
-from bladerunner.policy.remote import RemoteActuator
+from bladerunner.policy.remote import RemoteActuator, RemoteReleaser
 from tests.hunt_fakes import TEST_PROMOTION, accept_promotion
 from tests.integration.cluster import AGENTS, CONTEXT, ROOT, Cluster
 from tests.integration.conftest import Pods
@@ -344,7 +344,9 @@ def _stamp(text: str) -> float:
 class Hunt:
     """The engine's side: sessions, grant sender and sweep, with ``isolate_network`` sent to the
     deployed actuator and every other action a spy. With ``checked``, the containment checker is the
-    deployment's (``test_verify_kind``); without it, one that always says it held."""
+    deployment's (``test_verify_kind``); without it, one that always says it held. With ``release``,
+    the deployed actuator also carries the releases the policy's signers sign
+    (``test_release_kind``)."""
 
     def __init__(
         self,
@@ -357,6 +359,7 @@ class Hunt:
         *,
         suspend: bool = False,
         checked: bool = False,
+        release: bool = False,
     ) -> None:
         remote = {ActionName.ISOLATE_NETWORK} | ({ActionName.SUSPEND} if suspend else set())
         self.grants = GrantSender(
@@ -371,7 +374,8 @@ class Hunt:
             cluster=CLUSTER_NAME,
             namespaces=frozenset({AGENTS}),
         )
-        base = production_engines(policy, k_act, actuator_url, NonceStore(evidence / "nonces"))
+        nonces = NonceStore(evidence)  # one store, as the engine process has
+        base = production_engines(policy, k_act, actuator_url, nonces)
 
         def factory(parts: EngineParts) -> PolicyEngine:
             actuators: list[Any] = [
@@ -390,6 +394,7 @@ class Hunt:
                 order_key=k_act,
                 cancel_sender=parts.cancel_sender,
                 grant_sender=parts.grant_sender,
+                releaser=RemoteReleaser(actuator_url) if release else None,
             )
 
         self.sessions = EngineSessions(
@@ -401,6 +406,7 @@ class Hunt:
             grant_sender=self.grants,
             engine_factory=factory,
             promotion_verifiers=lambda session: accept_promotion,
+            release_verifiers=production_releases(policy, nonces, resolver) if release else None,
         )
         self.grants.start()
         self.sessions.start(period_s=0.5)
