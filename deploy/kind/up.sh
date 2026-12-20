@@ -39,31 +39,7 @@ k wait --for=condition=Ready nodes --all --timeout=300s
 k apply --server-side --force-conflicts -f "$(native "$work/metrics-server.yaml")" >/dev/null
 k -n kube-system rollout status deploy/metrics-server --timeout=300s
 
-# 2. The bladerunner image, built here and loaded into the node. kind imports it with ctr, which
-# names its digest ref import-<date>@..., so the CRI could not resolve bladerunner@<digest>: the
-# digest ref is made from the tag kind loaded (never --force), and the CRI must give it the same
-# image ID as the tag (the spike's load_agent.sh does the same).
-image_id() {  # image_id <node> <ref>: the CRI image ID
-  docker exec "$1" crictl inspecti -o json "$2" \
-    | "$PYTHON" -I -c 'import json,sys; print(json.load(sys.stdin)["status"]["id"])' | tr -d '\r'
-}
-load_by_digest() {  # load_by_digest <name> <tag>: load the tag, name it by digest, print the digest
-  local name=$1 tag=$2 found="" node target
-  "$KIND" load docker-image "$tag" --name "$CLUSTER" >/dev/null
-  for node in $("$KIND" get nodes --name "$CLUSTER" | tr -d '\r'); do
-    target="$(docker exec "$node" ctr -n k8s.io images ls 2>/dev/null \
-      | awk -v t="$tag" '$1 == t {print $3}')"
-    [[ "$target" =~ ^sha256:[0-9a-f]{64}$ ]] || die "$tag is not on $node"
-    [ -z "$found" ] || [ "$found" = "$target" ] || die "the nodes hold different $tag"
-    found="$target"
-    if ! docker exec "$node" ctr -n k8s.io images ls -q | grep -qx "$name@$found"; then
-      docker exec "$node" ctr -n k8s.io images tag "$tag" "$name@$found" >/dev/null
-    fi
-    [ "$(image_id "$node" "$name@$found")" = "$(image_id "$node" "$tag")" ] \
-      || die "on $node the CRI does not resolve $name@$found to $tag"
-  done
-  echo "$found"
-}
+# 2. The bladerunner image, built here, loaded into the node and named by digest (lib.sh).
 IMAGE_NAME=docker.io/library/bladerunner
 IMAGE_TAG="$IMAGE_NAME:0.1.0"
 docker build --quiet --provenance=false --sbom=false -f "$(native "$REPO_DIR/deploy/images/bladerunner/Dockerfile")" \
