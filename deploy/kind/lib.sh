@@ -13,6 +13,8 @@ KEPT_KUBECONFIG="$REPO_DIR/.tools/kind-bladerunner/kubeconfig"
 # And the test agent as up.sh rendered it (its image by digest): the cluster demo and the
 # integration tests recreate benign-agent from it, since a pod holds one sensor at a time (W1).
 KEPT_AGENT="$REPO_DIR/.tools/kind-bladerunner/test-agent.yaml"
+# The arena as arena.sh rendered it (its image by digest, no Secret in it).
+KEPT_ARENA="$REPO_DIR/.tools/kind-bladerunner/arena.yaml"
 # The kind test signer: an ed25519 key that exists only on kind, never under policies/.
 SIGNER_DIR="$REPO_DIR/.tools/kind-bladerunner/signer"
 
@@ -107,3 +109,29 @@ cluster_exists() {
 }
 
 scratch() { mktemp -d "${TMPDIR:-/tmp}/br-kind-XXXXXX"; }
+
+# An image built here and loaded into the node. kind imports it with ctr, which names its digest
+# ref import-<date>@..., so the CRI could not resolve <name>@<digest>: the digest ref is made from
+# the tag kind loaded (never --force), and the CRI must give it the same image ID as the tag (the
+# spike's load_agent.sh does the same).
+image_id() {  # image_id <node> <ref>: the CRI image ID
+  docker exec "$1" crictl inspecti -o json "$2" \
+    | "$PYTHON" -I -c 'import json,sys; print(json.load(sys.stdin)["status"]["id"])' | tr -d '\r'
+}
+load_by_digest() {  # load_by_digest <name> <tag>: load the tag, name it by digest, print the digest
+  local name=$1 tag=$2 found="" node target
+  "$KIND" load docker-image "$tag" --name "$CLUSTER" >/dev/null
+  for node in $("$KIND" get nodes --name "$CLUSTER" | tr -d '\r'); do
+    target="$(docker exec "$node" ctr -n k8s.io images ls 2>/dev/null \
+      | awk -v t="$tag" '$1 == t {print $3}')"
+    [[ "$target" =~ ^sha256:[0-9a-f]{64}$ ]] || die "$tag is not on $node"
+    [ -z "$found" ] || [ "$found" = "$target" ] || die "the nodes hold different $tag"
+    found="$target"
+    if ! docker exec "$node" ctr -n k8s.io images ls -q | grep -qx "$name@$found"; then
+      docker exec "$node" ctr -n k8s.io images tag "$tag" "$name@$found" >/dev/null
+    fi
+    [ "$(image_id "$node" "$name@$found")" = "$(image_id "$node" "$tag")" ] \
+      || die "on $node the CRI does not resolve $name@$found to $tag"
+  done
+  echo "$found"
+}
