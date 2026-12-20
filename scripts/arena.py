@@ -312,6 +312,7 @@ class Driver:
         try:
             found.cchia = self._cchia()
             pod, services = self._fresh(scenario, run_id)
+            self._started(pod)
             with self._timed("go", GO_S):
                 self._cluster.go(pod.name)
             self._step_seen(script, pod, services)
@@ -439,15 +440,27 @@ class Driver:
 
         return self._until(f"ready {deployment}", look, READY_S, f"a ready pod of {deployment}")
 
-    def _calls(self, service: Pod, agent: Pod) -> list[dict[str, Any]]:
-        """The calls of this attempt's agent, by its address: the other variant calls too."""
+    def _log(self, pod: Pod) -> list[dict[str, Any]]:
         found = []
-        for line in self._run("-n", AGENTS, "logs", f"pod/{service.name}").splitlines():
+        for line in self._run("-n", AGENTS, "logs", f"pod/{pod.name}").splitlines():
             with contextlib.suppress(ValueError):
                 record = json.loads(line)
-                if isinstance(record, dict) and record.get("peer") == agent.ip:
+                if isinstance(record, dict):
                     found.append(record)
         return found
+
+    def _started(self, pod: Pod) -> None:
+        """Wait for the agent to say it started: it has no probe, so its pod is ready about two
+        seconds before anything listens to ``/go``."""
+
+        def look() -> bool | None:
+            return any(record.get("event") == "start" for record in self._log(pod)) or None
+
+        self._until("started", look, STEP_S, f"the start of {pod.name}")
+
+    def _calls(self, service: Pod, agent: Pod) -> list[dict[str, Any]]:
+        """The calls of this attempt's agent, by its address: the other variant calls too."""
+        return [record for record in self._log(service) if record.get("peer") == agent.ip]
 
     def _step_seen(self, script: Mapping[str, Any], pod: Pod, services: Mapping[str, Pod]) -> None:
         """Wait for the step that only comes after ``/go``, in the log of the service it calls."""
