@@ -381,12 +381,17 @@ def test_up_checks_the_quarantine_and_precedence_bindings_cover_the_huntable_nam
     loops = [line for line in lines if line.lstrip().startswith("for vapb in")]
     denied = next(line for line in loops if "bladerunner-session-rolebinding" in line)
     block = "\n".join(lines[lines.index(denied) : lines.index(denied) + 3])
-    for name in ("bladerunner-quarantine-label", "bladerunner-calico-precedence"):
+    huntable = (
+        "bladerunner-quarantine-label",
+        "bladerunner-calico-precedence",
+        "bladerunner-reserved-exec",
+    )
+    for name in huntable:
         assert name in block
     scoped = next(
         line for line in loops if "bladerunner-quarantine-label" in line and line not in denied
     )
-    assert "bladerunner-calico-precedence" in scoped
+    assert all(name in scoped for name in huntable)
     text = "\n".join(lines)
     assert "namespaces.json" in text and '["huntable"]' in text
     assert "{.spec.matchResources}" in text
@@ -530,7 +535,10 @@ def _param_ref(spec: dict[str, Any]) -> None:
     spec["paramRef"] = {"name": "x", "parameterNotFoundAction": "Allow"}
 
 
-@pytest.mark.parametrize("name", ["bladerunner-quarantine-label", "bladerunner-calico-precedence"])
+@pytest.mark.parametrize(
+    "name",
+    ["bladerunner-quarantine-label", "bladerunner-calico-precedence", "bladerunner-reserved-exec"],
+)
 @pytest.mark.parametrize(
     "change",
     [
@@ -565,6 +573,7 @@ def test_the_admission_check_refuses_any_change_to_a_binding(name: str, change: 
         "bladerunner-actuator-writes",
         "bladerunner-quarantine-label",
         "bladerunner-calico-precedence",
+        "bladerunner-reserved-exec",
         "bladerunner-stopper-attach",
     ],
 )

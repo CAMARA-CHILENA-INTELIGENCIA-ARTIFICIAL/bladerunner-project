@@ -1229,6 +1229,31 @@ def test_the_quarantine_label_vap_keeps_the_labels_of_a_quarantined_pod() -> Non
     assert "paramRef" not in binding["spec"]
 
 
+def test_the_reserved_exec_vap_closes_our_containers_to_everyone() -> None:
+    """Lb11 security I1: an exec in the sensor forged its heartbeats. Nobody is exempt, and the
+    agent's own containers stay open to whoever could exec in them."""
+    policy, binding = _policy_and_binding("bladerunner-reserved-exec")
+    assert policy["spec"]["failurePolicy"] == "Fail"
+    assert policy["spec"]["matchConstraints"] == {
+        "resourceRules": [
+            {
+                "apiGroups": [""],
+                "apiVersions": ["v1"],
+                "operations": ["CONNECT"],
+                "resources": ["pods/exec", "pods/attach"],
+            }
+        ]
+    }
+    assert "matchConditions" not in policy["spec"]
+    assert _cel(policy)["validations"] == [
+        "!has(object.container) || !object.container.startsWith('br-')"
+    ]
+    _huntable_scope(binding)
+    assert "paramRef" not in binding["spec"]
+    text = (SYSTEM / "kustomization.yaml").read_text(encoding="utf-8")
+    assert "- vap-reserved-exec.yaml" in text
+
+
 def test_the_calico_precedence_vap_keeps_other_policies_after_the_isolation() -> None:
     policy, binding = _policy_and_binding("bladerunner-calico-precedence")
     assert policy["spec"]["matchConstraints"] == {

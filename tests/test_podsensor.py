@@ -241,11 +241,53 @@ def test_main_takes_no_arguments_and_runs_for_its_fixed_lifetime(
         return 0
 
     monkeypatch.setattr(sensor, "run", fake_run)
+    monkeypatch.setattr(sensor, "_undumpable", lambda: True)
     monkeypatch.setattr(sensor.time, "time", lambda: 50.0)
     assert sensor.main([]) == 0
     assert seen["until"] == 50.0 + sensor.LIFETIME_S
     assert sensor.LIFETIME_S == 4 * 3600
     assert sensor.main(["--until", "x"]) == sensor.EXIT_USAGE
+
+
+def test_main_makes_itself_not_dumpable_first_or_reports_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Lb11 security I1: a process of the sensor's uid (a ``kubectl exec`` in its container) could
+    write heartbeats into ``/proc/<sensor>/fd/1``. Not dumpable, that folder is closed to it."""
+    order: list[str] = []
+    monkeypatch.setattr(sensor, "_undumpable", lambda: order.append("undumpable") or True)
+    monkeypatch.setattr(sensor, "run", lambda **k: order.append("run") or 0)
+    assert sensor.main([]) == 0
+    assert order == ["undumpable", "run"]
+    monkeypatch.setattr(sensor, "_undumpable", lambda: False)
+    assert sensor.main([]) == sensor.EXIT_DUMPABLE
+    assert order == ["undumpable", "run"]
+    (line,) = capsys.readouterr().out.splitlines()
+    assert json.loads(line)["data"]["status"] == "UNAVAILABLE"
+
+
+def test_undumpable_fails_closed_without_prctl(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes
+
+    class Says:
+        def __init__(self, answer: int) -> None:
+            self.answer = answer
+
+        def prctl(self, *args: object) -> int:
+            assert [getattr(a, "value", None) for a in args] == [4, 0, 0, 0, 0]
+            return self.answer
+
+    def broken(*a: object, **k: object) -> object:
+        raise OSError("no libc")
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: Says(0))
+    assert sensor._undumpable() is True
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: Says(-1))
+    assert sensor._undumpable() is False
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: object())
+    assert sensor._undumpable() is False
+    monkeypatch.setattr(ctypes, "CDLL", broken)
+    assert sensor._undumpable() is False
 
 
 def test_the_module_imports_no_network_process_or_bladerunner_code() -> None:
