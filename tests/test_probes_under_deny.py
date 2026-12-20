@@ -33,7 +33,7 @@ def _free_port() -> int:
 def _ask(port: int, attempts: int = 100) -> int:
     for _ in range(attempts):
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as answer:  # nosec B310 - this host
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as answer:  # nosec B310 - a fixed URL of this host
                 return int(answer.status)
         except OSError:
             time.sleep(0.1)
@@ -43,7 +43,7 @@ def _ask(port: int, attempts: int = 100) -> int:
 def test_the_pods_server_answers_both_probes_and_says_each_liveness_request() -> None:
     port = _free_port()
     assert HEALTH.count(str(PORT)) == 1
-    code = HEALTH.replace(str(PORT), str(port)).replace("0.0.0.0", "127.0.0.1")  # nosec B104
+    code = HEALTH.replace(str(PORT), str(port)).replace("0.0.0.0", "127.0.0.1")  # nosec B104 - it takes that address out
     process = subprocess.Popen(  # nosec B603 - this interpreter
         [sys.executable, "-I", "-u", "-c", code + "\ntime.sleep(60)\n"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
