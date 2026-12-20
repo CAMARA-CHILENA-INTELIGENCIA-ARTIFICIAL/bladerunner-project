@@ -89,8 +89,17 @@ def said(detector: str, outcome: str, *refs: str) -> Verdict:
 
 
 def test_a_bound_verdict_is_recorded_declared_by_detectors(bound: Bound) -> None:
-    bound.propose(said(CRED, "detected", bound.cited[CRED], bound.net))
+    bound.propose(said(CRED, "detected", bound.cited[CRED]))
     assert [verdict["declared_by"] for verdict in bound.opened()] == ["detectors"]
+
+
+def test_a_verdict_with_citations_its_detector_did_not_make_is_the_proposers(bound: Bound) -> None:
+    """Who signs must not read what the proposer added as the detector's word."""
+    bound.propose(said(CRED, "detected", bound.cited[CRED], bound.net))
+    assert [verdict["declared_by"] for verdict in bound.opened()] == ["proposer"]
+    written = {"ev-1": (CRED, "detected")}
+    assert declared_by(CRED, "detected", iter(["ev-1"]), written) == DETECTORS
+    assert declared_by(CRED, "detected", iter(["ev-1", "ev-9"]), written) == PROPOSER
 
 
 def test_a_verdict_citing_no_detector_event_stays_declared_by_proposer(bound: Bound) -> None:

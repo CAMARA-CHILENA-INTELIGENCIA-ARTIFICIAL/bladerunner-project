@@ -11,6 +11,7 @@ import inspect
 import json
 from collections import deque
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -24,6 +25,7 @@ from bladerunner.hunt.detectors.runner import DetectorRunner
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.session import SessionBusy
 from bladerunner.policy.engine import PolicyEngine
+from tests.detector_events import PROFILE
 from tests.detector_hunt import Hunt, real_hunt
 from tests.operator_rig import UID, OperatorRig
 
@@ -279,6 +281,40 @@ def test_a_resolver_that_fails_is_asked_again_a_bounded_number_of_times(
     assert watched.failures() == ["not_proposed"]
 
 
+def test_a_proposal_that_fails_is_tried_a_bounded_number_of_times(
+    watched: Watched,
+) -> None:
+    calls: list[int] = []
+
+    def broken(*args: object) -> Any:
+        calls.append(1)
+        raise RuntimeError
+
+    watched.runner._propose = broken
+    watched.honey()
+    for _ in range(runner.MAX_ASKS + 5):
+        watched.turn()
+    assert len(calls) == runner.MAX_ASKS
+    assert watched.failures() == ["runner_error", "not_proposed"]
+
+
+def test_a_finding_is_not_said_again_while_a_proposal_is_open(
+    watched: Watched, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    later = _later(watched, monkeypatch)
+    watched.honey()
+    watched.turn()
+    later()
+    watched.honey()
+    watched.turn()
+    assert watched.hunt.session.state is State.PROPOSAL
+    assert len(watched.verdicts("detected")) == 1
+    _reject(watched)
+    watched.honey()
+    watched.turn()
+    assert len(watched.verdicts("detected")) == 2
+
+
 def test_a_contained_pod_is_not_proposed_again(
     watched: Watched, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -351,6 +387,37 @@ def test_a_gap_stays_once_the_events_that_show_it_are_dropped(watched: Watched) 
     for verdict in watched.verdicts():
         assert verdict["outcome"] == "no_evidence"
         assert "argv_truncated" in verdict["gaps"]
+
+
+def test_a_gap_is_kept_when_its_event_is_not(watched: Watched) -> None:
+    watched.hunt.say("exec", {"argv": ["sh"], "pid": 9, "uid": 1, "truncated": True})
+    watched.hunt.beat()
+    watched.turn()
+    watched.runner._carry.clear()  # as after ``correlation_s``
+    watched.runner._detectors[CRED].said = None  # so that it answers again
+    watched.hunt.beat()
+    watched.turn()
+    last = [v for v in watched.verdicts() if v["detector"] == CRED][-1]
+    assert (last["outcome"], "argv_truncated" in last["gaps"]) == ("no_evidence", True)
+
+
+def test_what_is_carried_is_bounded_by_time_and_by_number(
+    watched: Watched, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner, "MAX_CARRY", 5)
+    for _ in range(8):
+        watched.honey()
+    watched.turn()
+    carried = watched.runner._carry
+    assert [event.seq for event in carried] == sorted(event.seq for event in carried)
+    assert len(carried) == 5
+    assert carried[-1].accepted_at is not None
+    beat = carried[-1].accepted_at + PROFILE.correlation_s * 1_000_000
+    quiet = replace(carried[-1], seq=999, type="heartbeat", accepted_at=beat)
+    watched.runner._keep([quiet])
+    assert len(watched.runner._carry) >= 1  # the last one is just inside
+    watched.runner._keep([replace(quiet, accepted_at=beat + 1)])
+    assert watched.runner._carry == []  # an agent that went quiet leaves nothing behind
 
 
 def test_a_lost_line_gives_no_evidence_not_not_detected(watched: Watched) -> None:
@@ -602,6 +669,44 @@ def test_the_engine_turns_the_runner_of_each_open_session_until_it_closes(
     assert sessions.detector(watched.id) is None
     watched.turn()  # a turn that was late: nothing to do, nothing raised
     assert watched.failures() == []
+
+
+def test_a_turn_that_takes_too_long_is_not_running_and_the_evidence_says_so(
+    watched: Watched, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    now, release, entered = [1000.0], threading.Event(), threading.Event()
+    sessions = watched.rig.sessions
+    detectors = sessions._detection
+    monkeypatch.setattr(detectors, "_now", lambda: now[0])
+
+    def stuck() -> None:
+        entered.set()
+        release.wait(30)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(watched.runner, "turn", stuck)
+        sessions.detect()
+        assert entered.wait(10)
+    try:
+        now[0] += detection.LATE_S
+        sessions.detect()
+        assert (sessions.detectors_state(watched.id), watched.failures()) == ("running", [])
+        now[0] += 1
+        assert sessions.detectors_state(watched.id) == "failed"  # before anything else says so
+        for _ in range(3):
+            sessions.detect()
+        watched.hunt.rig.sessions._detection.join_late(10)
+        assert watched.failures() == ["turn_late"]
+    finally:
+        release.set()
+    sessions.join_detectors(10)
+    assert sessions.detectors_state(watched.id) == "failed"  # it may have missed something
+    watched.honey()
+    sessions.detect()
+    sessions.join_detectors(10)
+    assert len(watched.proposals()) == 1  # and goes on
 
 
 def test_the_started_engine_proposes_by_itself(watched: Watched) -> None:

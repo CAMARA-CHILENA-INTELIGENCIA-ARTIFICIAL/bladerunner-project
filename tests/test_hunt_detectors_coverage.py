@@ -29,6 +29,7 @@ from tests.detector_events import (
     PROFILE,
     SECOND,
     SENSOR,
+    T0,
     Timeline,
     started,
 )
@@ -259,6 +260,28 @@ def test_a_heartbeat_nobody_can_read_is_a_gap(changes: dict[str, object]) -> Non
     line.heartbeat(30, **changes)
     line.heartbeat(60)
     assert "heartbeat_invalid" in report(line.events).gaps
+
+
+@pytest.mark.parametrize("off", [-91, 91, -1_800_000_000])
+def test_the_heartbeat_of_an_old_scan_proves_nothing(off: int) -> None:
+    """What it says was counted then, not now."""
+    line = started()
+    line.exec(["ls"], 5)
+    line.heartbeat(60, scan_start=T0 / 1_000_000 + 60 + off)
+    result = report(line.events)
+    assert (result.gaps, result.proven_seq) == (("no_heartbeat_proof",), None)
+    line.heartbeat(70, scan_start=T0 / 1_000_000 + 70 - 89)
+    assert report(line.events).proven_seq == len(line.events)
+
+
+def test_a_heartbeat_of_the_sensor_before_an_extension_proves_nothing() -> None:
+    line = started()
+    line.covered(60)
+    line.ready(SECOND, 70)
+    line.heartbeat(80, sensor=SENSOR)  # the sensor of before goes on for a while
+    assert "no_heartbeat_proof" in report(line.events).gaps
+    line.heartbeat(90, sensor=SECOND)
+    assert report(line.events).proven_seq == len(line.events)
 
 
 def test_a_heartbeat_that_was_cut_is_a_gap() -> None:

@@ -20,10 +20,12 @@ PROFILE: DetectorProfile = parse_profile(
 SENSOR = "br-sensor-s1"
 SECOND = "br-sensor-s1-1"
 UID = "0f6c2b1e-1111-4a2b-9c3d-0123456789ab"
+T0 = 1_800_000_000_000_000  # microseconds since the epoch
+SECOND_US = 1_000_000
 # What the pod sensor says of a whole scan of a pod where the agent runs.
 BEAT: dict[str, Any] = {
     "poll_s": 2.0,
-    "scan_start": 1765411200.0,
+    "scan_start": T0 / 1_000_000,  # ``Timeline.heartbeat`` gives each its own time
     "complete": True,
     "partial": None,
     "not_stopped": 3,
@@ -38,8 +40,6 @@ BEAT: dict[str, Any] = {
     "still_problem": "not_stopped",
 }
 NO_COUNT: dict[str, Any] = {"not_stopped": None, "stopped": None, "still_problem": None}
-T0 = 1_800_000_000_000_000  # microseconds since the epoch
-SECOND_US = 1_000_000
 
 
 def _fingerprint(text: str) -> str:
@@ -110,7 +110,8 @@ class Timeline:
 
     def heartbeat(self, at: float, sensor: str | None = SENSOR, **changes: Any) -> ReadEvent:
         """A heartbeat as the stream records it; ``sensor`` is the session's word."""
-        return self.observation("pod", "heartbeat", {**BEAT, **changes}, at, sensor=sensor)
+        raw = {**BEAT, "scan_start": T0 / SECOND_US + at, **changes}
+        return self.observation("pod", "heartbeat", raw, at, sensor=sensor)
 
     def exec(self, argv: list[str], at: float, **extra: Any) -> ReadEvent:
         return self.observation("pod", "exec", {"argv": argv, "pid": 7, "uid": 1000, **extra}, at)

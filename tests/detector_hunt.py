@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -55,7 +56,8 @@ class Hunt:
         return self.stream.feed(_line(self._seq, source, kind, data))
 
     def beat(self, **changes: Any) -> None:
-        assert self.say("heartbeat", _beat(**changes)) == "heartbeat"
+        data = _beat(**{"scan_start": time.time(), **changes})
+        assert self.say("heartbeat", data) == "heartbeat"
 
     def skip(self) -> None:
         """A line of the sensor that never came."""
