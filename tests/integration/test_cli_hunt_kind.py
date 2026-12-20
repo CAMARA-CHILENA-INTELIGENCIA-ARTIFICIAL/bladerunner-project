@@ -85,10 +85,14 @@ def test_the_cli_has_no_mode_option_on_an_open(cluster: Cluster, pods: Pods) -> 
 
 
 def _signed_ctl(
-    cluster: Cluster, request_argv: tuple[str, ...], signed_argv: tuple[str, ...]
+    cluster: Cluster,
+    request_argv: tuple[str, ...],
+    signed_argv: tuple[str, ...],
+    signed: str = "--signed",
 ) -> Any:
     """A signed command as an operator runs it: ``--request``, sign the bytes with the kind test
-    key, then ``--signed`` with the request and its signature on stdin."""
+    key, then ``--signed`` with the request and its signature on stdin (``proposals
+    submit-approval`` always reads them and has no such option)."""
     request = cluster.exec("controller", "bladerunner-ctl", *request_argv, "--request").stdout
     signature = cluster.sign(request.encode("ascii"))
     done = cluster.exec_stdin(
@@ -96,7 +100,7 @@ def _signed_ctl(
         "controller",
         "bladerunner-ctl",
         *signed_argv,
-        "--signed",
+        *([signed] if signed else []),
     )
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout)

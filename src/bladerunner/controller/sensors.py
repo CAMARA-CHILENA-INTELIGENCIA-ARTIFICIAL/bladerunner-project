@@ -391,7 +391,7 @@ class PodSensors:
             attached = self._attach_patiently(session_id, sensor, stream)
             if attached is None:
                 return  # stopped meanwhile
-            target, stream.pod_uid = attached
+            target, stream.pod_uid = attached.target_container, attached.pod_uid
         except Exception as exc:  # noqa: BLE001 - a signed extension is never rolled back
             code = exc.code if isinstance(exc, AttachRefused) else type(exc).__name__
             logger.error("%s: the next sensor was not attached: %s", session_id, code)

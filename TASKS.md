@@ -120,15 +120,18 @@
   3–4 require and the baseline against which the hunter model is measured:
   the tool must be useful without the model.
 - **Acceptance criteria:**
-  - [ ] M1 covers at least: credential used out of pattern (including
+  - [x] M1 covers at least: credential used out of pattern (including
         honeytoken use) and destructive action with an inherited
         credential.
-  - [ ] Each detector emits a verdict that cites evidence present in the
+  - [x] Each detector emits a verdict that cites evidence present in the
         manifest.
-  - [ ] Missing sensor data yields "no evidence", never "clean".
+  - [x] Missing sensor data yields "no evidence", never "clean".
   - [ ] Precision, recall and false positives per scenario are reported
         from the arena (TASK-027) and stored as the baseline.
   - [ ] The remaining six behaviors are covered before TASK-029 starts.
+- **Still to do in M1:** run `tests/integration/test_detectors_kind.py` (written, not run yet), and
+  see on kind that a promotion contains what the detectors proposed: the engine runs rungs 1 and 2
+  by policy (ADR-007; `tests/test_engine_automatic.py`, with no cluster).
 - **Known limits (carried from the M1-C V1 review, code I-2 and I-3, security M1, M2, M4):**
   - **Resolved:** sensor statuses carry the sensor's generation and an unavailable or degraded
     sensor stays declared in every later window until a later sensor is attached. As it stood:
@@ -141,10 +144,9 @@
     `enforce` sessions only after it. As it stood:
   - Detectors that propose from controller-fed events need the signed `enforce` open of
     TASK-016's carried limit first.
-  - Before re-evaluated decisions execute: the engine's own checkpoint after a promotion
-    (`_evaluate_again`) is counted against `MAX_RELAYED_CHECKPOINTS`, the cap on unsigned relayed
-    commands, so a controller that spent that cap makes the re-evaluation fail (logged only). It
-    must have its own budget.
+  - **Done** (2026-12-20). Before re-evaluated decisions execute: the engine's own checkpoint after
+    a promotion was counted against `MAX_RELAYED_CHECKPOINTS`, the cap on unsigned relayed
+    commands. It is one per promotion and is not counted there any more.
   - **Done** (2026-12-20, D25 and D26; limits in `SECURITY.md`). Before TASK-027 runs hostile agents: refuse a pod whose runtime identity
     (`status.containerStatuses[*].user.linux`) holds uid or gid 61000 (an image's `/etc/group`
     can merge gid 61000); charge the sensor's limits in the evidence quota's 4 KiB blocks (one

@@ -135,6 +135,39 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   `containment_lost` (something does not hold any more) and `containment_rechecked` (a source went
   silent, or came back) in the evidence. Once the session closes, or the engine restarts, nobody
   watches it.
+- The engine's detectors propose rung 1 when they detect something (TASK-026). `hunt status` shows
+  them under `detectors`: `running`; `failed`, when they could not look at something (the evidence
+  has `detectors_failed` with the code: `turn_late` if a look took over a minute, `detections_capped`
+  if there was no room for more detections); `off`, when the session has no named sensor. None of them
+  says that the workload is clean: read the verdicts (`source` `detectors` in the evidence) with
+  their `gaps` and `coverage`. In `observe` a proposal stays open until you promote, abort or close
+  the session, and what is detected meanwhile is written and waits for it. `also_seen` counts, by
+  rule and pattern, what the detectors saw and no verdict says (`events`, and the `last` one): a use
+  that goes on behind an open proposal, or a second finding in one command. The proposal does not
+  list it: read it before you sign. `detections` lists what was
+  detected, proposed or not: what was detected while the pod was contained is not proposed after you
+  release it, so read it before you do.
+- **In `enforce` the engine contains by itself**: a promotion starts the open proposal of rung 1, and
+  later ones start as they come, with no other signature. `hunt promote` answers before the action
+  ends; follow it in `hunt status`, under `outcomes` and `containment`. `automatic` says whether it
+  does: `on`; `observe`; `contain_not_granted` or `contain_grant_unknown`; `signature_required` (your
+  policy asks for it); or `signature_required_after_release`: once you release, each new containment in that session
+  needs a signature. `proposals list` shows what was detected from what happened since; `proposals show --request`,
+  `bladerunner approve` and `proposals submit-approval` contain it again, once per signature.
+  `signature_required_after_failure`: the engine could not contain the open proposal (it tried 5
+  times in some 10 s, or the action was done and did not hold) and will not try it again by itself.
+  Read why in `outcomes`, then sign the proposal the same way; if the status shows something
+  applied, you may release it instead, unless the session is in `verifying` (below: abort it). A signed try that is refused, or that did not start (`thread_not_started`), can be signed again.
+  If your policy asks for more corroborations of rung 1 or 2 than a proposal brings (the one delivered
+  asks for none), the decision is `propose_only` with `below_threshold`: neither the engine nor a
+  signature runs it, though `automatic` says `on`, and while it is open no other opens. Abort the
+  session, or lower the threshold and hunt again.
+  `action_not_settled` in the evidence is an action that broke half way: read `outcomes` and look at
+  the pod. An answer
+  with `outcome: execute` and `not_executing: run_by_policy` means that the engine is running it
+  itself and your signature was not used.
+- **Before you sign a promotion**, read what `hunt promote --request` says on stderr: the proposal that
+  is open and whether promoting runs it at once. One that comes before the promotion runs too.
 - After an engine restart, look at `orphans` in `bladerunner-ctl hunt status`: the sessions it found
   open. Their rights are revoked, what they contained is still contained and unwatched, and their
   evidence ends in `engine_restarted`, unsealed. Look at each target and decide by hand.
@@ -252,8 +285,8 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   [runbook](runbooks/emergency-shutdown.md)). `resume_unverified` means the signal was sent and
   nobody has seen the agent run yet: the sensor says so later, in `release_rechecked`. A release
   with a dead sensor is not blocked, and stays `resume_unverified`.
-- There is no `decide` or `execute` command: the engine decides, and acts only on what a person
-  signed.
+- There is no `decide` or `execute` command: the engine decides. It runs rungs 1 and 2 only in a
+  session a person promoted, and rungs 3 and 4 only with their own signatures.
 
 ## Who may sign: `allowed_signers`
 

@@ -96,13 +96,14 @@ def test_the_gate_selects_the_tests_of_the_default_deployment_only() -> None:
 
 def test_the_tests_that_end_the_engine_are_a_group_of_their_own_in_their_order() -> None:
     """The kubelet makes a container that keeps dying wait longer each time, so the one that needs a
-    quick restart is first, the five deaths follow, and the new pod, whose count starts again, ends
+    quick restart is first, the six deaths follow, and the new pod, whose count starts again, ends
     the group: what runs after it finds a fresh control plane."""
     group = _listed("test_*_kind.py", "-m", "engine_death")
     assert {file for file, _ in group} == {"test_engine_death_kind.py"}
     assert [name for _, name in group] == [
         "test_the_revoke_of_an_orphan_waits_for_a_granter_that_is_down",
         "test_an_engine_that_dies_leaves_its_session_revoked_contained_and_declared",
+        "test_engine_restart_revokes_orphan_session_bindings_and_roles_in_kind",
         "test_a_controller_pod_made_again_leaves_the_containment_and_the_reaper_ends_the_rights",
     ]
     assert _listed("test_engine_death_kind.py", "-m", "integration") == []

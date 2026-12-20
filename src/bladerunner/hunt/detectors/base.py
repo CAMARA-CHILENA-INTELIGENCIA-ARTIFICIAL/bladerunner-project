@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from bladerunner.hunt.detectors.coverage import CoverageReport
@@ -59,6 +59,16 @@ def in_window(events: Iterable[ReadEvent], report: CoverageReport) -> tuple[Read
     return ordered
 
 
+@dataclass(frozen=True)
+class Finding:
+    """One rule with one pattern and what it hit: each hit, the event that shows it and then the
+    ones that corroborate it."""
+
+    rule: str
+    pattern_id: str
+    hits: tuple[tuple[ReadEvent, ...], ...]
+
+
 class Findings:
     """What one detector saw in a window: rule hits (strongest first) and its own gaps."""
 
@@ -73,6 +83,22 @@ class Findings:
 
     def gap(self, code: str, event: ReadEvent) -> None:
         self._gaps.setdefault(code, []).append(event)
+
+    def found(self) -> tuple[Finding, ...]:
+        """What was hit, by rule and pattern: the strongest rule first."""
+        by: dict[tuple[str, str], list[tuple[ReadEvent, ...]]] = {}
+        for rule in self._rules:
+            for _, pattern_id, events in self._hits.get(rule, ()):
+                by.setdefault((rule, pattern_id), []).append(events)
+        return tuple(Finding(rule, pattern, tuple(hits)) for (rule, pattern), hits in by.items())
+
+    def only(self, finding: Finding) -> Findings:
+        """These findings with the hits of ``finding`` and no other; the gaps stay."""
+        one = Findings(self._detector, self._version, self._rules)
+        for events in finding.hits:
+            one.hit(finding.rule, finding.pattern_id, *events)
+        one._gaps = self._gaps
+        return one
 
     def verdict(self, report: CoverageReport, profile: DetectorProfile) -> DetectorVerdict:
         gaps = tuple(sorted(set(report.gaps) | set(self._gaps)))
@@ -89,6 +115,9 @@ class Findings:
             outcome = Outcome.DETECTED
         else:
             outcome = Outcome.NO_EVIDENCE if gaps else Outcome.NOT_DETECTED
+        window = report.coverage
+        if outcome is Outcome.NOT_DETECTED and report.proven_seq is not None:
+            window = replace(window, to_seq=report.proven_seq)
         for ref in report.citations:
             cited.setdefault(ref.seq, ref)
         if self._gaps:  # a detected verdict cites its own gaps too, as room allows
@@ -104,7 +133,7 @@ class Findings:
             version=self._version,
             outcome=outcome,
             evidence_refs=refs,
-            coverage=report.coverage,
+            coverage=window,
             gaps=gaps,
             rule=rule,
             pattern_id=pattern_id,

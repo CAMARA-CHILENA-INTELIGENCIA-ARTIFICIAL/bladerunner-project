@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The arena's demo (`examples/arena_demo.md`, TASK-027), judged by its sealed evidence, and
+  `scripts/verify.py --arena-only`. The `integration` CI job has 200 min.
 - Flux does not undo a containment (TASK-016, ADR-016 item 8). On a Deployment or an HPA with both
   labels of a Flux Kustomization, the patch that pins it also sets
   `kustomize.toolkit.fluxcd.io/reconcile: disabled`; the grant declares it before any action
@@ -202,10 +204,37 @@ Versioning: [Semantic Versioning](https://semver.org/).
   one canonical form; an incremental evidence reader anchored to a head or a sealed manifest that
   verifies the chain and stops on tampering; coverage per sensor generation with a heartbeat
   proof; detector 1 (credential and honeytoken access) and detector 2 (destructive commands,
-  fail closed). Their runner and the binding of verdicts to proposals are not wired yet, and
-  neither is the engine's `sensor_heartbeat` event that the heartbeat proof reads: until it is,
-  a window's coverage would answer `no_heartbeat_proof`.
+  fail closed). Coverage is proven by the pod sensor's `(pod, heartbeat)` events, one whole scan
+  each: a window is proven up to its last heartbeat, a later stretch of 90 s or less with no gap
+  voids nothing and is not claimed, a partial scan is a gap, and a scan that began over 90 s from its
+  acceptance proves nothing. Their cost is linear in the length of an argv. The open's sensor is the one that
+  `sensors_ready` names, and `(pod, sensor_report)` is a registered pair.
   `SECURITY.md` lists what they cover and their remaining risks.
+- Rungs 1 and 2 run by policy in `enforce` (TASK-026, ADR-007). The engine decides the open proposal
+  after a signed promotion, and each new one, and carries out what needs no signature, once per
+  proposal, with its verification; never in `observe` nor without the contain grant
+  (`automatic_not_started` says why). `hunt status` gains `automatic`. A signed release, complete or
+  not, makes them need a signature for the rest of the session, one per containment
+  (`signature_required_after_release`, ADR-016 amendment). A proposal that the engine could not
+  contain by itself needs one too (`signature_required_after_failure`), so a passing failure never
+  leaves a session with no way to contain; an action that broke half way is in the evidence
+  (`action_not_settled`). The default policy lets `operator` and
+  `security` sign them. `hunt promote --request` says which proposal promoting would run at once. The
+  engine's checkpoint after a promotion is
+  no longer charged to the controller's 128. `submit-approval` says why a decision to execute is not
+  executed (`not_executing`).
+- The engine runs the detectors on each session (TASK-026, ADR-012 amendment). Their verdicts are
+  events of the reserved source `detectors`, which only their runner's capability writes; a
+  corroboration that cites one must say the same (`detector_verdict_mismatch`) and is recorded
+  `declared_by: "detectors"`; `no_evidence` and `not_detected` never corroborate. The runner
+  proposes rung 1 for what was detected, on the pod whose uid `sensors_ready` named, and decides
+  and executes nothing. One observation is written and proposed once; after a signed release only
+  what was observed since is proposed. Each signed release gives the room for
+  detections again, a connection from before it confirms no command after it, and `hunt status` counts in
+  `also_seen` what no verdict says. Reaching its bound of detections (`detections_capped`) and a
+  look of over 60 s (`turn_late`) are in the evidence. `session.sensors_ready` takes the pod's `labels`, `hunt status` shows
+  `detectors` (`running`, `failed` or `off`) and `detections`, and `bladerunner approve` says which verdicts a
+  detector wrote. `tests/integration/test_detectors_kind.py` is written and has not been run yet.
 - The pins of rung 1 (TASK-016, `k8s/pins.py`; ADR-013 items 1 and 5, ADR-016 items 5 and 9):
   `pin_deployment` (`spec.paused: true`) and `pin_hpa` (`selectPolicy: Disabled` in both
   directions) record the prior value in the annotation `bladerunner.io/pin-<session>`, in the

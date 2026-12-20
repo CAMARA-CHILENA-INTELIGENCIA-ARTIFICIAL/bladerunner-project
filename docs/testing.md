@@ -56,7 +56,9 @@ Thresholds:
 tests against `kind-bladerunner`, judged as the gate judges them, then those that end the engine as
 an `engine death` row of their own (`tests/integration/test_engine_death_kind.py`: one after the
 other, up to 40 minutes, since the kubelet waits longer after each death), and then the cluster demo
-(`scripts/cluster_demo.py --require-cluster`) as its own `demo` row. The demo runs last because
+(`scripts/cluster_demo.py --require-cluster`) and the arena's (`examples/arena_demo.md`, judged by
+its sealed evidence; alone with `--arena-only`) in the `demo` row. The integration row has up to 80
+minutes, and the CI job 200. The demo runs last because
 its emergency-shutdown runbook scales the control plane to 0 and back. A `NOT RUN` row in either
 fails the job, and the gate with `--require-integration`. `tests/integration/test_without_a_policy_binding_kind.py` deletes one admission
 policy binding at a time and restores it; its name sorts after every other module, so it runs

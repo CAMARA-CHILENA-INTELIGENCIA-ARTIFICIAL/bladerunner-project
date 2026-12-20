@@ -28,6 +28,8 @@ verifier runs outside it, and the release is taken under the lock again only if 
   usable answer says ``known: false``: some of it may be undone. Either way nothing that was, or may
   have been, undone is still said to be verified, and the verified rung is 0 as soon as the
   isolation or the suspension may be gone. Each new attempt needs a new signature.
+* **It stops the automatic rungs of the session** (``automatic_stopped``) from the moment it is
+  accepted, complete or not: rungs 1 and 2 need a signature for each containment from then on.
 * ``engine_release_checked`` writes what is seen after it (``release_rechecked``).
 
 A refusal writes ``release_rejected`` with its code, within the caps of the no-proposal key and of
@@ -121,6 +123,7 @@ class _Release:
     _release: dict[str, object] | None = None  # how the last one ended, for the operator
     _touched: frozenset[str] = frozenset()  # the decisions that were, or may have been, applied
     _signal: bool = False
+    _released_at = 0  # the event that says the last signed release was accepted
     _priors: Mapping[str, str] = {}
     _uncertain: frozenset[str] = frozenset()
     _gitops: frozenset[str] = frozenset()
@@ -139,6 +142,7 @@ class _Release:
         _highest_verified: int
         _failed_rung: int | None
         _unsettled: frozenset[str]
+        _recorder: _session.Recorder
 
         @property
         def mode(self) -> Mode: ...
@@ -187,6 +191,24 @@ class _Release:
         a release names."""
         with self._lock:
             return tuple(str(entry["decision_id"]) for entry in self._in_place())
+
+    @property
+    def automatic_stopped(self) -> bool:
+        """Whether a signed release was accepted in this session, complete or not: rungs 1 and 2
+        need a signature from then on (``policy.engine``)."""
+        return self._released_at > 0
+
+    @property
+    def released_at(self) -> int:
+        """The number of the event that says the last signed release was accepted; 0 without any.
+        What was observed before it is what that person released."""
+        return self._released_at
+
+    @property
+    def in_place(self) -> bool:
+        """Whether a containment is applied that no release undid any part of."""
+        with self._lock:
+            return any(entry["status"] != RELEASE_PARTIAL for entry in self._in_place())
 
     @property
     def contained(self) -> TargetRef | None:
@@ -401,11 +423,13 @@ class _Release:
             "gitops": list(plan.gitops),
             "gitops_uncertain": list(plan.gitops_uncertain),
             "scales": dict(self._scales),
+            "automatic": "signature_required",  # rungs 1 and 2, in this session, from now on
         }
         self._advance(Event.RELEASE, actor, release_id, extra={"release_id": release_id})
         self._decisions += 1
         self._releasing = release_id
         self._write(_session._SESSION, "release_started", started)
+        self._released_at = self._recorder.chain_head()[0]
         self._release = {"release_id": release_id, "state": STARTED, "steps": []}
         for entry in self._in_place():
             entry["release"] = STARTED

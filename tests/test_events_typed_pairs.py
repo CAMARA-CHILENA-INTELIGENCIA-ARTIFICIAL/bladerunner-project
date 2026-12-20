@@ -33,7 +33,9 @@ LIMIT = ("sensors", "limit_exceeded")
 POD_NET = ("pod", "net")  # TASK-014, E4: the pod sensor's connections
 BEAT = ("pod", "heartbeat")  # TASK-016 b10: the count of processes not stopped
 INVENTORY = ("pod", "inventory")  # and the live processes and current connections
-PAIRS = (EXEC, NET, POD_NET, FILE, STATUS, TEXT, LIMIT, BEAT, INVENTORY)
+REPORT = ("pod", "sensor_report")  # TASK-026 c10b: the pod sensor's own words
+PAIRS = (EXEC, NET, POD_NET, FILE, STATUS, TEXT, LIMIT, BEAT, INVENTORY, REPORT)
+VERDICT = ("detectors", "verdict")
 COUNTS = (
     "dropped_rate",
     "dropped_sensor_bytes",
@@ -89,7 +91,8 @@ class Loud(str):
 
 
 def test_registered_pairs_are_the_documented_ones() -> None:
-    assert set(REGISTERED_PAIRS) == set(PAIRS) == set(PAIR_SCHEMAS)
+    # A detector's verdict is written by the session as it is, never normalized (TASK-026, c11).
+    assert set(REGISTERED_PAIRS) == {*PAIRS, VERDICT} == set(PAIR_SCHEMAS)
     assert REGISTERED_PAIRS[EXEC] == frozenset(
         {"argv", "exe", "pid", "uid", "cwd", "namespace", "truncated"}
     )
@@ -100,7 +103,7 @@ def test_registered_pairs_are_the_documented_ones() -> None:
     assert REGISTERED_PAIRS[LIMIT] == frozenset({"sensor", *COUNTS, "window_seconds"})
 
 
-@pytest.mark.parametrize("pair", PAIRS)
+@pytest.mark.parametrize("pair", [*PAIRS, VERDICT])
 def test_each_pair_has_a_closed_fields_schema(pair: tuple[str, str]) -> None:
     schema = load_schema("event.v1")
     node = schema["$defs"][PAIR_SCHEMAS[pair]]

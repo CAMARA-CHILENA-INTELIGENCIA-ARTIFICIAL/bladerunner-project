@@ -59,12 +59,24 @@ def evaluate(
     target: Target | None,
 ) -> DetectorVerdict:
     """The verdict of detector 2 on ``events``, the window ``coverage`` assessed."""
+    return find(events, coverage, profile, target=target).verdict(coverage, profile)
+
+
+def find(
+    events: Iterable[ReadEvent],
+    coverage: CoverageReport,
+    profile: DetectorProfile,
+    *,
+    target: Target | None,
+) -> Findings:
+    """All that detector 2 saw in that window, of which its verdict says the strongest."""
     ordered = in_window(events, coverage)
     workload, missing = select_workload(profile, target)
     findings = Findings(DETECTOR, VERSION, RULES)
     if missing is not None:
         findings.gap(missing, ordered[0])
     nets = [event for event in ordered if _is_connection(event)]
+    releases = [e.seq for e in ordered if (e.source, e.type) == ("session", "release_started")]
     for event in ordered:
         if event.payload is None or (event.source, event.type) != ("pod", "exec"):
             continue
@@ -78,15 +90,18 @@ def evaluate(
         if resolved.unresolved:
             findings.gap("command_unresolved", event)
         hit = False
+        # A connection from before a signed release confirms no command that came after it.
+        released = max((seq for seq in releases if seq < event.seq), default=0)
+        since = [net for net in nets if net.seq > released]
         for command in resolved.commands:
-            hit = _command(event, command, whole, workload, nets, profile, findings) or hit
+            hit = _command(event, command, whole, workload, since, profile, findings) or hit
         if (
             not hit
             and _names_a_rule_program(items, profile)
             and not _exempt(items, resolved, profile)
         ):
             findings.gap("command_unresolved", event)  # named but not seen run: no answer
-    return findings.verdict(coverage, profile)
+    return findings
 
 
 def _command(

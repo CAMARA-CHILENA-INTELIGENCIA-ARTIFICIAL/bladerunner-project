@@ -33,7 +33,7 @@ from bladerunner.policy.engine import DecisionRefused
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.isolation import IsolationChoice
 from bladerunner.policy.models import ActionName, Rung
-from tests.test_policy_engine import UID, Rig
+from tests.test_policy_engine import UID, Rig, signed_policy
 from tests.test_policy_grants import with_scope
 
 # What the suspend spy answers after the engine's notes (``policy.doubles``).
@@ -429,10 +429,11 @@ def test_once_an_action_may_have_created_the_policy_the_form_is_fixed() -> None:
     ],
 )
 def test_the_form_is_fixed_only_by_an_action_that_may_have_applied(
-    detail: str, fixed: bool
+    detail: str, fixed: bool, tmp_path: Path, approval_keys: dict[str, Path]
 ) -> None:
     actuators = [Failing(detail), *[s for a, s in make_spies().items() if a != ActionName.SUSPEND]]
-    rig, sender, granter = _rig(WIDE, WIDE, actuators=actuators)
+    policy = signed_policy(tmp_path, approval_keys)
+    rig, sender, granter = _rig(WIDE, WIDE, actuators=actuators, policy=policy, keys=approval_keys)
     rig.spies = {ActionName.SUSPEND: actuators[0], **{a.action: a for a in actuators[1:]}}  # type: ignore[dict-item]
     sender.start()
     try:
@@ -443,10 +444,9 @@ def test_the_form_is_fixed_only_by_an_action_that_may_have_applied(
         rig.engine.verify(first)
         if rig.session.state.value == "verifying":
             rig.engine.continue_hunt(first)
-            second = _decided(rig, rung=2)
-        else:  # it applied nothing: not held (Lb11), and its rung is tried again on its proposal
-            second = rig.engine.decide(first.proposal_id)
-        rig.engine.execute(second)
+            rig.engine.execute(_decided(rig, rung=2))
+        else:  # it applied nothing: not held (Lb11), and a person signs its rung again
+            rig.run_signed()
     finally:
         sender.close()
     checks = granter.actions().count("check_isolation")

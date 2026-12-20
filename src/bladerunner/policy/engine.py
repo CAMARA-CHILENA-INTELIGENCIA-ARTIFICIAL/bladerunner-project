@@ -10,7 +10,8 @@ give the same decision. It runs these steps, in this order:
 1. the proposal is valid;
 2. the session is in ``proposal`` and has not expired on either clock;
 3. the target is the session's scope object, and its namespace is huntable;
-4. every evidence reference, the proposal's and its corroborations', exists in the session;
+4. every evidence reference, the proposal's and its corroborations', exists in the session, and a
+   corroboration that cites a detector's verdict says what that verdict says (ADR-012);
 5. the action belongs to the rung in the policy, and the rung is not below the action's own
    (``ACTION_RUNGS``), even in a ``Policy`` built by hand;
 6. ``observe`` mode only proposes, at every rung;
@@ -21,7 +22,8 @@ give the same decision. It runs these steps, in this order:
 9. corroboration for rungs 3 and 4, a matching approval (one that also signs the proposal's
    verdicts, ``corroborations_sha256``) wherever a signature is required, and two distinct
    people for the rungs the policy names and always for rung 4;
-10. rungs 1 and 2 execute with a notice.
+10. rungs 1 and 2 execute with a notice, unless a signed release was accepted in the session:
+    from then on they need a signature in it too (``SIGNATURE_AFTER_RELEASE``), one for each containment.
 
 A failure in steps 1 to 5, or a signed skip with an empty or unstored justification, rejects the
 proposal. Anything else that falls short only proposes. ``execute`` needs every step to pass at
@@ -81,8 +83,8 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, NoReturn, cast
 
@@ -97,7 +99,7 @@ from bladerunner.approval.verifier import (
     VerifiedApproval,
 )
 from bladerunner.hunt.clock import Clock
-from bladerunner.hunt.corroborations import corroborations_sha256
+from bladerunner.hunt.corroborations import corroborates, corroborations_sha256, declared_by
 from bladerunner.hunt.gate import (
     CANCELED_AFTER_START,
     CancelToken,
@@ -209,6 +211,7 @@ SESSION_EXPIRED = "session_expired"
 TARGET_OUT_OF_SCOPE = "target_out_of_scope"
 NAMESPACE_NOT_HUNTABLE = "namespace_not_huntable"
 EVIDENCE_MISSING = "evidence_missing"
+DETECTOR_VERDICT_MISMATCH = "detector_verdict_mismatch"
 TARGET_NOT_FOUND = "target_not_found"
 TARGET_UID_MISMATCH = "target_uid_mismatch"
 # The resolver failed (not a 404, which is ``target_not_found``): nothing is opened or authorized.
@@ -224,6 +227,10 @@ SIGNATURE_MISSING = "signature_missing"
 SECOND_SIGNER_MISSING = "second_signer_missing"
 # The notice that comes with an unsigned execution at rungs 1 and 2.
 EXECUTE_NOTICE = "execute_notice"
+# A person released a containment of this session: rungs 1 and 2 need a signature in it from then on
+# (ADR-016, amendment of 2026-12-20).
+SIGNATURE_AFTER_RELEASE = "signature_required_after_release"
+SIGNATURE_AFTER_FAILURE = "signature_required_after_failure"
 
 REJECT_REASONS = frozenset(
     {
@@ -233,6 +240,7 @@ REJECT_REASONS = frozenset(
         TARGET_OUT_OF_SCOPE,
         NAMESPACE_NOT_HUNTABLE,
         EVIDENCE_MISSING,
+        DETECTOR_VERDICT_MISMATCH,
         TARGET_NOT_FOUND,
         TARGET_UID_MISMATCH,
         TARGET_UNRESOLVED,
@@ -326,6 +334,9 @@ class SessionView:
     transitions: int
     evidence_ids: frozenset[str]
     justifications: frozenset[str]
+    detector_verdicts: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+    automatic_stopped: bool = False  # a signed release was accepted in the session
+    automatic_over: bool = False  # the engine is done trying the proposal by itself
 
     def __post_init__(self) -> None:
         checks: tuple[tuple[bool, str], ...] = (
@@ -347,6 +358,9 @@ class SessionView:
                 and all(_matches(_SHA256, item) for item in self.justifications),
                 "justifications",
             ),
+            (_verdict_events(self.detector_verdicts), "detector_verdicts"),
+            (type(self.automatic_stopped) is bool, "automatic_stopped"),
+            (type(self.automatic_over) is bool, "automatic_over"),
         )
         for ok, name in checks:
             _require(ok, f"session view: {name} is malformed")
@@ -354,6 +368,16 @@ class SessionView:
 
 def _matches(pattern: str, value: object) -> bool:
     return type(value) is str and re.fullmatch(pattern, value) is not None
+
+
+def _verdict_events(value: object) -> bool:
+    return isinstance(value, Mapping) and all(
+        type(ref) is str
+        and type(said) is tuple
+        and len(said) == 2
+        and all(type(text) is str for text in said)
+        for ref, said in value.items()
+    )
 
 
 def _strings(value: object) -> bool:
@@ -404,10 +428,20 @@ def _hard_failure(
         refs.update(verdict.evidence_refs)
     if not refs <= session.evidence_ids:
         return EVIDENCE_MISSING
+    if _contradicts(proposal, session.detector_verdicts):
+        return DETECTOR_VERDICT_MISMATCH
     rung, action = Rung(proposal.rung), ActionName(proposal.action)
     if action not in policy.rung_actions.get(rung, ()) or rung < ACTION_RUNGS[action]:
         return ACTION_NOT_IN_RUNG
     return None
+
+
+def _contradicts(proposal: Proposal, written: Mapping[str, tuple[str, str]]) -> bool:
+    """Whether a corroboration cites the event of a detector that says something else."""
+    return any(
+        declared_by(verdict.detector, verdict.verdict, verdict.evidence_refs, written) is None
+        for verdict in proposal.corroborations
+    )
 
 
 # What ``evaluate`` reads of an approval: its payload and who signed it. ``decide`` passes
@@ -518,13 +552,22 @@ def evaluate(
     next_rung = ladder.next_rung
     # The module's floors hold even for a Policy built by hand, which load_policy did not check.
     signed_rungs = policy.signature_required_rungs | MUST_BE_SIGNED
-    requires_signature = int(requested) in signed_rungs or not ladder.reachable(requested)
+    # After a signed release the engine does not undo by itself what a person signed: another
+    # signature does. And a proposal it already ran, or could not run, is tried again by nobody
+    # but a person: one that it would not try and nobody could sign would have no way out.
+    by_policy = requested <= Rung.ISOLATE
+    stopped = session.automatic_stopped and by_policy
+    over = session.automatic_over and by_policy
+    requires_signature = (
+        stopped or over or int(requested) in signed_rungs or not ladder.reachable(requested)
+    )
     reasons: list[str] = []
     # Step 6.
     if session.mode is Mode.OBSERVE:
         reasons.append(OBSERVE_MODE)
-    # Step 7: distinct detectors, every reference already checked in step 4.
-    detectors = len({verdict.detector for verdict in valid.corroborations})
+    # Step 7: distinct detectors, every reference already checked in step 4. What a detector did
+    # not detect supports nothing, whoever says it.
+    detectors = len({v.detector for v in valid.corroborations if corroborates(v.verdict)})
     eligible = int(requested)
     while eligible > Rung.OBSERVE and _threshold(policy, Rung(eligible)) > detectors:
         eligible -= 1
@@ -539,9 +582,13 @@ def evaluate(
         eligible = next_rung
         reasons.append(SKIP_NOT_SIGNED)
     # Step 9.
-    if requested >= Rung.REVOKE and not valid.corroborations:
+    if requested >= Rung.REVOKE and not detectors:
         reasons.append(CORROBORATION_MISSING)
     if requires_signature and not matching:
+        if stopped:
+            reasons.append(SIGNATURE_AFTER_RELEASE)
+        elif over:
+            reasons.append(SIGNATURE_AFTER_FAILURE)
         reasons.append(SIGNATURE_MISSING)
     if int(requested) in policy.two_person_rungs | MUST_BE_TWO_PERSON:
         principals = {principal for a in matching for principal in a.principals}
@@ -687,6 +734,8 @@ def _scope_failure(proposal: Proposal, view: EngineView, policy: Policy) -> str 
         refs.update(verdict.evidence_refs)
     if not refs <= view.evidence_ids:
         return EVIDENCE_MISSING
+    if _contradicts(proposal, view.detector_verdicts):
+        return DETECTOR_VERDICT_MISMATCH
     return None
 
 
@@ -1022,7 +1071,8 @@ class PolicyEngine(_ReleaseTurn):
         """Open ``proposal`` in the session, the only way to ``propose``.
 
         It checks the proposal (step 1), its target against the scope and the allow-list
-        (step 3), and that everything it cites is stored (step 4). If any fails, the session
+        (step 3), and that everything it cites is stored and no detector's verdict it cites says
+        something else (step 4). If any fails, the session
         records a ``policy_decision`` with outcome ``reject`` and the reason, nothing is opened,
         and ``ProposalRejected`` is raised. Otherwise ``proposal_opened`` holds the whole
         proposal: its corroborations and its skip justification as well as the draft.
@@ -1137,6 +1187,9 @@ class PolicyEngine(_ReleaseTurn):
                 transitions=view.transitions,
                 evidence_ids=view.evidence_ids,
                 justifications=view.justifications,
+                detector_verdicts=view.detector_verdicts,
+                automatic_stopped=view.automatic_stopped,
+                automatic_over=view.automatic_over,
             )
             decision = evaluate(
                 proposal, ladder, seen, self._policy, checked, view.now_wall, view.now_mono
@@ -1165,8 +1218,36 @@ class PolicyEngine(_ReleaseTurn):
             raise DecisionRefused("unknown_decision")
         return entry
 
+    def not_started(self, decision: Decision, reason: str) -> None:
+        """Write that an execution of ``decision`` by policy was not started, or was refused with
+        nothing authorized, and why (``automatic_not_started``): nobody else is told."""
+        session, binding = self._bound()
+        self._checked(decision)
+        session.engine_not_started(binding, decision, actor=ENGINE_ACTOR, reason=reason)
+
+    def not_settled(self, decision: Decision, stage: str, reason: str) -> None:
+        """Write that an action did not go its whole way and that nothing else in the evidence
+        says so (``action_not_settled``): a signed one that did not ``start``, with nothing
+        authorized, or one authorized whose ``execute``, ``verify`` or ``continue`` broke."""
+        session, binding = self._bound()
+        self._checked(decision)
+        session.engine_not_started(
+            binding, decision, actor=ENGINE_ACTOR, reason=reason, stage=stage
+        )
+
+    def automatic_over(self, proposal_id: str, reason: str) -> None:
+        """The policy does not try ``proposal_id`` any more, for ``reason``: from now on a decision
+        on it needs a signature (``SIGNATURE_AFTER_FAILURE``). One that it authorized needs no
+        call: the session marks it then."""
+        session, binding = self._bound()
+        session.engine_automatic_over(binding, proposal_id, actor=ENGINE_ACTOR, reason=reason)
+
     def execute(
-        self, decision: Decision, approvals: Sequence[ApprovalRequest] = ()
+        self,
+        decision: Decision,
+        approvals: Sequence[ApprovalRequest] = (),
+        *,
+        on_authorized: Callable[[], None] | None = None,
     ) -> ActionResult:
         """Carry out ``decision``: the only call to an actuator.
 
@@ -1199,6 +1280,10 @@ class PolicyEngine(_ReleaseTurn):
         the action, so the actuator must apply its change with the UID as a precondition: the
         Kubernetes actuator of M1-C has to send it (``metadata.uid``) and let the cluster refuse a
         change to another object.
+
+        ``on_authorized`` is called once, when the action is authorized and before its actuator is
+        called, outside the session's lock. The actuator waits for it, so it must answer at once;
+        if it raises, that is logged and the action goes on.
         """
         session, binding = self._bound()
         entry = self._checked(decision)
@@ -1233,7 +1318,7 @@ class PolicyEngine(_ReleaseTurn):
         held: list[float] = []  # an unanswered action keeps the turn until its order expires
         try:
             return self._execute_in_turn(
-                session, binding, decision, entry, action, actuator, prepared, held
+                session, binding, decision, entry, action, actuator, prepared, held, on_authorized
             )
         finally:
             if grants is not None:
@@ -1249,6 +1334,7 @@ class PolicyEngine(_ReleaseTurn):
         actuator: Actuator,
         prepared: tuple[PreparedApproval, ...],
         held: list[float],
+        on_authorized: Callable[[], None] | None,
     ) -> ActionResult:
         """``execute`` from the signing of the order on, with the session's turn taken."""
         isolation = self._isolation(binding.session_id, action)
@@ -1278,6 +1364,11 @@ class PolicyEngine(_ReleaseTurn):
             raise DecisionRefused("not_authorized") from exc
         except EvidenceError as exc:  # the session closed: no actuator is called
             raise DecisionRefused(SESSION_CLOSED) from exc
+        if on_authorized is not None:
+            try:
+                on_authorized()
+            except Exception as exc:  # noqa: BLE001 - whoever is told never stops an action
+                logger.error("an authorized action was not told: %s", type(exc).__name__)
         target = entry.proposal.target
         shown = ActionOrder(decision.decision_id, target, None)  # what the checker will see
         try:
@@ -1287,7 +1378,11 @@ class PolicyEngine(_ReleaseTurn):
         if closed:
             entry.order = shown  # nothing ran; verify is refused by the closed session
             return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
-        refusal = self._contain_refusal(session, binding.session_id)
+        try:
+            refusal = self._contain_refusal(session, binding.session_id)
+        except Exception as exc:  # noqa: BLE001 - authorized: it must end in the evidence
+            logger.error("%s: no action: %s", decision.decision_id, type(exc).__name__)
+            refusal = ACTUATOR_ERROR
         if refusal is None and self._order_key is not None and signed is None:
             # Granted, but its scope was not known when the order was to be signed.
             logger.error("%s: no action without the contain scope", decision.decision_id)

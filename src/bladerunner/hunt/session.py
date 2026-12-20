@@ -93,7 +93,14 @@ from bladerunner.hunt.approval_gate import _ApprovalGate
 from bladerunner.hunt.assessment import ASSESSMENT_TYPES, Assessor, SessionLock, _Assessment
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
-from bladerunner.hunt.corroborations import DECLARED_BY, PROPOSER, corroborations_sha256
+from bladerunner.hunt.corroborations import (
+    DECLARED_BY,
+    VERDICT_FIELDS,
+    corroborations_sha256,
+    declared_by,
+    signed_verdicts,
+)
+from bladerunner.hunt.detector_records import DETECTOR_TYPES, DETECTORS, _DetectorRecords
 from bladerunner.hunt.engine_gate import ENGINE_TYPES, _EngineGate
 from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
@@ -137,6 +144,7 @@ _SESSION_TYPES = (
     *ASSESSMENT_TYPES,
     *PROMOTION_TYPES,
     *RELEASE_TYPES,
+    *DETECTOR_TYPES,
 )
 
 # Source of the events that the session writes about its sensors: that one gave no data
@@ -496,6 +504,7 @@ def _proposal_extra(
     draft: ProposalDraft,
     corroborations: Sequence[Mapping[str, object]],
     skip_justification: str | None,
+    written: Mapping[str, tuple[str, str]],
 ) -> dict[str, object]:
     """What ``proposal_opened`` adds to the draft. The justification must match its hash."""
     if skip_justification is None:
@@ -512,11 +521,13 @@ def _proposal_extra(
             raise ValueError("skip_justification does not match the draft's justification_sha256")
     if isinstance(corroborations, (str, bytes, Mapping)):
         raise TypeError("corroborations must be a sequence of mappings")
-    # Until the detectors write their own verdicts (TASK-026), each one is the proposer's claim,
-    # and the evidence says so whatever the caller wrote (ADR-012).
-    declared = [{**dict(item), DECLARED_BY: PROPOSER} for item in corroborations]
-    plain = _plain_json(declared, "corroborations")
-    corroborations_sha256(plain)  # raises ValueError for anything that is not a list of verdicts
+    # The evidence says who declared each one, whatever the caller wrote (ADR-012).
+    plain = _plain_json([dict(item) for item in corroborations], "corroborations")
+    for verdict, signed in zip(plain, signed_verdicts(plain)):  # ValueError if not verdicts
+        detector, said, refs = (cast(Any, signed[name]) for name in VERDICT_FIELDS)
+        verdict[DECLARED_BY] = declared_by(detector, said, refs, written)
+        if verdict[DECLARED_BY] is None:
+            raise ValueError("a verdict contradicts the event of a detector that it cites")
     return {"corroborations": plain, "skip_justification": skip_justification}
 
 
@@ -592,6 +603,7 @@ class HuntSession(
     _ApprovalGate,
     _SensorLimits,
     _SensorRecords,
+    _DetectorRecords,
     _Promotion,
     _Release,
     _Assessment,
@@ -879,7 +891,8 @@ class HuntSession(
         (``TypeError`` for something that is not a binding) and records why.
 
         ``proposal_opened`` holds the draft with its id, its ``corroborations`` (verdicts as plain
-        JSON, each marked ``declared_by: "proposer"``; anything else raises ``ValueError``) and
+        JSON, each marked with who declared it, ``hunt.corroborations``; anything else, and one
+        that contradicts a detector's event it cites, raises ``ValueError``) and
         the ``skip_justification`` whose SHA-256 the draft names; the session checks that hash and
         then counts the justification as stored. Ids are ``pr-1``, ``pr-2``, ... and are never
         reused in a session, not even after a reject.
@@ -891,7 +904,7 @@ class HuntSession(
         _require_text("actor", actor)
         actor = _recordable(actor)
         fields = {name: getattr(draft, name) for name in ProposalDraft.model_fields}
-        extra = _proposal_extra(draft, corroborations, skip_justification)
+        extra = _proposal_extra(draft, corroborations, skip_justification, self._verdicts)
         with self._lock:
             record = self._run(
                 lambda: self._open_proposal(binding, ProposalRecord, fields, extra, actor),
@@ -978,7 +991,7 @@ class HuntSession(
         if (
             not _is_name(source)
             or len(source) > _MAX_SOURCE
-            or source.startswith((_SESSION, _SENSORS))
+            or source.startswith((_SESSION, _SENSORS, DETECTORS))
         ):
             raise ValueError(
                 f"source must match {_NAME.pattern}, have at most {_MAX_SOURCE} characters"

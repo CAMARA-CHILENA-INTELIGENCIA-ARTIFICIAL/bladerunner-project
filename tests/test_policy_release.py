@@ -9,6 +9,7 @@ import dataclasses
 import json
 from collections.abc import Callable, Sequence
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -26,7 +27,7 @@ from bladerunner.policy.isolation import IsolationChoice
 from bladerunner.policy.models import ActionName, Rung
 from bladerunner.policy.remote import REMOTE_UNANSWERED, NotSent, RemoteReleaser
 from tests.test_policy_containment_engine import BASELINE, IN_PLACE, READING, STILL
-from tests.test_policy_engine import STOPPED, TARGET, UID, Rig, Rung1, executed
+from tests.test_policy_engine import STOPPED, TARGET, UID, Rig, Rung1, executed, signed_policy
 
 KEY = OrderKey(b"k" * 32)
 NOTES = (
@@ -85,10 +86,11 @@ class Held:
         notes: Sequence[str] = NOTES,
         signs: bool = True,
         resume: bool = True,
+        **rig: Any,
     ) -> None:
         spies = make_spies()
         spies[ActionName.SUSPEND] = Rung1(True, "suspended_and_isolated", tuple(notes))
-        self.rig = Rig(actuators=list(spies.values()), order_key=KEY)
+        self.rig = Rig(actuators=list(spies.values()), order_key=KEY, **rig)
         self.engine, self.session = self.rig.engine, self.rig.session
         self.releaser = Releaser() if releaser is None else releaser
         self.engine._releaser = self.releaser
@@ -836,11 +838,16 @@ def test_a_look_that_reads_nothing_says_nothing_until_the_end() -> None:
     assert (said["stopper"], said["in_place"], said["target"]) == ("unknown", None, None)
 
 
-def test_a_new_action_ends_the_looks_after_a_release() -> None:
-    held = Held()
+def test_a_new_action_ends_the_looks_after_a_release(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    held = Held(policy=signed_policy(tmp_path, approval_keys), keys=approval_keys)
     held.release()
     assert held.engine.watching
-    executed(held.rig, 1)
+    record = held.engine.propose(held.rig.proposal(1))
+    assert held.engine.decide(record.proposal_id).outcome.value == "propose_only"
+    approval = held.rig.approval(record, "carol@security")  # after a release it needs one
+    assert held.engine.execute(held.engine.decide(record.proposal_id, [approval]), [approval]).ok
     assert held.engine._after is None
 
 

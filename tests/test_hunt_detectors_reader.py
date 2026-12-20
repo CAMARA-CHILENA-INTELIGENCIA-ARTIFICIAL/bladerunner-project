@@ -146,6 +146,31 @@ def test_a_read_is_bounded_and_the_rest_comes_next_time(
     assert [b.complete for b in batches] == [False, False, True]
 
 
+def test_a_reader_that_does_not_follow_reads_one_batch_and_checks_the_head_when_it_gets_there(
+    tmp_path: Path, store: EvidenceStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+
+    for n in range(20):
+        exec_event(store, ["sleep", str(n)], n + 1)
+    reads: list[int] = []
+    real = reader_module.read_event
+
+    def counting(path: Path, seq: int) -> Any:
+        reads.append(seq)
+        return real(path, seq)
+
+    monkeypatch.setattr(reader_module, "read_event", counting)
+    reader = EvidenceReader(tmp_path / ID, head=store.chain_head, max_events=4, follow=False)
+    batch = reader.read_new()
+    assert ([e.seq for e in batch.events], batch.complete) == ([1, 2, 3, 4], False)
+    assert len(reads) <= 6  # not the 16 that wait
+    victim = tmp_path / ID / "events" / "000020.json"
+    victim.write_bytes(victim.read_bytes().replace(b"sleep", b"creep"))
+    with pytest.raises(EvidenceTampered):  # late, but never taken as intact
+        for _ in range(5):
+            reader.read_new()
+
+
 def test_sealed_evidence_is_read_against_the_manifest_hash_kept_outside(
     tmp_path: Path, store: EvidenceStore
 ) -> None:

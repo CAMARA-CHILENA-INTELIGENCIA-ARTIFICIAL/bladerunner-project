@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 
 import pytest
 
+from bladerunner.hunt.detectors import credential
+from bladerunner.hunt.detectors.base import Target
 from bladerunner.hunt.detectors.coverage import (
     HEARTBEAT_TIMEOUT_S,
     CoverageError,
@@ -21,7 +24,18 @@ from bladerunner.hunt.detectors.verdicts import (
     Outcome,
     VerdictError,
 )
-from tests.detector_events import SECOND, SENSOR, Timeline, started
+from tests.detector_events import (
+    NO_COUNT,
+    PROFILE,
+    SECOND,
+    SENSOR,
+    T0,
+    Timeline,
+    started,
+)
+from tests.detector_hunt import real_hunt
+
+AGENT = Target("agents", {"app": "arena-agent"})
 
 
 def report(events: list[ReadEvent]) -> CoverageReport:
@@ -61,7 +75,7 @@ def test_a_degraded_sensor_gives_no_evidence_for_the_rest_of_its_generation() ->
     # Heartbeats of the degraded generation prove nothing.
     line.heartbeat(250, SENSOR)
     line.exec(["ls"], 255)
-    line.heartbeat(260, SENSOR)
+    line.heartbeat(331, SENSOR)
     assert "no_heartbeat_proof" in report(line.events[start:]).gaps
 
 
@@ -87,16 +101,13 @@ def test_limit_exceeded_gives_no_evidence_and_is_cited() -> None:
     assert over.seq in cited(result)
 
 
-@pytest.mark.parametrize("case", ["none", "too_far_apart", "observation_after_the_last"])
+@pytest.mark.parametrize("case", ["none", "too_far_apart"])
 def test_a_window_without_heartbeat_proof_gives_no_evidence(case: str) -> None:
     line = started()
     line.exec(["ls"], 5)
     if case == "too_far_apart":
         line.heartbeat(60)
         line.heartbeat(60 + HEARTBEAT_TIMEOUT_S + 1)
-    elif case == "observation_after_the_last":
-        line.covered(120)
-        line.exec(["ls"], 130)
     result = report(line.events)
     assert result.gaps == ("no_heartbeat_proof",)
     assert not result.complete
@@ -172,11 +183,11 @@ def test_a_sensor_status_with_an_unknown_state_or_name_is_a_gap() -> None:
     assert "sensor_name_invalid" in report(other.events).gaps
 
 
-def test_a_heartbeat_of_another_sensor_or_malformed_is_no_proof() -> None:
+def test_a_heartbeat_of_another_sensor_or_of_no_one_is_no_proof() -> None:
     line = started()
     line.exec(["ls"], 5)
     line.heartbeat(60, sensor="br-sensor-other")
-    line.session("sensor_heartbeat", {"sensor": 7}, 61)
+    line.heartbeat(61, sensor=None)
     assert report(line.events).gaps == ("no_heartbeat_proof",)
 
 
@@ -222,3 +233,171 @@ def test_a_citation_outside_the_covered_window_is_refused() -> None:
             pattern_id=None,
             profile_sha256="c" * 64,
         )
+
+
+# --- What a real session writes (c10b) ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"complete": False, "partial": "slow", **NO_COUNT}, {"complete": False, "partial": "x"}],
+)
+def test_a_partial_scan_is_a_gap_and_not_a_proof(changes: dict[str, object]) -> None:
+    line = started()
+    line.heartbeat(30)
+    partial = line.heartbeat(60, **changes)
+    line.heartbeat(90)
+    result = report(line.events)
+    assert result.gaps in (("scan_incomplete",), ("heartbeat_invalid",))
+    assert partial.seq in cited(result) and result.proven_seq is None
+
+
+@pytest.mark.parametrize(
+    "changes", [{"scan_start": -1.0}, {"not_stopped": None}, {"still_breaks": None}]
+)
+def test_a_heartbeat_nobody_can_read_is_a_gap(changes: dict[str, object]) -> None:
+    line = started()
+    line.heartbeat(30, **changes)
+    line.heartbeat(60)
+    assert "heartbeat_invalid" in report(line.events).gaps
+
+
+@pytest.mark.parametrize("off", [-91, 91, -1_800_000_000])
+def test_the_heartbeat_of_an_old_scan_proves_nothing(off: int) -> None:
+    """What it says was counted then, not now."""
+    line = started()
+    line.exec(["ls"], 5)
+    line.heartbeat(60, scan_start=T0 / 1_000_000 + 60 + off)
+    result = report(line.events)
+    assert (result.gaps, result.proven_seq) == (("no_heartbeat_proof",), None)
+    line.heartbeat(70, scan_start=T0 / 1_000_000 + 70 - 89)
+    assert report(line.events).proven_seq == len(line.events)
+
+
+def test_a_heartbeat_of_the_sensor_before_an_extension_proves_nothing() -> None:
+    line = started()
+    line.covered(60)
+    line.ready(SECOND, 70)
+    line.heartbeat(80, sensor=SENSOR)  # the sensor of before goes on for a while
+    assert "no_heartbeat_proof" in report(line.events).gaps
+    line.heartbeat(90, sensor=SECOND)
+    assert report(line.events).proven_seq == len(line.events)
+
+
+def test_a_heartbeat_that_was_cut_is_a_gap() -> None:
+    line = started()
+    line.heartbeat(30, extra="not a field of the sensor")
+    line.heartbeat(60)
+    assert "event_limits_hit" in report(line.events).gaps
+
+
+def test_a_window_is_proven_up_to_its_last_heartbeat() -> None:
+    line = started()
+    line.exec(["ls"], 5)
+    beat = line.heartbeat(60)
+    line.exec(["ls"], 70)
+    line.session("transition", {"event": "close", "detail": ""}, 60 + HEARTBEAT_TIMEOUT_S)
+    result = report(line.events)
+    assert result.complete and result.proven_seq == beat.seq
+    assert result.coverage.to_seq == len(line.events)
+    line.session("transition", {"event": "x", "detail": ""}, 61 + HEARTBEAT_TIMEOUT_S)
+    late = report(line.events)
+    assert late.gaps == ("no_heartbeat_proof",) and late.proven_seq is None
+
+
+@pytest.mark.parametrize("gap", ["cut", "lost", "limit", "degraded", "unavailable"])
+def test_a_tail_with_a_gap_voids_the_window(gap: str) -> None:
+    line = started()
+    line.heartbeat(60)
+    if gap == "cut":
+        line.exec(["ls"], 61, truncated=True)
+    elif gap == "lost":
+        line.unclassified("evidence_lost", 61)
+    elif gap == "limit":
+        line.limit_exceeded(61)
+    else:
+        line.status(SENSOR, gap.upper(), "stream_ended", 61)
+    result = report(line.events)
+    assert not result.complete and result.proven_seq is None
+
+
+def test_without_a_heartbeat_nothing_is_proven() -> None:
+    line = started()
+    assert report(line.events).gaps == ("no_heartbeat_proof",)  # a second after the attach
+    line.heartbeat(30)
+    line.ready(SECOND, 40)  # the next generation has not proven itself
+    assert report(line.events).gaps == ("no_heartbeat_proof",)
+
+
+def test_a_tail_whose_time_goes_back_is_not_covered() -> None:
+    line = started()
+    line.heartbeat(60)
+    line.exec(["ls"], 50)
+    assert report(line.events).gaps == ("no_heartbeat_proof",)
+
+
+@pytest.mark.parametrize(
+    "detail",
+    ["", "sensor= target_container=agent pod_uid=x", f"sensor={SENSOR}", f"x sensor={SENSOR}", 7],
+)
+def test_sensors_ready_without_its_sensor_attaches_none(detail: object) -> None:
+    line = Timeline()
+    line.opened()
+    line.session("transition", {"event": "sensors_ready", "detail": detail}, 1)
+    line.heartbeat(30)
+    assert "no_sensor_attached" in report(line.events).gaps
+
+
+def test_the_sensors_own_available_is_neither_a_gap_nor_a_proof() -> None:
+    line = started()
+    line.observation("pod", "sensor_report", {"status": "AVAILABLE", "reason": "polling"}, 2)
+    assert report(line.events).gaps == ("no_heartbeat_proof",)
+    line.heartbeat(30)
+    assert report(line.events).complete
+
+
+def test_only_a_plain_window_says_what_it_proves() -> None:
+    line = started()
+    line.heartbeat(30)
+    line.exec(["ls"], 40)
+    whole = report(line.events)
+    verdict = credential.evaluate(line.events, whole, PROFILE, target=AGENT)
+    assert verdict.outcome is Outcome.NOT_DETECTED
+    assert verdict.coverage.to_seq == 3 and verdict.coverage.head_seq == 4
+    assert max(ref.seq for ref in verdict.evidence_refs) <= 3
+
+
+def test_what_is_detected_in_the_tail_is_detected() -> None:
+    line = started()
+    line.heartbeat(30)
+    seen = line.net("10.96.200.10", 8081, 40)
+    verdict = credential.evaluate(line.events, report(line.events), PROFILE, target=AGENT)
+    assert verdict.outcome is Outcome.DETECTED
+    assert verdict.coverage.to_seq == seen.seq
+    assert seen.seq in [ref.seq for ref in verdict.evidence_refs]
+
+
+# --- Evidence written by the real path: the sensor's lines, the engine's session, the reader ---
+
+
+def test_a_real_session_proves_itself_up_to_its_last_heartbeat(tmp_path: Path) -> None:
+    with real_hunt(tmp_path) as hunt:
+        hunt.say("sensor_status", {"sensor": "pod", "status": "AVAILABLE", "reason": "polling"})
+        hunt.say("exec", {"argv": ["python3", "/app/agent.py"], "pid": 7, "uid": 1000})
+        hunt.beat()
+        hunt.say("exec", {"argv": ["python3", "/app/agent.py"], "pid": 8, "uid": 1000})
+        events = hunt.read()
+        result = report(events)
+        assert result.gaps == ()
+        beats = [event.seq for event in events if event.type == "heartbeat"]
+        assert beats == [result.proven_seq]
+        hunt.beat(complete=False, partial="slow", **NO_COUNT)
+        assert report([*events, *hunt.read()]).gaps == ("scan_incomplete",)
+
+
+def test_a_real_session_whose_sensor_is_cut_proves_nothing(tmp_path: Path) -> None:
+    with real_hunt(tmp_path) as hunt:
+        hunt.beat()
+        hunt.skip()
+        hunt.beat()
+        assert "sensor_degraded" in report(hunt.read()).gaps

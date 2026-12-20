@@ -147,7 +147,11 @@ class EvidenceReader:
         full_check_every: int = DEFAULT_FULL_CHECK_EVERY,
         max_events: int = DEFAULT_MAX_EVENTS,
         max_bytes: int = DEFAULT_MAX_BYTES,
+        follow: bool = True,
     ) -> None:
+        """``follow``: after each batch, check the links of what is left up to the head. Without
+        it a read costs one batch, however many events wait, and their links and the head are
+        checked when a batch reaches them."""
         self._path = Path(os.path.abspath(path))
         if SESSION_ID.fullmatch(self._path.name) is None:
             raise ValueError("not the folder of a session")
@@ -161,6 +165,7 @@ class EvidenceReader:
             or _SHA256.fullmatch(expected_manifest_sha256) is None
         ):
             raise ValueError("expected_manifest_sha256 must be a lowercase SHA-256")
+        self._follows = follow
         self._manifest = expected_manifest_sha256
         self._head_of: Head = head if head is not None else self._sealed_head
         self._seq = -1  # nothing read yet, not even session.json
@@ -239,7 +244,8 @@ class EvidenceReader:
             if size >= self._max_bytes:
                 break
         if self._seq < head_seq:
-            self._follow(head_seq, head_sha)
+            if self._follows:
+                self._follow(head_seq, head_sha)
         elif self._sha != head_sha:
             raise self._stop("the last event is not the head")
         return Batch(tuple(events), self._seq, self._sha, self._seq == head_seq)

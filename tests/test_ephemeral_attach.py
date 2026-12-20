@@ -27,6 +27,7 @@ RESTRICTED = {
 }
 
 
+ATTACHED = ("agent", UID, {})  # a pod with no labels
 RUNTIME = {"linux": {"uid": 10001, "gid": 10001, "supplementalGroups": [10001]}}
 
 
@@ -123,14 +124,14 @@ def test_attach_returns_the_uid_its_patch_tested() -> None:
     attached to that pod or to none."""
     api = Api(_pod())
     attached = _attach(api)
-    assert attached == ephemeral.Attached("agent", UID)
+    assert attached == ephemeral.Attached("agent", UID, {})
     assert attached.pod_uid == api.calls[2][2][0]["value"]
 
 
 def test_a_refusal_while_the_grant_is_on_its_way_is_tried_again() -> None:
     time = Time()
     api = Api(_pod(), Forbidden(403, "PATCH"), Forbidden(403, "PATCH"), {})
-    assert _attach(api, time) == ("agent", UID)
+    assert _attach(api, time) == ATTACHED
     assert [m for m, _, _ in api.calls] == ["GET", "GET", "PATCH", "PATCH", "PATCH", "GET"]
     assert time.pauses and all(0 < p <= ephemeral.ATTACH_RETRY_S for p in time.pauses)
 
@@ -279,7 +280,7 @@ class LostAnswer(Api):
 
 def test_a_patch_whose_answer_was_lost_is_checked_on_the_pod() -> None:
     api = LostAnswer(_with_sensor(f"br-sensor-{SID}"))
-    assert _attach(api) == ("agent", UID)  # it was applied: the sensor runs, so it is attached
+    assert _attach(api) == ATTACHED  # it was applied: the sensor runs, so it is attached
     assert [m for m, _, _ in api.calls] == ["GET", "GET", "PATCH", "GET", "GET"]
 
 
@@ -386,7 +387,7 @@ def _code_of(api: Api, time: Time | None = None) -> str:
 def _left(api: Api, time: Time | None = None) -> ephemeral.SensorLeft:
     with pytest.raises(ephemeral.SensorLeft) as left:
         _attach(api, time)
-    assert left.value.attached == ("agent", UID)
+    assert left.value.attached == ATTACHED
     return left.value
 
 
@@ -410,7 +411,7 @@ def test_a_container_restarting_then_is_waited_for() -> None:
     time = Time()
     restarting = _now(user=None, state="waiting")
     api = Changes(_pod(), restarting, TransportError("GET failed: TimeoutError"), _pod())
-    assert _attach(api, time) == ("agent", UID)
+    assert _attach(api, time) == ATTACHED
     assert len(time.pauses) == 2
 
 
@@ -457,7 +458,7 @@ def _left_restarting() -> ephemeral.SensorLeft:
 
 def test_a_sensor_left_is_confirmed_by_one_read_and_no_patch() -> None:
     api = Changes(_placed())
-    assert _confirm(api, _left_restarting()) == ("agent", UID)
+    assert _confirm(api, _left_restarting()) == ATTACHED
     assert [call[0] for call in api.calls] == ["GET"]
 
 
@@ -549,10 +550,34 @@ def test_an_attach_whose_answer_was_lost_can_be_confirmed_later() -> None:
     api = LostAnswer(TransportError("GET failed: TimeoutError"))
     left = _left(api)
     assert (left.code, left.why, left.later) == ("attach_unconfirmed", "attach_unconfirmed", True)
-    assert _confirm(Changes(_placed()), left) == ("agent", UID)
+    assert _confirm(Changes(_placed()), left) == ATTACHED
     with pytest.raises(ephemeral.SensorLeft) as unread:  # still not known to be there
         _confirm(Changes(TransportError("GET failed: TimeoutError")), left)
     assert unread.value.code == "attach_unconfirmed"
     with pytest.raises(ephemeral.AttachRefused) as refused:  # it was never applied
         _confirm(Changes(_now()), left)
     assert refused.value.code == "attach_failed"
+
+
+@pytest.mark.parametrize(
+    ("metadata", "known"),
+    [
+        ({"labels": {"app": "arena-agent"}}, {"app": "arena-agent"}),
+        ({}, {}),
+        ({"labels": {f"k{n}": "v" for n in range(64)}}, {f"k{n}": "v" for n in range(64)}),
+        ({"labels": {f"k{n}": "v" for n in range(65)}}, None),
+        ({"labels": ["app"]}, None),
+        ({"labels": {"app": 1}}, None),
+        (None, None),
+    ],
+)
+def test_the_labels_are_the_ones_the_pod_had_or_unknown(metadata: Any, known: Any) -> None:
+    assert ephemeral.pod_labels({"metadata": metadata}) == known
+
+
+def test_the_labels_come_from_the_pod_as_it_was_before_the_patch() -> None:
+    """A suspect that relabels its pod once it is hunted does not choose another pattern."""
+    before, after = _pod(), _pod()
+    before["metadata"]["labels"] = {"app": "arena-agent"}
+    after["metadata"]["labels"] = {"app": "other"}
+    assert _attach(Changes(before, after)).labels == {"app": "arena-agent"}

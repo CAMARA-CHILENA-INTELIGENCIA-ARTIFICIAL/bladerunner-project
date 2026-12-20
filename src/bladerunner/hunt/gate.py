@@ -269,3 +269,6 @@ class EngineView:
     failed_rung: int | None
     now_wall: datetime
     now_mono: float
+    detector_verdicts: Mapping[str, tuple[str, str]]  # by citation: the detector and its outcome
+    automatic_stopped: bool  # a signed release was accepted: rungs 1 and 2 need a signature
+    automatic_over: bool  # the policy is done with the open proposal: it needs a signature

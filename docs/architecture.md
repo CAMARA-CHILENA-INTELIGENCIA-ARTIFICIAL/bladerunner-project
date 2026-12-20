@@ -267,13 +267,19 @@ A few pairs of source and type are registered, each with a closed `fields` schem
 | | `text` | `text`, `stream` |
 | | `heartbeat` | `poll_s`, `scan_start`, `complete`, `partial`, `not_stopped`, `stopped`, `pid1_start`, `sensor_pid`, `sensor_start`, `still_since`, `still_breaks`, `still_break`, `still_break_at`, `still_problem` (what one scan of the pod sensor counted, ADR-016 item 7: the counts are null when the scan was partial) |
 | | `inventory` | `processes` (at most 256 of `pid`, `uid`, `state`, `start`, `threads`), `processes_total`, `connections` (at most 128 of `dst`, `port`, `proto`, `state`; null if unreadable), `connections_total`, `truncated`, `pod_uid` (the controller's: the pod it attached the sensor to; the log of a pod with another uid, or of a container that is not the ephemeral sensor, is never read) |
+| | `sensor_report` | `status`, `reason` (the pod sensor's own words) |
 | `node` (the node agent) | `net` | `dst`, `port`, `proto`, `namespace` |
 | `sensors` (the session, about its sensors) | `sensor_status` | `sensor`, `status`, `reason` |
 | | `limit_exceeded` | `sensor`, `dropped_rate`, `dropped_sensor_bytes`, `dropped_session_bytes`, `dropped_sources`, `dropped_total`, `window_seconds` |
+| `detectors` (the engine's detector runner, TASK-026) | `verdict` | a `DetectorVerdict` whole: `v`, `detector`, `version`, `outcome`, `rule`, `pattern_id`, `evidence_refs`, `coverage`, `gaps`, `coverage_scope`, `profile_sha256` |
 
-The pod sensor's own status lines are recorded as `(pod, sensor_report)`, which is not a
-registered pair: its `status` and `reason` are kept as untrusted text, never trusted as the
-sensor's state. A DEGRADED or UNAVAILABLE one is also declared by the controller with its own
+Nobody observes `detectors`: the normalizer, `HuntSession.record` and the engine socket refuse that
+source, and only the capability the session gave its one runner writes it (see
+[the detectors of a session](#the-detectors-of-a-session)).
+
+The pod sensor's own status lines are recorded as `(pod, sensor_report)`: its `status` and
+`reason` are kept as untrusted text, never trusted as the sensor's state. For the detectors it
+starts no sensor and proves nothing, and one that is not `AVAILABLE` is a gap. A DEGRADED or UNAVAILABLE one is also declared by the controller with its own
 fixed code (`(sensors, sensor_status)`, `sensor_reported_degraded` or
 `sensor_reported_unavailable`). Each such status names the sensor of its generation
 (`br-sensor-<session>[-<n>]`; the engine request `session.sensor_status` carries `sensor` and refuses
@@ -605,7 +611,8 @@ The flow:
    the new session expiry of an extension. For a proposal, `--evidence` is required: it reads the
    proposal's `proposal_opened` from the session folder (intact up to the signed checkpoint),
    refuses to sign unless its verdicts hash to the request's `corroborations_sha256`, and prints
-   each verdict (detector, verdict, evidence references) quoted and escaped to printable ASCII,
+   each verdict (detector, verdict, evidence references, and whether the engine's detector wrote it
+   or the proposer declared it) quoted and escaped to printable ASCII,
    each value cut at 120 characters, or `corroborations: none` (ADR-012). It reads the evidence
    once. It prints at most 64 verdict lines of at most 200 characters each (D18): a request whose
    verdicts do not fit is not signed unless `--show-all` prints them all. Then it asks
@@ -738,9 +745,9 @@ they differ from the session's.
 The module has caps that a file cannot raise: an approval is valid for 15 minutes at most, a
 deadline lasts 1 hour at most, a session takes 4 TTL extensions at most, rungs 3 and 4 always need
 a signature, and they always need at least one corroborating detector, and rungs 1 and 2 cannot
-ask for any (`min_corroborations` must be 0 there): until the deterministic detectors exist
-(TASK-026), a verdict is the proposer's claim, recorded as `declared_by: "proposer"`, and it can
-only count where a human signs it (ADR-012). A value over a cap is an error, never clamped, and a
+ask for any (`min_corroborations` must be 0 there): a verdict can be the proposer's claim, which
+only counts where a human signs it, and on rung 1 the detectors are the proposer, so they would
+corroborate themselves (ADR-012). A value over a cap is an error, never clamped, and a
 loosened schema does not loosen a cap.
 
 Each action has a rung of its own in the module (`ACTION_RUNGS`: `suspend` 1, `isolate_network` 2,
@@ -750,16 +757,15 @@ it too for a `Policy` built by hand. So no policy edit can put an irreversible a
 that runs unsigned.
 
 A rung that needs a signature, or a skip to it, can only be signed by a role whose grants in
-`signer_roles` include that rung. The shipped roles grant rungs 3 and 4 only, so a signed skip to
-rung 2 cannot be signed (`role_not_allowed`), and an adopter who adds rung 1 or 2 to
-`signature_required_rungs` must also grant it to a role, or nobody can sign it. Both fail closed;
-`load_policy` does not warn about them.
+`signer_roles` include that rung. The shipped roles grant `operator` rungs 1 to 3 and `security` 1 to
+4: rungs 1 and 2 are signed after a release (ADR-016, amendment of 2026-12-20) and for a skip to rung
+2. An adopter who takes rungs 1 and 2 from every role leaves both with nobody who can sign them
+(`role_not_allowed`). It fails closed; `load_policy` does not warn about it.
 
 Every session needs a policy, `observe` included. Opening a session in a scope outside `huntable`
 fails before its evidence directory exists.
 
-`thresholds.json` has no confidence field: a `Verdict` carries none until the deterministic
-detectors exist (TASK-026), so a threshold counts the distinct detectors of the corroborating
+`thresholds.json` has no confidence field: a `Verdict` carries none, so a threshold counts the distinct detectors of the corroborating
 verdicts only.
 
 ### The decision
@@ -772,10 +778,13 @@ identifiers, never free text) and whether a signature is required. It runs ten s
 1. The proposal is valid.
 2. The session is in `proposal` and has not expired on either clock.
 3. The target is the session's scope object, and its namespace is in `huntable`.
-4. Every evidence reference, the proposal's and its corroborations', exists in the session.
+4. Every evidence reference, the proposal's and its corroborations', exists in the session, and a
+   corroboration that cites a detector's verdict names the same detector and outcome
+   (`detector_verdict_mismatch`).
 5. The action belongs to the rung in the policy, and the rung is not below the action's own.
 6. In `observe`, every rung is only a proposal.
-7. Thresholds may lower the rung, never raise it (`eligible <= requested`).
+7. Thresholds may lower the rung, never raise it (`eligible <= requested`). A `no_evidence` or
+   `not_detected` verdict never counts, here or in step 9, whoever declares it.
 8. The ladder: a rung is eligible one above the highest rung verified so far. Any other rung needs
    a valid approval whose payload signs the skip (`skip_from_rung` and the hash of a non-empty
    justification that is stored in the evidence). Every skip needs a signature: going from 0 to 2
@@ -796,6 +805,55 @@ identifiers, never free text) and whether a signature is required. It runs ten s
 A failure in steps 1 to 5, or a signed skip with an empty or unstored justification, rejects the
 proposal. Anything else that falls short only proposes. The rungs are 0 `observe`, 1 `suspend`,
 2 `isolate_network`, 3 `revoke_access` or `scale_to_zero`, and 4 `terminate`.
+
+### The detectors of a session
+
+When the controller marks the sensor ready (`session.sensors_ready`, with the uid and the labels of
+the pod its patch tested) the session gets its detector runner (`engine.detection`,
+`hunt.detectors.runner`; TASK-026). Every 2 s, on a thread of its own, it reads the evidence
+written since its last turn, one batch at a time, checking the chain, and runs both detectors on it.
+
+- **It writes** what they say as `(detectors, verdict)` events, and what it looked at
+  (`detectors_target`: the pod's uid and labels). `detected` is written once per detector, rule and
+  pattern, at most 32 times, each on its own: a turn may write several. It is written again only for what was observed since, with no proposal
+  open, five minutes later (at once if a release came between), at most 32 more: the same
+  observation is never said twice, however long the hunt goes on. `hunt status` lists them
+  (`detections`). `no_evidence` and `not_detected` are written when the answer changes, up to the last heartbeat
+  that proves it, at most 32 times. That is 96 verdicts (`MAX_VERDICTS`). Each
+  signed release gives the room of the detections again. What was seen and has no verdict is counted in
+  `also_seen` of `session.status`. A connection from before a release confirms no command after it.
+- **It proposes** rung 1 (`suspend`) for what was detected, when the session is `observing` and
+  no containment is in place. After a signed release only what was observed since is proposed, even
+  if the release was not complete. With no answer it asks 5 times at most (`not_proposed`). The proposal cites the observations and the detector's event, so
+  the evidence says `declared_by: "detectors"`, and it names the uid of `sensors_ready`: if the pod
+  is another by now the engine rejects it (`target_uid_mismatch`) and it is not asked again.
+- **It can do nothing else.** It is handed a function that proposes, not the engine. It decides,
+  promotes and executes nothing, in `observe` or in `enforce`.
+- **The engine settles what is open** (`Operations.settle`), after a promotion whose contain grant was
+  answered and after each turn of a promoted session: it decides the proposal and, if the decision is
+  to execute and needs no signature (rungs 1 and 2, ADR-007), runs the same path as a signed action
+  (execute, verify, `continue_hunt`) on its own thread. Each proposal is taken once, so a promotion
+  and a turn that come together start one action. With no contain grant nothing is tried. A refusal
+  with nothing authorized is written (`automatic_not_started`) and decided again at the next turn, at
+  most 5 times. When those run out, or the action was authorized and did not hold, the session marks the
+  proposal (`automatic_over`) and a decision on it needs a signature (`signature_required_after_failure`),
+  which `proposals.submit_approval` runs by the same path. A thread that does not start and an
+  unexpected error before the authorization count as refused tries; an error after it is
+  `action_not_settled`. After a signed release every decision
+  of rungs 1 and 2 needs one (`signature_required_after_release`).
+- **The notice of an action** has its place (`Operations(notice=...)`): it is called when the action is
+  authorized, before the actuator (`authorized`), and once when that action ended, well or not
+  (`ended`): `ok` and `verification` say how. Nothing is wired to it yet.
+- **When it fails** the hunt goes on. The evidence says so (`detectors_failed`, with a fixed code)
+  and so does `hunt status` (`detectors`: `running`, `failed`, or `off` with no sensor). A detector
+  that could not look at something never says `not_detected` after that. A turn that takes over
+  60 s is a failure too (`turn_late`), and so is reaching the bound of detections
+  (`detections_capped`).
+- **Its work is bounded:** it reads and looks at one batch of at most 1 024 events or 4 MiB a turn,
+  however many wait, and every thirtieth turn it reads again all it had read, to see that nobody
+  changed it. Between turns it keeps only
+  the heartbeats, the sensors' statuses and the commands and connections of the last 10 s (256 at
+  most). What a dropped event showed is kept as a gap.
 
 ### `PolicyEngine`
 

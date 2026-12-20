@@ -218,6 +218,49 @@ def test_the_controller_relays_session_busy_and_ctl_says_why(
     assert "CCHIA" in err and "abort" in err  # what it means, and what still works
 
 
+@pytest.mark.parametrize(
+    ("answer", "says"),
+    [
+        ({"proposal": None, "runs_at_once": False}, "no proposal is open"),
+        (
+            {
+                "runs_at_once": True,
+                "proposal": {
+                    "proposal_id": "pr-1", "action": "suspend", "rung": 1,
+                    "corroborations": [{"detector": "cred_out_of_pattern", "verdict": "detected"}],
+                },
+            },
+            "promoting runs pr-1 at once: suspend (rung 1), for cred_out_of_pattern",
+        ),
+        (
+            {
+                "runs_at_once": False,
+                "proposal": {
+                    "proposal_id": "pr-2", "action": "terminate", "rung": 4, "corroborations": [],
+                },
+            },
+            "pr-2 is open and needs its own signature: terminate (rung 4)",
+        ),
+    ],
+)  # fmt: skip
+def test_hunt_promote_says_what_it_would_run_apart_from_the_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    answer: dict[str, object],
+    says: str,
+) -> None:
+    monkeypatch.setattr(ctl, "call", lambda *a, **k: {"request": "{the bytes}", **answer})
+    ends = socket.socketpair()
+    try:
+        argv = ["hunt", "promote", SID, "--actor", "carol", "--request"]
+        assert ctl.main(argv, connect=lambda: ends[0]) == 0
+    finally:
+        ends[1].close()
+    said = capsys.readouterr()
+    assert said.out == "{the bytes}"
+    assert says in said.err
+
+
 def test_hunt_release_prints_the_bytes_to_sign_and_reads_them_signed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

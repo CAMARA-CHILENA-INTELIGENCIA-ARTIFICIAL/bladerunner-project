@@ -69,6 +69,7 @@ class OperatorRig:
         extension_verifiers: Any = None,
         promotion_verifiers: Any = None,
         releaser: Any = None,
+        granted: Callable[[str], tuple[bool, str]] = lambda action: (True, "granted"),
         max_sessions: int = MAX_SESSIONS,
         **session_options: Any,
     ) -> None:
@@ -79,7 +80,9 @@ class OperatorRig:
         self.releaser = releaser  # what carries a signed release to the actuator
         self.nonces = MemoryNonces()
         self.grants = GrantSender(
-            K_GRANT, URL, post=lambda url, e, t: with_scope(e, (True, "granted"))
+            K_GRANT,
+            URL,
+            post=lambda url, e, t: with_scope(e, granted(json.loads(e)["order"]["action"])),
         )
         self.grants.start()
         self.resolver = StaticTargetResolver({("local", "agents", "Pod", "suspect-0"): UID})
@@ -141,8 +144,8 @@ class OperatorRig:
     def call(self, op: str, /, **args: object) -> Any:
         return self.handlers[op](args)
 
-    def start(self, mode: str = "enforce", **changes: object) -> str:
-        """Open a session in ``observe``; for ``enforce``, promote it (ADR-015)."""
+    def open_one(self, **changes: object) -> str:
+        """Open a session in ``observe``, its sensors not ready yet."""
         args: dict[str, object] = {
             "namespace": "agents",
             "kind": "Pod",
@@ -153,7 +156,11 @@ class OperatorRig:
             "actor": "alice",
             **changes,
         }
-        session_id = str(self.call("session.open", **args)["session_id"])
+        return str(self.call("session.open", **args)["session_id"])
+
+    def start(self, mode: str = "enforce", **changes: object) -> str:
+        """Open a session in ``observe``; for ``enforce``, promote it (ADR-015)."""
+        session_id = self.open_one(**changes)
         self.call("session.sensors_ready", session_id=session_id)
         if mode == "enforce":
             self.promote(session_id)

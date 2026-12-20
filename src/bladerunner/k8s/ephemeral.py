@@ -109,6 +109,7 @@ REFUSED_LEFT: Final = (
 
 # How long a refusal is tried again: the grant is on its way, and a lost one is sent again with a
 # backoff from 0.5 s (policy.grants, W5): this covers its first five tries.
+MAX_LABELS = 64  # of a pod, sent to the engine
 ATTACH_WAIT_S: Final = 30.0
 ATTACH_RETRY_S: Final = 0.5
 
@@ -378,10 +379,12 @@ def attach_patch(
 
 class Attached(NamedTuple):
     """Where a sensor was attached: the container whose process namespace it shares, and the uid
-    of its pod, the one the patch tested."""
+    of its pod, the one the patch tested. ``labels``: the pod's then, which choose the detectors'
+    pattern (TASK-026); None if they cannot be read or are over ``MAX_LABELS``."""
 
     target_container: str
     pod_uid: str
+    labels: dict[str, str] | None = None
 
 
 class _PodApi(Protocol):
@@ -435,7 +438,8 @@ def attach(
         target_container=target,
         generation=generation,
     )
-    attached, before = Attached(target, str(ops[0]["value"])), _images(found)
+    attached = Attached(target, str(ops[0]["value"]), pod_labels(found))
+    before = _images(found)
     sent = sensor_container(
         session_id=session_id, image=image, target_container=target, generation=generation
     )
@@ -545,6 +549,18 @@ def pod_uid(pod: Mapping[str, Any]) -> str | None:
     metadata = pod.get("metadata")
     uid = metadata.get("uid") if isinstance(metadata, Mapping) else None
     return uid if isinstance(uid, str) and uid else None
+
+
+def pod_labels(pod: Mapping[str, Any]) -> dict[str, str] | None:
+    """The pod's labels, or None if they cannot be read or are over ``MAX_LABELS``: the detectors
+    then have no pattern for it, and say so."""
+    metadata = pod.get("metadata")
+    labels = metadata.get("labels", {}) if isinstance(metadata, Mapping) else None
+    if not isinstance(labels, dict) or len(labels) > MAX_LABELS:
+        return None
+    if not all(type(k) is str and type(v) is str for k, v in labels.items()):
+        return None
+    return dict(labels)
 
 
 def _holds(pod: Mapping[str, Any], name: str) -> bool:

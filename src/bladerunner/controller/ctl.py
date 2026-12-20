@@ -17,8 +17,9 @@ controller relays each command to the engine, which checks it and verifies every
 * ``proposals list``, ``proposals show`` (``--request`` prints the bytes to sign) and
   ``proposals submit-approval``.
 
-``decide`` and ``execute`` are not commands: the engine decides, and acts only on what a person
-signed. A signed request is read from standard input, with ``kubectl exec -i``: the request's
+``hunt promote --request`` also says, on stderr, which proposal is open and whether promoting runs
+it at once. ``decide`` and ``execute`` are not commands: the engine decides, and runs rungs 1 and 2
+only in a session a person promoted and the others only once signed. A signed request is read from standard input, with ``kubectl exec -i``: the request's
 bytes exactly as they were signed, then each signature, as ``cat request.json request.json.sig
 request.json.sig2`` gives them. The ``bladerunner approve`` CLI stays on the operator's
 workstation. Exit 0 with the answer as JSON on stdout (or the bytes to sign, with
@@ -31,9 +32,9 @@ import argparse
 import json
 import socket
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from bladerunner.controller.server import unix_client
 from bladerunner.controller.wire import DeadlineExceeded, RequestRefused, WireError, call
@@ -184,6 +185,22 @@ def _request(args: argparse.Namespace, stdin: BinaryIO) -> tuple[str, dict[str, 
     return "proposals.submit_approval", {**ids, **_signed(stdin)}, SIGNED_DEADLINE_S
 
 
+def _would_run(answer: Mapping[str, Any]) -> str:
+    """What a promotion would run, for whoever signs it: never among the bytes to sign."""
+    found = answer.get("proposal")
+    if not isinstance(found, dict):
+        return (
+            "no proposal is open; once promoted, rungs 1 and 2 run as they are proposed, with no"
+            " other signature"
+        )
+    what = f"{found.get('action')} (rung {found.get('rung')})"
+    if answer.get("runs_at_once") is not True:
+        return f"{found.get('proposal_id')} is open and needs its own signature: {what}"
+    named = [v.get("detector") for v in found.get("corroborations") or [] if isinstance(v, dict)]
+    why = f", for {', '.join(map(str, named))}" if named else ""
+    return f"promoting runs {found.get('proposal_id')} at once: {what}{why}"
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -222,6 +239,8 @@ def main(
         )
         return 1
     if getattr(args, "request", False) and isinstance(result, dict):
+        if kind == "session.promotion_request":
+            print(f"bladerunner-ctl: {_would_run(result)}", file=sys.stderr)
         sys.stdout.write(str(result.get("request", "")))  # the exact bytes to sign
         return 0
     print(json.dumps(result, sort_keys=True))

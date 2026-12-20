@@ -23,6 +23,7 @@ engine verified.
   sensor ingest is open.
 * ``session.promotion_request`` writes a checkpoint and returns the bytes to sign to promote the
   session to ``enforce`` (``promote_enforce``, rung 0, the session's current expiry);
+  it says too which proposal is open and whether promoting runs it at once (``runs_at_once``).
   ``session.promote`` takes those bytes and their signatures (``promotion_rejected`` if they are
   not accepted). ``session.status`` reports the effective mode.
 * ``session.release_request`` and ``session.release`` are the same for a containment
@@ -52,6 +53,13 @@ engine verified.
   runs on the engine's own thread (``run``), then its verification. Once the containment held the
   session goes on in ``observing`` (``continue_hunt``): that is where it can be released, or the next
   rung proposed. ``decide`` and ``execute`` are not commands.
+* **Rungs 1 and 2 in ``enforce`` run by policy** (ADR-007): ``settle`` decides the open proposal of a
+  promoted session, after the promotion and after each turn of its detectors, and takes the same
+  path when the decision is to execute and needs no signature. No command starts it, and no runner
+  can. After a signed release the decision needs a signature, which ``proposals.submit_approval``
+  takes as for any rung (ADR-016, amendment of 2026-12-20).
+  ``session.status`` says it in ``automatic``: ``on``, ``observe``,
+  ``signature_required_after_release``, ``signature_required``, or why there is no contain grant.
 """
 
 from __future__ import annotations
@@ -97,15 +105,23 @@ from bladerunner.hunt.session import (
     TransitionRejected,
 )
 from bladerunner.policy.engine import (
+    CONTAIN_GRANT_UNKNOWN,
+    SIGNATURE_AFTER_FAILURE,
+    SIGNATURE_AFTER_RELEASE,
     DecisionRefused,
     EngineError,
     NoOpenProposal,
     PolicyEngine,
 )
-from bladerunner.policy.models import Decision, Outcome
+from bladerunner.policy.models import Decision, Outcome, Rung
 from bladerunner.policy.release_turn import NOT_STARTED
 
 logger = logging.getLogger(__name__)
+
+MAX_LABELS = 64  # of a pod: as many as the controller sends (``k8s.ephemeral``)
+_LABEL_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?"
+_LABEL_KEY = re.compile(rf"(?:[a-z0-9](?:[a-z0-9.-]{{0,251}}[a-z0-9])?/)?{_LABEL_NAME}")
+_LABEL_VALUE = re.compile(rf"(?:{_LABEL_NAME})?")
 
 ACTOR: Final = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
 MAX_SIGNATURE_TEXT: Final = 64 * 1024
@@ -119,7 +135,23 @@ _MODES: Final = {mode.value: mode for mode in Mode}
 PROMOTE_ENFORCE: Final = "promote_enforce"
 RELEASE_CONTAINMENT: Final = "release_containment"
 
+MAX_AUTOMATIC_TRIES: Final = 5  # of one proposal, while nothing was authorized
+RUN_BY_POLICY: Final = "run_by_policy"
+NOT_DECIDED: Final = "not_decided"
+THREAD_NOT_STARTED: Final = "thread_not_started"
+ACTION_ERROR: Final = "action_error"
+
 Runner = Callable[[Callable[[], None]], None]
+# ``(session_id, "authorized" | "ended", decision, action)``: an action was authorized and its
+# actuator is about to be called, or it ended and ``action`` says how, its verification included.
+# It must answer at once: the action waits for it.
+Notice = Callable[[str, str, Decision, Mapping[str, object] | None], None]
+
+
+def _no_notice(
+    session_id: str, moment: str, decision: Decision, action: Mapping[str, object] | None
+) -> None:
+    """Nobody is told: the notice of an action (D41) goes here."""
 
 
 def _in_thread(job: Callable[[], None]) -> None:
@@ -167,6 +199,20 @@ def _approval(args: Mapping[str, object]) -> ApprovalRequest:
         raise RequestRefused("bad_request") from None
 
 
+def _labels(value: object) -> dict[str, str] | None:
+    """A pod's labels, as Kubernetes writes them, or None."""
+    if value is None:
+        return None
+    if type(value) is not dict or len(value) > MAX_LABELS:
+        raise RequestRefused("bad_request")
+    for key, text in value.items():
+        if type(key) is not str or type(text) is not str:
+            raise RequestRefused("bad_request")
+        if not _LABEL_KEY.fullmatch(key) or not _LABEL_VALUE.fullmatch(text):
+            raise RequestRefused("bad_request")
+    return dict(value)
+
+
 def _decision(decision: Decision) -> dict[str, object]:
     return {
         "decision_id": decision.decision_id,
@@ -181,13 +227,24 @@ def _decision(decision: Decision) -> dict[str, object]:
 class Operations:
     """The operator's commands on the engine's sessions. See the module."""
 
-    def __init__(self, sessions: EngineSessions, *, run: Runner | None = None) -> None:
+    def __init__(
+        self,
+        sessions: EngineSessions,
+        *,
+        run: Runner | None = None,
+        notice: Notice = _no_notice,
+    ) -> None:
         self._sessions = sessions
         self._run = run or _in_thread
+        self._notice = notice
         self._lock = threading.Lock()
         # Per session: what each submitted approval led to, by proposal id.
         self._outcomes: dict[str, dict[str, dict[str, object]]] = {}
         self._held: dict[str, Decision] = {}  # a decision whose containment held, per session
+        # Per session: the proposals taken to be run by policy, and how many times each was.
+        self._tries: dict[str, dict[str, int]] = {}
+        self._taken: dict[str, set[str]] = {}
+        sessions.settle_with(self.settle)
 
     def _open(self, args: Mapping[str, object]) -> tuple[str, HuntSession, PolicyEngine]:
         session_id = _text(args, "session_id", SESSION_ID)
@@ -206,7 +263,16 @@ class Operations:
             raise RequestRefused("evidence_quota") from None
 
     def _outcome(self, session_id: str, proposal_id: str, **values: object) -> None:
+        open_ids = self._sessions.open_ids()  # before this lock: it has its own
         with self._lock:
+            for memory in (
+                self._outcomes,
+                self._held,
+                self._tries,
+                self._taken,
+            ):  # nobody can ask for a closed session's
+                for gone in [i for i in memory if i not in open_ids and i != session_id]:
+                    del memory[gone]
             found = self._outcomes.setdefault(session_id, {}).setdefault(proposal_id, {})
             found.update(values)
 
@@ -252,8 +318,12 @@ class Operations:
         session's own sensor, ``br-sensor-<session>``, the container whose process namespace it
         shares, and the uid of the pod its attach patch tested, H5), the three go into the
         transition's detail, so the evidence says what was watched. A sensor whose pod is not
-        named is refused: it would be unknown whose processes it sees."""
-        if set(args) == {"session_id", "sensor", "target_container", "pod_uid"}:
+        named is refused: it would be unknown whose processes it sees. The session then gets its
+        detectors (TASK-026); ``labels`` are the pod's at the attach, by which they choose its
+        pattern: without them they have none, and say ``no_evidence``."""
+        uid: str | None = None
+        labels = _labels(args.get("labels"))
+        if set(args) - {"labels"} == {"session_id", "sensor", "target_container", "pod_uid"}:
             session_id = _text(args, "session_id")
             sensor = _text(args, "sensor")
             target = _text(args, "target_container", _CONTAINER)
@@ -269,6 +339,8 @@ class Operations:
             session.apply(Event.SENSORS_READY, actor="controller", detail=detail)
         except TransitionRejected:
             raise RequestRefused("bad_state") from None
+        if uid is not None:
+            self._sessions.watch(session.info.session_id, uid, labels)
         return self._status(session)
 
     def _status(self, session: HuntSession) -> dict[str, object]:
@@ -289,7 +361,22 @@ class Operations:
             "containment": session.containment,
             "release": session.release,
             "outcomes": outcomes,
+            "detectors": self._sessions.detectors_state(info.session_id),
+            "detections": [{"event": at, "detector": name} for at, name in session.detections],
+            "also_seen": self._sessions.also_seen(info.session_id),
+            "automatic": self._automatic(session),
         }
+
+    def _automatic(self, session: HuntSession) -> str:
+        """Whether the engine runs rungs 1 and 2 by itself in this session, or why not."""
+        if session.mode is not Mode.ENFORCE:
+            return Mode.OBSERVE.value
+        if session.automatic_stopped:
+            return SIGNATURE_AFTER_RELEASE
+        if int(Rung.SUSPEND) in self._sessions.policy.signature_required_rungs:
+            return "signature_required"  # rungs 1 and 2 are listed both or neither
+        refusal = self._sessions.contain_refusal(session.info.session_id)
+        return refusal or (SIGNATURE_AFTER_FAILURE if session.automatic_over else "on")
 
     def status(self, args: Mapping[str, object]) -> object:
         _keys(args, "session_id")
@@ -373,11 +460,23 @@ class Operations:
         return self._session_request(session, actor, "extend_ttl", session.expires_at + extra)
 
     def promotion_request(self, args: Mapping[str, object]) -> object:
-        """The bytes to sign to promote the session to ``enforce`` (ADR-015)."""
+        """The bytes to sign to promote the session to ``enforce`` (ADR-015), and, apart from them,
+        what is open now: promoting runs a proposal of rung 1 or 2 at once, and one that comes
+        between the request and the promotion too."""
         _keys(args, "session_id", "actor")
         _, session, _ = self._open(args)
         actor = _text(args, "actor", ACTOR)
-        return self._session_request(session, actor, PROMOTE_ENFORCE, session.expires_at)
+        asked = self._session_request(session, actor, PROMOTE_ENFORCE, session.expires_at)
+        proposal = session.current_proposal
+        signed = self._sessions.policy.signature_required_rungs
+        return {
+            **asked,
+            "proposal": None if proposal is None else proposal.model_dump(mode="json"),
+            "runs_at_once": proposal is not None
+            and proposal.rung <= Rung.ISOLATE
+            and proposal.skip_from_rung is None
+            and proposal.rung not in signed,
+        }
 
     def _session_request(
         self, session: HuntSession, actor: str, action: str, expires: datetime
@@ -569,13 +668,149 @@ class Operations:
             raise RequestRefused("no_proposal") from None
         except DecisionRefused as exc:
             raise RequestRefused(exc.reason) from None
-        executing = decision.outcome is Outcome.EXECUTE and decision.requires_signature
+        executing = signed = decision.outcome is Outcome.EXECUTE and decision.requires_signature
         summary = _decision(decision)
         self._outcome(session_id, proposal_id, decision=summary, action=None)
         if executing:
             self._outcome(session_id, proposal_id, action={"status": "running"})
-            self._run(lambda: self._act(session_id, engine, decision, approvals))
-        return {**summary, "executing": executing}
+
+            def act() -> None:
+                refused = self._act(session_id, engine, decision, approvals)
+                if refused is not None:
+                    self._not_settled(session_id, engine, decision, "start", refused)
+
+            if not self._start(session_id, act):
+                executing = False
+                self._refused(session_id, proposal_id, THREAD_NOT_STARTED)
+                self._not_settled(session_id, engine, decision, "start", THREAD_NOT_STARTED)
+        answer = {**summary, "executing": executing}
+        if decision.outcome is Outcome.EXECUTE and not executing:
+            # Not used either way: the engine runs it, or no thread started and it can be sent again.
+            answer["not_executing"] = THREAD_NOT_STARTED if signed else RUN_BY_POLICY
+        return answer
+
+    # --- by policy, with no signature (ADR-007) ---
+
+    def settle(self, session_id: str) -> None:
+        """Decide the open proposal of a promoted session and start it if the decision is to execute
+        and asks for no signature (``EngineSessions.settle_with``).
+
+        Each proposal is taken once: a promotion and a turn of the detectors that come together
+        start one action. It is given back, ``MAX_AUTOMATIC_TRIES`` times, only when nothing was
+        authorized; then it is decided again, so a release or an abort that came first counts.
+        When the tries run out, and when the action was authorized and did not hold, the proposal
+        needs a signature (``submit_approval``): there is always somebody who can contain."""
+        session, engine = self._sessions.session(session_id), self._sessions.engine(session_id)
+        proposal = None if session is None else session.current_proposal
+        if session is None or engine is None or proposal is None:
+            return
+        proposal_id = proposal.proposal_id
+        with self._lock:
+            taken = self._taken.setdefault(session_id, set())
+            tries = self._tries.setdefault(session_id, {})
+            if proposal_id in taken or tries.get(proposal_id, 0) >= MAX_AUTOMATIC_TRIES:
+                return
+            taken.add(proposal_id)
+        try:
+            decision = engine.decide(proposal_id)
+        except SessionBusy:  # its CCHIA pass runs: not a try
+            with self._lock:
+                taken.discard(proposal_id)
+            return
+        except Exception as exc:  # noqa: BLE001 - the detectors' turns and the promotion go on
+            logger.error("%s: %s not decided: %s", session_id, proposal_id, type(exc).__name__)
+            self._give_back(session_id, engine, proposal_id, NOT_DECIDED)
+            return
+        self._outcome(session_id, proposal_id, decision=_decision(decision), action=None)
+        if decision.outcome is not Outcome.EXECUTE or decision.requires_signature:
+            return
+        refusal = self._sessions.contain_refusal(session_id)
+        if refusal is not None:
+            self._outcome(
+                session_id, proposal_id, action={"status": "not_started", "detail": refusal}
+            )
+            self._not_started(session_id, engine, decision, refusal)
+            if refusal == CONTAIN_GRANT_UNKNOWN:
+                self._give_back(session_id, engine, proposal_id, refusal)
+            else:
+                self._over(session_id, engine, proposal_id, refusal)
+            return
+        self._outcome(session_id, proposal_id, action={"status": "running"})
+        if not self._start(session_id, lambda: self._by_policy(session_id, engine, decision)):
+            self._refused(session_id, proposal_id, THREAD_NOT_STARTED)
+            self._not_run(session_id, engine, decision, THREAD_NOT_STARTED)
+
+    def _start(self, session_id: str, job: Callable[[], None]) -> bool:
+        """Whether the action's thread started. It never raises: what was accepted stays so."""
+        try:
+            self._run(job)
+        except Exception as exc:  # noqa: BLE001 - as many threads as the system has, or no memory
+            logger.error("%s: no thread for an action: %s", session_id, type(exc).__name__)
+            return False
+        return True
+
+    def _refused(self, session_id: str, proposal_id: str, reason: str) -> None:
+        self._outcome(session_id, proposal_id, action={"status": "refused", "detail": reason})
+
+    def _by_policy(self, session_id: str, engine: PolicyEngine, decision: Decision) -> None:
+        refused = self._act(session_id, engine, decision, [])
+        if refused is not None:
+            self._not_run(session_id, engine, decision, refused)
+
+    def _not_run(
+        self, session_id: str, engine: PolicyEngine, decision: Decision, reason: str
+    ) -> None:
+        self._not_started(session_id, engine, decision, reason)
+        self._give_back(session_id, engine, decision.proposal_id, reason)
+
+    def _give_back(
+        self, session_id: str, engine: PolicyEngine, proposal_id: str, reason: str
+    ) -> None:
+        """One try less, with nothing authorized; after the last one a person must sign."""
+        with self._lock:
+            tries = self._tries.setdefault(session_id, {})
+            tries[proposal_id] = tries.get(proposal_id, 0) + 1
+            last = tries[proposal_id] >= MAX_AUTOMATIC_TRIES
+            if not last:
+                self._taken.setdefault(session_id, set()).discard(proposal_id)
+        if last:
+            self._over(session_id, engine, proposal_id, reason)
+
+    @staticmethod
+    def _over(session_id: str, engine: PolicyEngine, proposal_id: str, reason: str) -> None:
+        logger.error("%s: %s needs a signature: %s", session_id, proposal_id, reason)
+        try:
+            engine.automatic_over(proposal_id, reason)
+        except Exception as exc:  # noqa: BLE001 - it closed or moved on meanwhile
+            logger.warning("%s: not written: %s", session_id, type(exc).__name__)
+
+    @staticmethod
+    def _not_started(
+        session_id: str, engine: PolicyEngine, decision: Decision, reason: str
+    ) -> None:
+        logger.error("%s: %s not run by policy: %s", session_id, decision.decision_id, reason)
+        try:
+            engine.not_started(decision, reason)
+        except Exception as exc:  # noqa: BLE001 - a closed session: its evidence says why
+            logger.warning("%s: not written: %s", session_id, type(exc).__name__)
+
+    @staticmethod
+    def _not_settled(
+        session_id: str, engine: PolicyEngine, decision: Decision, stage: str, reason: str
+    ) -> None:
+        logger.error("%s: %s: %s: %s", session_id, decision.decision_id, stage, reason)
+        try:
+            engine.not_settled(decision, stage, reason)
+        except Exception as exc:  # noqa: BLE001 - a closed session: its evidence says why
+            logger.warning("%s: not written: %s", session_id, type(exc).__name__)
+
+    def _tell(
+        self, session_id: str, moment: str, decision: Decision, action: Mapping[str, object] | None
+    ) -> None:
+        try:
+            self._notice(session_id, moment, decision, action)
+        except Exception as exc:  # noqa: BLE001 - whoever is told never stops an action
+            logger.error("%s: the notice failed: %s", session_id, type(exc).__name__)
 
     def _act(
         self,
@@ -583,20 +818,31 @@ class Operations:
         engine: PolicyEngine,
         decision: Decision,
         approvals: list[ApprovalRequest],
-    ) -> None:
-        """Execute ``decision`` with the approvals it was decided on, then verify it."""
+    ) -> str | None:
+        """Execute ``decision`` with the approvals it was decided on, then verify it. Returns why
+        it did not start, with nothing authorized, or None. Every other end is in the evidence,
+        the session's status and the notice (``ended``), and it never raises."""
         proposal_id = decision.proposal_id
+        authorized: list[bool] = []
+
+        def told() -> None:
+            authorized.append(True)
+            self._tell(session_id, "authorized", decision, None)
+
+        def ended(action: Mapping[str, object]) -> None:
+            self._outcome(session_id, proposal_id, action=action)
+            self._tell(session_id, "ended", decision, action)
+
         try:
-            result = engine.execute(decision, approvals)
-        except DecisionRefused as exc:
-            self._outcome(
-                session_id, proposal_id, action={"status": "refused", "detail": exc.reason}
-            )
-            return
+            result = engine.execute(decision, approvals, on_authorized=told)
         except Exception as exc:  # noqa: BLE001 - the action's thread must report, never die
-            logger.error("%s: execute failed: %s", session_id, type(exc).__name__)
-            self._outcome(session_id, proposal_id, action={"status": "error"})
-            return
+            reason = exc.reason if isinstance(exc, DecisionRefused) else ACTION_ERROR
+            if not authorized:
+                self._refused(session_id, proposal_id, reason)
+                return reason
+            self._not_settled(session_id, engine, decision, "execute", reason)
+            ended({"status": "error", "detail": reason})
+            return None
         action: dict[str, object] = {
             "status": "finished",
             "ok": result.ok,
@@ -605,22 +851,25 @@ class Operations:
         }
         try:
             verified = engine.verify(decision)
-        except DecisionRefused as exc:
-            action["verification"] = exc.reason
         except Exception as exc:  # noqa: BLE001
-            logger.error("%s: verify failed: %s", session_id, type(exc).__name__)
-            action["verification"] = "error"
-        else:
-            action["verification"] = (
-                "unverified" if not verified.checked else "held" if verified.held else "failed"
-            )
-            if verified.held:
-                try:
-                    engine.continue_hunt(decision)  # where it can be released, or go up a rung
-                except DecisionRefused:
-                    with self._lock:
-                        self._held[session_id] = decision  # it stays: a close concludes it
-        self._outcome(session_id, proposal_id, action=action)
+            reason = exc.reason if isinstance(exc, DecisionRefused) else ACTION_ERROR
+            self._not_settled(session_id, engine, decision, "verify", reason)
+            action["verification"] = reason if isinstance(exc, DecisionRefused) else "error"
+            ended(action)
+            return None
+        action["verification"] = (
+            "unverified" if not verified.checked else "held" if verified.held else "failed"
+        )
+        if verified.held:
+            try:
+                engine.continue_hunt(decision)  # where it can be released, or go up a rung
+            except Exception as exc:  # noqa: BLE001 - it stays contained: a close concludes it
+                with self._lock:
+                    self._held[session_id] = decision
+                if not isinstance(exc, DecisionRefused):
+                    self._not_settled(session_id, engine, decision, "continue", ACTION_ERROR)
+        ended(action)
+        return None
 
 
 def operator_handlers(operations: Operations) -> dict[str, Handler]:

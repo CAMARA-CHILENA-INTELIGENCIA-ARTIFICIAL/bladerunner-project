@@ -291,7 +291,7 @@ class FakeSensors:
         self.calls.append(("attach", dict(opened)))
         if self.refuse is not None:
             raise self.refuse
-        return Attached("agent", POD_UID)
+        return Attached("agent", POD_UID, {"app": "agent"})
 
     def start(self, session_id: str) -> None:
         self.calls.append(("start", session_id))
@@ -492,6 +492,7 @@ def test_the_sensors_ready_names_the_sensor_its_target_container_and_the_pods_ui
         "sensor": f"br-sensor-{SID}",
         "target_container": "agent",
         "pod_uid": POD_UID,
+        "labels": {"app": "agent"},  # by which the engine's detectors choose a pattern
     }
 
 
