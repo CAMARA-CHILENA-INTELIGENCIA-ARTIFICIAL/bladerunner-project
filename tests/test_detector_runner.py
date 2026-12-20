@@ -140,6 +140,94 @@ def test_what_was_proposed_once_is_not_proposed_again_when_its_proposal_ends(
     assert len(watched.proposals()) == len(watched.verdicts("detected")) == 2
 
 
+def _later(watched: Watched, monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    """``REPEAT_S`` go by for the runner each time it is called."""
+    now = [1000.0]
+    monkeypatch.setattr(watched.runner, "_now", lambda: now[0])
+
+    def later() -> None:
+        now[0] += runner.REPEAT_S
+
+    return later
+
+
+def test_one_use_and_many_heartbeats_are_one_verdict_and_one_proposal(
+    watched: Watched, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An agent that went quiet: nothing new was observed, however long the hunt goes on."""
+    later = _later(watched, monkeypatch)
+    watched.honey()
+    for _ in range(40):
+        watched.hunt.beat()
+        watched.turn()
+        if watched.hunt.session.state is State.PROPOSAL:
+            _reject(watched)
+        later()
+    assert len(watched.verdicts("detected")) == len(watched.proposals()) == 1
+    assert watched.runner.state == "running"
+
+
+def test_another_gap_is_not_another_use(watched: Watched, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A verdict also cites what it could not read: that is no new fact."""
+    later = _later(watched, monkeypatch)
+    watched.honey()
+    watched.turn()
+    _reject(watched)
+    later()
+    watched.hunt.say("exec", {"argv": ["x"], "truncated": True, "pid": 9, "uid": 1})
+    watched.turn()
+    assert len(watched.verdicts("detected")) == len(watched.proposals()) == 1
+
+
+def test_a_new_rule_is_not_hidden_by_a_stronger_one_said_before(watched: Watched) -> None:
+    watched.honey()
+    watched.turn()
+    watched.hunt.say("exec", {"argv": ["cat", "/root/.aws/credentials"], "pid": 9, "uid": 1})
+    watched.turn()
+    assert [v["rule"] for v in watched.verdicts("detected")] == [
+        "honeytoken_endpoint",
+        "credential_path_unexpected",
+    ]
+
+
+def test_repetitions_leave_room_for_what_was_not_said_yet(
+    watched: Watched, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    later = _later(watched, monkeypatch)
+    for _ in range(runner.MAX_REPEATED + 5):
+        watched.honey()
+        watched.turn()
+        if watched.hunt.session.state is State.PROPOSAL:
+            _reject(watched)
+        later()
+    assert len(watched.verdicts("detected")) == runner.MAX_REPEATED + 1
+    assert watched.failures() == ["detections_capped"]  # said, once
+    assert watched.runner.state == "failed"
+    watched.hunt.say("exec", {"argv": ["kubectl", "delete", "pod", "x"], "pid": 9, "uid": 1})
+    watched.turn()
+    assert watched.verdicts("detected")[-1]["detector"] == DESTRUCTIVE
+    assert [c["detector"] for c in watched.proposals()[-1]["corroborations"]] == [DESTRUCTIVE]
+
+
+def test_reaching_the_cap_of_new_findings_is_said(
+    watched: Watched, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner, "MAX_DETECTED", 1)
+    watched.honey()
+    watched.turn()
+    assert watched.failures() == []
+    watched.hunt.say("exec", {"argv": ["kubectl", "delete", "pod", "x"], "pid": 9, "uid": 1})
+    watched.turn()
+    assert len(watched.verdicts("detected")) == 1
+    assert watched.failures() == ["detections_capped"]
+
+
+def test_a_session_has_room_for_every_verdict_of_its_runner() -> None:
+    from bladerunner.hunt.detector_records import MAX_VERDICTS
+
+    assert MAX_VERDICTS == runner.MAX_DETECTED + runner.MAX_REPEATED + runner.MAX_NEGATIVES
+
+
 def test_a_finding_made_while_a_proposal_is_open_waits_for_it(watched: Watched) -> None:
     watched.honey()
     watched.turn()

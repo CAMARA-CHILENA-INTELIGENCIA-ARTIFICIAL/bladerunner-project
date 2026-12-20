@@ -486,6 +486,51 @@ def test_from_the_detection_to_the_release_and_no_second_containment(make: Make)
     assert it.status()["automatic"] == SIGN
 
 
+def test_what_was_detected_before_the_release_is_not_proposed_after_it(make: Make) -> None:
+    """Only what is observed after the release is a reason to contain again."""
+    it = make()
+    it.detected()
+    it.promote()
+    it.destructive()  # while contained: written and shown, not proposed
+    it.turn()
+    assert len(it.events("proposal_opened")) == 1
+    assert len(it.rig.events(it.id, "verdict", "detectors")) == 2
+    shown = it.status()["detections"]
+    assert [d["detector"] for d in shown] == ["cred_out_of_pattern", "destructive_inherited_cred"]
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+    for _ in range(3):
+        it.hunt.beat()
+        it.turn()
+    assert len(it.events("proposal_opened")) == 1
+    it.destructive()  # the same finding again, seen after the release: at once, not in 5 minutes
+    it.turn()
+    assert len(it.events("proposal_opened")) == 2
+    (said,) = it.events("proposal_opened")[-1]["corroborations"]
+    assert said["detector"] == "destructive_inherited_cred"
+
+
+def test_what_a_turn_reads_late_is_not_a_reason_after_the_release(make: Make) -> None:
+    it = make()
+    it.detected()
+    it.promote()
+    it.destructive()  # observed before the release, looked at after it
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+    for _ in range(2):
+        it.turn()
+    assert len(it.rig.events(it.id, "verdict", "detectors")) == 2
+    assert len(it.events("proposal_opened")) == 1
+
+
+def test_a_release_that_undid_nothing_leaves_the_rung_applied(make: Make) -> None:
+    it = make(releaser=Releaser((False, "partial_release_not_complete", ())))
+    it.detected()
+    it.promote()
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+    it.destructive()
+    it.turn()
+    assert len(it.events("proposal_opened")) == 1
+
+
 def test_a_partial_release_stops_the_automatic_rungs_too(make: Make) -> None:
     it = make(releaser=Releaser(HALF))
     it.detected()
