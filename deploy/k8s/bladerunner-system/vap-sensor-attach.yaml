@@ -59,7 +59,7 @@ spec:
     # The digest of the bladerunner-pod-sensor image (TASK-014), written by scripts/build_images.py
     # --write-policy from a reproducible build; tests/test_sensor_image.py rebuilds and compares.
     - name: sensorImage
-      expression: "'bladerunner-pod-sensor@sha256:d3640af042fee9188fa0e7cd07244a2157363919fc07d29a32ac64166718bcae'"
+      expression: "'bladerunner-pod-sensor@sha256:bab0ef90922bd9e136c90d4fa7d75a9c3d6dbfe7a126a0c50f1b575b25e5bec2'"
     - name: sensorUid
       expression: "61000"
     - name: sensorGid
