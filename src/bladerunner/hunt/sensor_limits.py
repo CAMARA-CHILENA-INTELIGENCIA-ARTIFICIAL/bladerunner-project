@@ -153,6 +153,7 @@ class _SensorLimits:
         _position: State
         _observing: dict[object, tuple[dict[str, object], int]]
         _recorder: Recorder
+        _citations: set[str]
 
         def _write(
             self,
@@ -280,7 +281,8 @@ class _SensorLimits:
         event = normalize(
             _session._SENSORS, type, payload, fingerprint=self._recorder.fingerprint
         ).event
-        self._write(_session._SENSORS, type, event)
+        # A detector's verdict may cite it: a loss is a gap (TASK-026).
+        self._citations.add(self._write(_session._SENSORS, type, event))
 
 
 # Last: the session module imports this one, and the methods above read its names when they run.

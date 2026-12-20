@@ -94,6 +94,7 @@ from bladerunner.hunt.assessment import ASSESSMENT_TYPES, Assessor, SessionLock,
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.corroborations import DECLARED_BY, PROPOSER, corroborations_sha256
+from bladerunner.hunt.detector_records import DETECTORS, _DetectorRecords
 from bladerunner.hunt.engine_gate import ENGINE_TYPES, _EngineGate
 from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
@@ -592,6 +593,7 @@ class HuntSession(
     _ApprovalGate,
     _SensorLimits,
     _SensorRecords,
+    _DetectorRecords,
     _Promotion,
     _Release,
     _Assessment,
@@ -978,7 +980,7 @@ class HuntSession(
         if (
             not _is_name(source)
             or len(source) > _MAX_SOURCE
-            or source.startswith((_SESSION, _SENSORS))
+            or source.startswith((_SESSION, _SENSORS, DETECTORS))
         ):
             raise ValueError(
                 f"source must match {_NAME.pattern}, have at most {_MAX_SOURCE} characters"

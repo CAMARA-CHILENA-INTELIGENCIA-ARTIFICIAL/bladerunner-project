@@ -268,8 +268,18 @@ _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
     },
 }
 
+# The source of the detectors' verdicts, which only their runner's capability writes
+# (``hunt.detector_records``): no sensor and no controller has it, so nothing of it comes here.
+_DETECTORS = "detectors"
+
 REGISTERED_PAIRS: Mapping[tuple[str, str], frozenset[str]] = {
-    pair: frozenset(spec) for pair, spec in _PAIRS.items()
+    **{pair: frozenset(spec) for pair, spec in _PAIRS.items()},
+    (_DETECTORS, "verdict"): frozenset(  # ``DetectorVerdict.to_dict``
+        {
+            *("v", "detector", "version", "outcome", "rule", "pattern_id", "evidence_refs"),
+            *("coverage", "gaps", "coverage_scope", "profile_sha256"),
+        }
+    ),
 }
 
 _LABEL_EDGE = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
@@ -839,6 +849,8 @@ def normalize(
         raise TypeError("source and type must be text")
     if not 1 <= len(source) <= _MAX_SOURCE:
         raise ValueError(f"source must have 1 to {_MAX_SOURCE} characters")
+    if source.startswith(_DETECTORS):
+        raise ValueError(f"the source {_DETECTORS} is reserved: nobody observes it")
     if not 1 <= len(type) <= _MAX_TYPE:
         raise ValueError(f"type must have 1 to {_MAX_TYPE} characters")
     head: dict[str, object] = {"v": 1, "source": source, "type": type}

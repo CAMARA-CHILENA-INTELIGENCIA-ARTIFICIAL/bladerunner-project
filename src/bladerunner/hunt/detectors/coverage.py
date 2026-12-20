@@ -43,6 +43,7 @@ MAX_CITATIONS = 32  # of a coverage report: room is left in a verdict for what a
 MAX_ARGV_ITEMS = 256  # as many as the pod sensor keeps
 _AVAILABLE, _DEGRADED, _UNAVAILABLE = "AVAILABLE", "DEGRADED", "UNAVAILABLE"
 _SESSION = "session"
+_DETECTORS = "detectors"
 _STATUS = ("sensors", "sensor_status")
 _LIMIT = ("sensors", "limit_exceeded")
 _EXEC = ("pod", "exec")
@@ -188,6 +189,8 @@ class _State:
             self._session(event)
         elif pair == _STATUS:
             self._status(event)
+        elif event.source == _DETECTORS:
+            return  # what was said of the evidence is not an observation
         elif pair == _LIMIT:
             self.gap("limit_exceeded", event)
         else:
