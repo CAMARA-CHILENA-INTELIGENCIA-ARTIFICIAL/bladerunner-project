@@ -671,7 +671,8 @@ proposer's claim.
   What is sent again gets through: `revoke`, `grant_observe` and CCHIA's token. **What is sent once
   can be lost, and nothing sends it again**: to the actuator, the `cancel` and every containment
   order (isolation, suspension and release); to the granter, `grant_contain`, a signed extension's
-  regrant included, and `check_isolation`. A lost cancel leaves the action to end at its order's own
+  regrant included, `check_isolation` and `check_containment` (a lost reading leaves the containment
+  unverified, never held). A lost cancel leaves the action to end at its order's own
   expiry, 60 s at most; a lost containment order leaves the target uncontained, and the engine
   records that it has no answer, never a containment. Closing this takes a pod of its own for CCHIA,
   or a receiver that knows the engine before it gives a handler: for M2, as is the pod's egress.
