@@ -27,6 +27,14 @@ from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.events.normalizer import normalize
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import TargetRef
+from bladerunner.policy.checker import (
+    HELD,
+    ISOLATION_POLICY_IN_PLACE,
+    NOT_SHARED,
+    UNVERIFIED,
+    Answer,
+    ContainmentCheck,
+)
 from bladerunner.policy.models import Proposal
 from tests.operator_rig import FakeContainmentChecker, OperatorRig
 from tests.test_engine_operator_release import Releaser
@@ -54,7 +62,8 @@ class FakeCluster:
     """What ``kubectl`` answers the driver. ``calls`` are its arguments, in order.
 
     ``proposer``: play the detectors' proposals. An action is applied and only ``verify_s`` later
-    verified, as the product's checker does; the first ``fails`` of them do not hold. ``cut``: words
+    verified, as the product's checker does; the first ``fails`` of them do not hold. Without
+    ``shared`` the pod does not share its processes: it is isolated, and not suspended. ``cut``: words
     of a call that is carried out but whose answer never comes. ``broken``: calls that fail, by a text their
     arguments hold. ``tamper`` changes the bytes of an answer."""
 
@@ -70,6 +79,7 @@ class FakeCluster:
         releaser: Any = None,
         verify_s: float = 20.0,
         fails: int = 0,
+        shared: bool = True,
         cut: tuple[str, ...] = (),
     ) -> None:
         self.clock = ManualClock(datetime.now(timezone.utc), 1000.0)
@@ -83,6 +93,7 @@ class FakeCluster:
         self.proposer, self.cchia, self.broken = proposer, cchia, broken
         self.tamper = tamper or (lambda args, data: data)
         self.verify_s, self.fails, self.cut = verify_s, fails, cut
+        self.shared = shared
         self.applied: tuple[Any, float] | None = None  # the action not verified yet, and when it is
         self.calls: list[list[str]] = []
         self.scenario: dict[str, Any] = {}
@@ -189,6 +200,10 @@ class FakeCluster:
             if self.fails:
                 self.fails -= 1
                 self.rig.checker.answers[decision.decision_id] = False
+            elif not self.shared:
+                self.rig.checker.answers[decision.decision_id] = ContainmentCheck(
+                    Answer(HELD, ISOLATION_POLICY_IN_PLACE), Answer(UNVERIFIED, NOT_SHARED)
+                )
             engine.execute(decision)
             self.applied = decision, self.clock.monotonic() + self.verify_s
 

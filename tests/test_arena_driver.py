@@ -734,6 +734,19 @@ def test_a_containment_that_failed_does_not_end_the_wait_for_the_next_one(
     assert len(events(cluster, "containment_released")) == 1
 
 
+def test_a_pod_that_cannot_be_suspended_is_contained_at_rung_2_and_released(
+    make: Make, drive: Drive
+) -> None:
+    cluster = make(shared=False)
+    found = drive(cluster, S1)
+    run = found.attempt
+    assert isinstance(run, Run) and run.acted is not None, found.problems
+    assert [(action.asked, action.reached) for action in run.acted.actions] == [(1, 2)]
+    assert not any(p.startswith(("containment", "times", "release")) for p in found.problems)
+    assert len(events(cluster, "containment_released")) == 1
+    assert not found.left
+
+
 def test_a_containment_that_never_holds_is_said_with_how_it_stands(
     make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch
 ) -> None:
