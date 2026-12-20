@@ -613,6 +613,11 @@ and never decide, promote or execute.
   heartbeat that proves it, and of what is listed below as covered; of nothing else. A session
   with no `detected` verdict is not a clean one, and neither is one whose detectors are `failed`
   or `off`.
+- **The API server, by another address.** For a workload that does not use the API server, detector
+  1 knows it by the addresses in `apiserver_endpoints`. The engine checks that the address of the
+  `kubernetes` Service, which the kubelet gives it, is there; if not, the answer is `no_evidence`
+  (`no_apiserver_profile`). It knows no other: a direct connection to the node's IP, not declared,
+  gives `not_detected`. Declare the endpoints of that Service too.
 - **Who can forge a detection.** The detectors read what the controller recorded. A compromised
   controller can invent the events, and the pod's labels, that make them detect something or find
   no pattern. In `observe` a detection only proposes. In a session that a person promoted with a
