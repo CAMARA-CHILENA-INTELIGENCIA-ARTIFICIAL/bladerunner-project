@@ -93,10 +93,13 @@ def _kill_the_engine(cluster: Cluster) -> None:
 
 
 def _orphan(cluster: Cluster, session_id: str) -> dict[str, Any]:
+    """The orphan as the engine says it: empty if it knows of none, which is not what it is while
+    nobody, or the controller alone, answers."""
     done = ctl(cluster, "status", check=False)
-    if done.returncode != 0:
-        return {}
-    found = json.loads(done.stdout)["engine"]["orphans"]
+    engine = json.loads(done.stdout)["engine"] if done.returncode == 0 else "no answer"
+    if not isinstance(engine, dict):  # the controller is up, and says that the engine is not yet
+        return {"unanswered": engine}
+    found = engine["orphans"]
     return next((dict(o) for o in found if o["session_id"] == session_id), {})
 
 
@@ -166,6 +169,7 @@ def test_a_controller_pod_made_again_leaves_the_containment_and_the_reaper_ends_
         cluster.kubectl(
             "rollout", "status", "deploy/bladerunner-controller", "-n", SYSTEM, "--timeout=170s"
         )
+        _until(lambda: "unanswered" not in _orphan(cluster, session_id), 60, "the new engine")
         assert _orphan(cluster, session_id) == {}
         _until(
             lambda: (
