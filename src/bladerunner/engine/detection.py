@@ -153,10 +153,14 @@ class Detection:
                 if runner is None:
                     continue
                 if last is not None and last.is_alive():
-                    if self._is_late(session_id) and session_id not in self._late:
+                    telling = self._late.get(session_id)
+                    if self._is_late(session_id) and not (telling and telling.is_alive()):
                         # On a thread of its own: the turn may hold the session's lock.
                         told = threading.Thread(
-                            target=runner.late, name=f"late-{session_id}", daemon=True
+                            target=self._tell_late,
+                            args=(session_id, runner),
+                            name=f"late-{session_id}",
+                            daemon=True,
                         )
                         self._late[session_id] = told
                         told.start()
@@ -177,6 +181,10 @@ class Detection:
         with self._lock:  # what the engine does next has its own deadlines
             self._since.pop(session_id, None)
         self._then(session_id)
+
+    def _tell_late(self, session_id: str, runner: DetectorRunner) -> None:
+        runner.late()  # on the record once
+        self._then(session_id)  # what is open does not wait for a turn that may never end
 
     def join_late(self, timeout_s: float) -> None:
         """Wait until what is late was said."""

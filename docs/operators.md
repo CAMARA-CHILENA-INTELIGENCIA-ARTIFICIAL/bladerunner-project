@@ -158,6 +158,10 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   times in some 10 s, or the action was done and did not hold) and will not try it again by itself.
   Read why in `outcomes`, then sign the proposal the same way; if the status shows something
   applied, you may release it instead, unless the session is in `verifying` (below: abort it). A signed try that is refused, or that did not start (`thread_not_started`), can be signed again.
+  If your policy asks for more corroborations of rung 1 or 2 than a proposal brings (the one delivered
+  asks for none), the decision is `propose_only` with `below_threshold`: neither the engine nor a
+  signature runs it, though `automatic` says `on`, and while it is open no other opens. Abort the
+  session, or lower the threshold and hunt again.
   `action_not_settled` in the evidence is an action that broke half way: read `outcomes` and look at
   the pod. An answer
   with `outcome: execute` and `not_executing: run_by_policy` means that the engine is running it
