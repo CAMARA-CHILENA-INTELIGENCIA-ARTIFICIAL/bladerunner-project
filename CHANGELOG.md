@@ -24,6 +24,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
   each, after the new connections in the cap of a scan, and at most 64 and 16 a minute more in a run.
   That bound, once reached, is in `limits_reached` of `hunt status`, and after a release a detector
   that found nothing says `no_evidence` (`repeat_cap_reached`).
+- A use from before a signed release that the detectors looked at after it no longer puts off the
+  proposal of the same attack by five minutes.
+- With no room for more detections, `hunt status` says `capped` and the evidence `detectors_capped`,
+  not `failed` and `detectors_failed`: nothing failed.
 - The pod sensor sends its first heartbeat at its first scan, not 30 s later: a suspension made right
   after the attach had none from before it and was `unverified`.
 - An action that hangs cannot keep a session open (K16, `tests/integration/test_hung_action_kind.py`).

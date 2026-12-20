@@ -632,7 +632,7 @@ and never decide, promote or execute.
   spend the 32 answers that found nothing, or the session's evidence quota: later ones are not
   written, while detections have their own room: 32 findings (a rule and its pattern) and 32
   repetitions, which never take the room of the first; a finding that goes on hides no other. Past either, detections are neither
-  written nor proposed, and that is said (`detections_capped`, state `failed`, and counted in `also_seen` of `hunt status`). Each accepted
+  written nor proposed, and that is said (`detectors_capped`, state `capped`, and counted in `also_seen` of `hunt status`). Each accepted
   release gives that room again, so what goes on after it can be proposed and signed. `also_seen` keeps
   the uses from before a release that no verdict says. The sealed evidence, judged whole, has none of
   these bounds.
@@ -646,7 +646,8 @@ and never decide, promote or execute.
   has a bound for these repetitions: 64, and 16 a minute more (3 904 in 4 h, at most half of the
   events that the session has room for), after the new connections in the cap of 64 a scan, the one
   said longest ago first. Past it they wait while they are open, so an attack repeated after a
-  release may have no event. The sensor's report says it once (`repeat cap reached`) and `hunt status`
+  release may have no event: a suspect that reuses 100 destinations of its own puts it off two
+  minutes, with 1 000 an hour, and what closes before its turn is never said. The sensor's report says it once (`repeat cap reached`) and `hunt status`
   shows it (`limits_reached`). In a session that was released it is a gap (`repeat_cap_reached`): a
   detector that found nothing says `no_evidence`. With no release it is none: each destination had
   been said before.

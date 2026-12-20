@@ -907,6 +907,10 @@ class _Nets:
                 seen.add(mark)
         if whole:
             self._open = seen
+        else:  # what was not listed may be open, and what was is not new at the next scan
+            for mark in seen:
+                if len(self._open) < MAX_SEEN:
+                    self._open.add(mark)
         # One that closes before its turn is not reported (the caps are declared).
         self._new = {key: data for key, data in self._new.items() if key in listed}
         for key, data in listed.items():

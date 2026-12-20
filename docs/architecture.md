@@ -845,10 +845,11 @@ written since its last turn, one batch at a time, checking the chain, and runs b
   authorized, before the actuator (`authorized`), and once when that action ended, well or not
   (`ended`): `ok` and `verification` say how. Nothing is wired to it yet.
 - **When it fails** the hunt goes on. The evidence says so (`detectors_failed`, with a fixed code)
-  and so does `hunt status` (`detectors`: `running`, `failed`, or `off` with no sensor). A detector
+  and so does `hunt status` (`detectors`: `running`, `capped`, `failed`, or `off` with no sensor). A detector
   that could not look at something never says `not_detected` after that. A turn that takes over
-  60 s is a failure too (`turn_late`), and so is reaching the bound of detections
-  (`detections_capped`).
+  60 s is a failure too (`turn_late`). Reaching the bound of detections is not: it is `capped`, and
+  `detectors_capped` in the evidence. In a released session whose sensor reached its cap on repeated
+  uses, `Detection(after_release=...)` is called once per release: nobody is told yet.
 - **Its work is bounded:** it reads and looks at one batch of at most 1 024 events or 4 MiB a turn,
   however many wait, and every thirtieth turn it reads again all it had read, to see that nobody
   changed it. Between turns it keeps only

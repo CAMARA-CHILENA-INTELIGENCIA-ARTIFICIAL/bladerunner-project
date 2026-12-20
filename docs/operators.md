@@ -137,8 +137,9 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   watches it.
 - The engine's detectors propose rung 1 when they detect something (TASK-026). `hunt status` shows
   them under `detectors`: `running`; `failed`, when they could not look at something (the evidence
-  has `detectors_failed` with the code: `turn_late` if a look took over a minute, `detections_capped`
-  if there was no room for more detections); `off`, when the session has no named sensor. None of them
+  has `detectors_failed` with the code: `turn_late` if a look took over a minute); `capped`,
+  when nothing failed and there was no room for more detections (`detectors_capped` in the evidence,
+  and `detections_capped` in `limits_reached`; a signed release gives room again); `off`, when the session has no named sensor. None of them
   says that the workload is clean: read the verdicts (`source` `detectors` in the evidence) with
   their `gaps` and `coverage`. In `observe` a proposal stays open until you promote, abort or close
   the session, and what is detected meanwhile is written and waits for it. `also_seen` counts, by

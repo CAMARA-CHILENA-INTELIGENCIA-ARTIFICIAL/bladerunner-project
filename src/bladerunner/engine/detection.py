@@ -78,9 +78,14 @@ class Detection:
         evidence_root: Path,
         fits: Callable[[int], bool],
         then: Callable[[str], None] = lambda session_id: None,
+        after_release: Callable[[str, str], None] = lambda session_id, code: None,
     ) -> None:
         """``fits``: whether the evidence quota has room for that many bytes. ``then``: what the
-        engine does with a session after each turn, on the turn's thread; no runner sees it."""
+        engine does with a session after each turn, on the turn's thread; no runner sees it.
+        ``after_release``: the session and a fixed code, on the turn's thread and once per signed
+        release, when an attack that goes on may have no event (``repeat_cap_reached``). Nobody is
+        told yet: the operator's notice is to be connected here."""
+        self._after_release = after_release
         self._then = then
         self._profile, self._root, self._fits = profile, evidence_root, fits
         self._lock = threading.Lock()
@@ -110,6 +115,7 @@ class Detection:
                 pod_uid=pod_uid,
                 labels=labels,
                 room=lambda: self._fits(VERDICT_RESERVE_BYTES),
+                after_release=lambda code: self._after_release(session_id, code),
             )
         except Exception as exc:  # noqa: BLE001 - see above
             logger.error("%s: no detectors: %s", session_id, type(exc).__name__)
@@ -121,7 +127,7 @@ class Detection:
             return self._runners.get(session_id)
 
     def state(self, session_id: str) -> str:
-        """``running``, ``failed``, or ``off`` for a session whose sensor was never named."""
+        """``running``, ``capped``, ``failed``, or ``off`` for a session whose sensor was never named."""
         with self._lock:
             if session_id not in self._runners:
                 return "off"

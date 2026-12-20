@@ -33,7 +33,7 @@ DETECTORS: Final = "detectors"
 VERDICT: Final = "verdict"
 _DETECTED: Final = "detected"
 # What the session says of its detectors, under its own source.
-DETECTOR_TYPES: Final = ("detectors_target", "detectors_failed")
+DETECTOR_TYPES: Final = ("detectors_target", "detectors_failed", "detectors_capped")
 # A verdict has at most 64 citations: 12 KiB of the volume at most, little over 1 MiB a session.
 MAX_VERDICTS: Final = 96  # the runner's three bounds of 32, since the last signed release
 MAX_FAILURES: Final = 8
@@ -172,6 +172,13 @@ class _DetectorRecords:
     def record_detectors_failed(self, binding: DetectorBinding, code: str) -> str | None:
         """Say that the detectors failed, with a fixed code. None past ``MAX_FAILURES``
         since the last signed release."""
+        return self._record_code(binding, "detectors_failed", code)
+
+    def record_detectors_capped(self, binding: DetectorBinding, code: str) -> str | None:
+        """Say that a bound of the detectors was reached: nothing failed. Counted with them."""
+        return self._record_code(binding, "detectors_capped", code)
+
+    def _record_code(self, binding: DetectorBinding, kind: str, code: str) -> str | None:
         self._check_runner(binding)
         if type(code) is not str or _CODE.fullmatch(code) is None:
             raise ValueError("code must be a fixed code")
@@ -180,9 +187,7 @@ class _DetectorRecords:
         if self._detector_failures >= MAX_FAILURES:
             return None
         self._detector_failures += 1
-        return self._about_detectors(
-            lambda: self._write(_session._SESSION, "detectors_failed", {"code": code})
-        )
+        return self._about_detectors(lambda: self._write(_session._SESSION, kind, {"code": code}))
 
     def _about_detectors(self, write: Callable[[], str]) -> str:
         def store() -> str:
