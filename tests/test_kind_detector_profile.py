@@ -126,7 +126,8 @@ def test_only_where_the_api_server_answers_is_an_address_of_it(tmp_path: Path, c
     assert done.returncode == 0, done.stderr
     assert done.stdout.split() == ["172.18.0.2", "fc00:f853::2", "192.168.7.1"]
     asked = (tmp_path / "asked").read_text("utf-8").split()
-    assert "https://[fc00:f853::2]:6443/livez" in asked and len(asked) == 4
+    hosts = ("172.18.0.2", "[fc00:f853::2]", "192.168.7.1", "10.9.9.9")
+    assert asked == [f"https://{host}:6443/livez" for host in hosts]
 
 
 @pytest.mark.parametrize("codes", [{"curl": 127}, {"ip": 1}])
