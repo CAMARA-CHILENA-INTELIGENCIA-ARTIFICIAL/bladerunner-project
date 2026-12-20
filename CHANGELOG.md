@@ -16,6 +16,12 @@ Versioning: [Semantic Versioning](https://semver.org/).
   shows `release`. The admission policy `bladerunner-hpa-pin` admits the HPA's pin only from the
   values the granter wrote into the contain Role, and its return only to them. Kind tests K10 and K11
   (`tests/integration/test_release_kind.py`).
+  After its review: a pin whose answer was lost is never taken for absent (`uncertain` in the order);
+  a deleted record has its own code (`*_record_missing`); a change of the replicas or of the HPA's
+  bounds is left and said; a close refuses a containment lost or in doubt and answers how each one
+  stands; no bytes to sign are given in `verifying`; a session that closes during a release writes
+  that its end is unknown; after a lost answer what may be in place is still looked at; and a release
+  whose thread does not start ends as not done.
 - The real verification of a containment (TASK-016, ADR-016 item 7), by two sources that are not the
   actuator and with two answers, never one `held`. The granter reads the containment again on a new
   signed order, `check_containment` (read-only; its Role gains `get` and `list` on Calico network

@@ -363,8 +363,10 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     must take it from the first `action_finished` that has one; a pin that finds
     the record and the object pinned answers `*_pin_present` with no prior value, since the record
     may not be the session's. A release takes the prior value from its caller, and a record that
-    disagrees with it, or none while the object is still pinned, does not stop it: the evidence
-    rules, and the note `*_record_differs` says so. A record written before the pin, with the
+    disagrees with it (`*_record_differs`), or none while the object is still pinned
+    (`*_record_missing`), does not stop it: the evidence rules, and the note says so. A pin whose
+    answer was lost has no prior value: if its object is held, with or without a record, the release
+    is partial (`*_release_prior_unknown`). A record written before the pin, with the
     object not pinned, is answered `*_pin_reverted`, never as a pin in place; one of another
     shape, longer than any pin writes or nested deep, is a code (`*_pin_unreadable`,
     `*_record_differs`), never an exception. A 404 is `*_not_applicable` only for the
@@ -385,7 +387,19 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     starts one. The controller relays it and holds neither `K_act` nor a right on any of the
     objects, so compromised it can withhold a release or repeat the bytes, which are refused, but
     not release (measured on kind). What stays open: a containment left in `verifying` without a
-    verdict is not released by signature (abort and runbook); a resume is counted from the exit code
+    verdict is not released by signature (abort and runbook), and the suspect, or whoever may edit
+    the namespace, can cause that at will: an earlier Calico policy (`earlier_policy_present`) lasts
+    as long as it exists, and one failed reading is enough, since the verification is not repeated;
+    the resume container runs with the agent's uid, so an agent that is awake may kill it and spend
+    the three attempts of the session: the network stays closed and the runbook ends it; a pod
+    replaced before an extension leaves the contain Role with its first expiry (`scope_changed`),
+    and from then on the release is refused (`contain_not_granted`); after a complete release a late
+    stopper cannot be undone by signature (`nothing_applied`, runbook); an abort or the TTL during a
+    release leaves its end unknown: the close says so, and what the actuator answers later is only
+    in the engine's log; that the HPA returns only to its prior values rests on nobody else giving
+    the actuator rights on HPAs, since with no contain Role in the namespace `bladerunner-hpa-pin`
+    allows (a refusal there would refuse everyone's changes), and only
+    `bladerunner-actuator-writes` then limits the fields; a resume is counted from the exit code
     of the resume container, started after every stopper ended, and confirmed only by the sensor
     (`resume_unverified` until then); a stopper that starts after the release is detected and
     declared, not prevented; a changed label or policy, or an HPA that now scales something else,

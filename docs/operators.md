@@ -124,8 +124,9 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   for an abort, so a burst of signed commands (each may take up to 30 seconds) cannot fill it.
   If the controller does not answer at all, use the emergency-shutdown runbook.
 - `hunt close` refuses a session with an action in progress or a containment that was not
-  verified, that was lost since, or that the last look could not verify whole (`not_closable`): wait
-  for the next look if a source was silent, or use `hunt abort`. A suspension takes about a minute
+  verified (`not_closable`), that was lost since (`containment_lost`), or that the last look could
+  not verify whole (`containment_in_doubt`): wait for the next look if a source was silent, release
+  it, or use `hunt abort`. An accepted close answers how each containment stands (`containment`). A suspension takes about a minute
   to be verified. `containment_verified` says the rung reached, with `suspension_reason` when
   only the isolation held; one that nobody could read is `containment_unverified`, and the session
   closes at its verifying deadline.
@@ -198,6 +199,14 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   puts the Deployment and the HPA back to the values in the evidence, in that order, and stops at
   the first step whose effect it does not see. A Deployment paused before the session stays
   paused. If the pod was replaced, the steps that need it are `*_not_applicable`.
+  Where the record of a pin was deleted the evidence's value is restored all the same, with
+  `*_record_missing`: that may remove a pause the owner put there since on purpose. A pin whose
+  answer was lost, on an object still held, is never taken for absent: the release is partial.
+  A containment in `verifying` gives no bytes to sign (`not_releasable`). It stays there with no
+  verdict while an earlier Calico policy lives in the namespace (`earlier_policy_present`), or after
+  a single reading that failed: the verification is not repeated in M1. Its way out is the abort and
+  the runbook. A release that could not start (`release_not_started`) spent its signature: sign
+  again.
   `hunt status` shows it under `release`: `released`, or `partial` with the steps done and the
   code that stopped it (what to do with each is in the
   [runbook](runbooks/emergency-shutdown.md)). `resume_unverified` means the signal was sent and

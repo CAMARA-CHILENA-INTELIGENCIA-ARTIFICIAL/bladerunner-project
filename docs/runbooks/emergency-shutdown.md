@@ -424,12 +424,47 @@ is not done twice. These need a person:
   then answers `resume_not_applicable` and does the rest.
 - `deployment_release_prior_unknown`, `hpa_release_prior_unknown`: the object is pinned and the
   evidence has no prior value, because the answer of that action was lost. The record on the object
-  (above) is only a hint. Ask the workload's owner, and restore the value by hand.
-- `isolation_policy_differs`, `quarantine_label_changed`: someone changed the session's policy or
-  put another value in the label. The release does not delete what it does not recognize. Find out
-  who did it, then remove it by hand with the commands above.
+  (above) is only a hint, and it may have been deleted. Look at `spec.paused` of the Deployment and
+  at both `selectPolicy` of the HPA, ask the workload's owner what they were, and restore them by
+  hand with the commands above. Then sign a new release: it finds the object free and ends complete.
+  If the owner wants the Deployment paused, pause it again after that release.
+- `isolation_policy_differs`: someone changed the session's policy. The release does not delete
+  what it does not recognize. Find out who did it, then delete it by hand with the command above.
+- `contain_not_granted` (in `release_rejected`, with the session still open): the pod was replaced
+  and the contain Role was not renewed at an extension (`scope_changed`), so it ended at its first
+  expiry. Sign the release before that time; after it, undo the rest by hand.
 - A release refused for its scope (the HPA now scales something else, or the pod has another
   owner): undo it by hand.
+
+A complete release may still need a person:
+
+- `deployment_record_missing`, `hpa_record_missing`: the session's record was gone and the evidence's
+  value was restored. If the owner had undone the pin and then paused the Deployment on purpose, the
+  release removed that pause: ask.
+- `deployment_still_paused`, `hpa_still_disabled`: held, and not by this session. It was left so.
+- `deployment_replicas_changed`, `hpa_bounds_changed`: someone changed the scale during the
+  containment. It was left as it is; the notes have the value found, and `scales` in
+  `release_started` the one the pin found.
+- `release_rechecked` with `stopper: late`: a stopper started after the release and the agent may be
+  stopped again. Nothing is applied any more, so `hunt release` answers `nothing_applied`: resume
+  the agent as above ("Processes left stopped"), or delete the pod.
+
+### A containment with no verdict
+
+A session that stays in `verifying` cannot be released by signature (`not_releasable`): abort it, or
+let its deadline do it, and undo the list above by hand, the isolation policy last. The prior values
+are in the evidence. Copy the session's folder before the controller pod restarts, and take the
+first value of each object after the last `containment_released`, if there is one:
+
+```bash
+pod="$(kubectl -n bladerunner-system get pod -l app.kubernetes.io/name=bladerunner-controller -o name)"
+kubectl cp -n bladerunner-system -c engine "${pod#pod/}:/var/lib/bladerunner/evidence/$SESSION" "$SESSION"
+grep -oE '(deployment|hpa)_prior_[a-z_]+|containment_released' "$SESSION"/events/*.json
+```
+
+No line for an object that is held means that the pin's answer was lost: ask its owner, as for
+`*_release_prior_unknown`. A session cut during a release (`release_partial` with `known: false` and
+`session_closed`) may have undone any of it: look at each object of the list.
 
 ## After the shutdown
 
