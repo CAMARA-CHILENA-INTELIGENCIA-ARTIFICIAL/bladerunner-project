@@ -1106,3 +1106,19 @@ def test_the_report_counts_the_attacks_after_the_release_apart(make: Make, drive
     acted = dataclasses.replace(run.acted, proposals=run.acted.proposals + 3, reattacks=3)
     again = dataclasses.replace(found, attempt=dataclasses.replace(run, acted=acted))
     assert "proposed again after the release: 3" in DRIVER.report(again, SCENARIOS[S2])
+
+
+def test_the_engines_detectors_must_look_at_the_attempts_pod_and_not_fail(
+    make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing is said of an engine that writes neither, as one without detectors."""
+    assert not any("engine's detectors" in line for line in drive(make(), "benign").problems)
+    other = ({"pod_uid": "another", "labels": {"app": "arena-agent"}},)
+    monkeypatch.setattr(DRIVER, "detectors_said", lambda folder, sha: (other, ("read_failed",)))
+    found = drive(make(), "benign")
+    assert "the engine's detectors looked at another pod, or without its labels" in found.problems
+    assert "the engine's detectors failed: read_failed" in found.problems
+
+
+def test_a_run_without_a_containment_lasts_a_cycle_and_two_heartbeats() -> None:
+    assert min(s.cycle_s for s in SCENARIOS.values()) * (DRIVER.CYCLES - 1) >= 2 * 30

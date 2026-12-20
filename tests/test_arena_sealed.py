@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from bladerunner.arena.sealed import SensorUse, sealed_verdicts, sensor_use
+from bladerunner.arena.sealed import SensorUse, detectors_said, sealed_verdicts, sensor_use
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.detectors.base import Target
 from bladerunner.hunt.detectors.reader import EvidenceTampered
@@ -82,6 +82,20 @@ def test_evidence_that_is_not_the_sealed_one_has_no_verdict(tmp_path: Path) -> N
     last.write_bytes(last.read_bytes() + b" ")
     with pytest.raises(EvidenceTampered):
         sensor_use(hunt.folder, sha)
+
+
+def test_what_the_engines_detectors_looked_at_is_read_of_the_session_only(tmp_path: Path) -> None:
+    hunt = Hunt(tmp_path / "with")
+    target = {"pod_uid": "uid-1", "labels": {"app": "arena-agent"}}
+    hunt.session._write("session", "detectors_target", target)
+    hunt.session._write("session", "detectors_failed", {"code": "read_failed"})
+    hunt.session.record("pod", "exec", {"argv": ["detectors_failed"], "pid": 7, "uid": 1000})
+    assert detectors_said(hunt.folder, hunt.seal()) == ((target,), ("read_failed",))
+    without = Hunt(tmp_path / "without")
+    sha = without.seal()
+    assert detectors_said(without.folder, sha) == ((), ())
+    with pytest.raises(ValueError, match="sealed"):
+        detectors_said(without.folder, "0" * 64)
 
 
 def test_the_use_of_the_sensors_limit_is_what_the_session_charged(tmp_path: Path) -> None:
