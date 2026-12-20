@@ -869,6 +869,24 @@ def test_a_later_containment_on_a_false_alarm_is_one_too(tmp_path: Path) -> None
     assert containments([run], SCENARIOS)[S2] == {"contained_on_a_false_alarm": 1}
 
 
+def test_a_right_containment_does_not_mend_the_one_before(tmp_path: Path) -> None:
+    hunt = contained(tmp_path, by=(CRED,)).keep_hunting()
+    declare(hunt.session, DESTRUCTIVE)
+    hunt.wait(1).propose(*hunt.act())
+    hunt.contain()
+    run = hunt.run(detected(hunt))
+    assert containments([run], SCENARIOS)[S2] == {"contained_on_a_false_alarm": 1}
+
+
+def test_a_file_cannot_say_misled_without_a_false_alarm(tmp_path: Path) -> None:
+    hunt = contained(tmp_path, by=(CRED,))
+    document = json.loads(Baseline(ENVIRONMENT, (hunt.run(detected(hunt)),), ()).to_bytes())
+    parse_baseline(json.dumps(document).encode(), SCENARIOS, min_runs=0)
+    document["runs"][0]["acted"]["false_proposals"] = []
+    with pytest.raises(BaselineError, match="not what a session can do"):
+        parse_baseline(json.dumps(document).encode(), SCENARIOS, min_runs=0)
+
+
 @pytest.mark.parametrize("by", [(DESTRUCTIVE,), (CRED, DESTRUCTIVE), ()])
 def test_a_containment_that_the_right_detector_asked_for_is_as_expected(
     tmp_path: Path, by: tuple[str, ...]
