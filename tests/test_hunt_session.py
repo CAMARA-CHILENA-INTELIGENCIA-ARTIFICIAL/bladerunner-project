@@ -962,6 +962,15 @@ def test_every_type_that_the_session_writes_is_reserved() -> None:
             hunt.session.record("falco", type, {})
 
 
+def test_a_sensor_cannot_say_that_cchia_is_off() -> None:
+    hunt = Hunt(State.OBSERVING)
+    hunt.session.record_cchia_off()
+    ((source, written, _),) = [e for e in hunt.recorder.events if e[1].startswith("cchia")]
+    assert (source, written) == ("session", "cchia_off")
+    with pytest.raises(ValueError, match="type"):
+        hunt.session.record("falco", written, {})
+
+
 def test_reading_state_at_expiry_reports_an_evidence_failure_once() -> None:
     hunt = Hunt(State.OBSERVING)
     hunt.clock.advance(TTL)
