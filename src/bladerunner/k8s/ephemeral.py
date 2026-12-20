@@ -18,14 +18,21 @@ The patch is a JSON patch on ``pods/ephemeralcontainers`` that starts with a ``t
 container as uid or gid 61000 is refused (``REFUSED_SENSOR_UID``): such a workload would share the
 sensor's identity, and with it ``/proc/<pid>/environ`` and ptrace (SECURITY.md). An earlier hunt's
 sensor (``br-sensor-<session>`` running ``bladerunner-pod-sensor@sha256:...``) is exempt, since an
-ephemeral container is never removed; the already-attached check runs first. Only what the pod
-declares is checked; a container image whose own ``USER`` is 61000 is not visible here, so the
-pod must declare it (W2): every container and init container needs a ``runAsUser`` and a
+ephemeral container is never removed; the already-attached check runs first. What the pod declares
+is checked first (W2): every container and init container needs a ``runAsUser`` and a
 ``runAsGroup`` (its own or the pod's) that are not 61000 nor root, ``runAsNonRoot``, and no added
 capability nor ``privileged``, and the pod's namespace must enforce the restricted Pod Security
 Standard (``pod-security.kubernetes.io/enforce=restricted``, read by ``attach``), or the attach is
 refused (``REFUSED_UID_UNSAFE``). An agent sharing the sensor's uid and gid could stop it and
 write forged lines to its stdout (SECURITY.md).
+
+Then **who runs** (D25), as the kubelet reports it in each container status (``user.linux``): an
+image's ``/etc/group`` can put the agent's user in group 61000, which no spec shows. A uid, gid or
+supplementary group 61000 is ``target_runs_as_sensor_uid``. A container whose identity is not
+reported, whole and well formed, is ``target_identity_unknown``, and so is one that has yet to run
+or can run again: it would join the sensor later, as nobody knows whom. Only an init or debug
+container that ended for good needs none. It is who the first process ran as when the pod was read;
+the uid and the restricted standard keep it from changing.
 
 **One sensor per pod** (W1): an ephemeral container takes no resources of its own, so every
 sensor draws on the target pod's memory, and sensors left running would get the agent
@@ -77,6 +84,7 @@ REFUSED_SENSOR_LIVE: Final = (
     REFUSED_SENSOR_STARTING,
 )
 REFUSED_UID_UNSAFE: Final = "target_uid_unsafe"  # an identity undeclared, root or capable
+REFUSED_IDENTITY_UNKNOWN: Final = "target_identity_unknown"  # who runs is not reported
 PSA_ENFORCE: Final = "pod-security.kubernetes.io/enforce"
 REFUSED_NOT_FOUND: Final = "target_not_found"
 REFUSED_FORBIDDEN: Final = "attach_forbidden"  # no rights (yet) after the wait
@@ -212,6 +220,50 @@ def _identity_unsafe(spec: Mapping[str, Any]) -> bool:
     return False
 
 
+def _runtime_ids(status: Mapping[str, Any]) -> list[int] | None:
+    """The uid, gid and supplementary groups a container status reports, or None if it does not
+    report them whole. The API omits an empty list of groups, never the uid or the gid."""
+    user = status.get("user")
+    linux = user.get("linux") if isinstance(user, Mapping) else None
+    if not isinstance(linux, Mapping):
+        return None
+    groups = linux.get("supplementalGroups")
+    if groups is not None and not isinstance(groups, list):
+        return None
+    ids = [linux.get("uid"), linux.get("gid"), *(groups or [])]
+    known = [value for value in ids if type(value) is int]
+    return known if len(known) == len(ids) else None
+
+
+def _check_runtime_identity(pod: Mapping[str, Any], spec: Mapping[str, Any]) -> None:
+    """Refuse a pod that runs a container with the sensor's uid, gid or group, or one whose
+    identity nobody reports (D25). See the module."""
+    status = pod.get("status")
+    reported: Mapping[str, Any] = status if isinstance(status, Mapping) else {}
+    unknown = False
+    for kind, key in (
+        ("containers", "containerStatuses"),
+        ("initContainers", "initContainerStatuses"),
+        ("ephemeralContainers", "ephemeralContainerStatuses"),
+    ):
+        by_name = {item.get("name"): item for item in _containers(reported, key)}
+        for container in _containers(spec, kind):
+            if _is_sensor(container):
+                continue
+            found = by_name.get(container.get("name"), {})
+            ids = _runtime_ids(found)
+            if ids is not None:
+                if SENSOR_UID in ids or SENSOR_GID in ids:
+                    raise AttachRefused(REFUSED_SENSOR_UID)
+                continue
+            state = found.get("state")
+            ended = isinstance(state, Mapping) and "terminated" in state
+            again = kind == "containers" or container.get("restartPolicy") == "Always"
+            unknown = unknown or again or not ended
+    if unknown:
+        raise AttachRefused(REFUSED_IDENTITY_UNKNOWN)
+
+
 def _is_sensor(container: Mapping[str, Any]) -> bool:
     """An earlier sensor, of this hunt or another: named ``br-sensor-<session>[-<n>]`` and
     running the sensor image."""
@@ -266,6 +318,7 @@ def attach_patch(
         raise AttachRefused(REFUSED_SENSOR_UID)
     if _identity_unsafe(spec):
         raise AttachRefused(REFUSED_UID_UNSAFE)
+    _check_runtime_identity(pod, spec)
     live = live_sensors(pod)
     if live:
         raise AttachRefused(_live_code(pod, live))

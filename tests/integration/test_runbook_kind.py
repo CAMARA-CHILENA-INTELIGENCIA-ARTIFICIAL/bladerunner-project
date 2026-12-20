@@ -199,7 +199,7 @@ def test_the_runbook_leaves_no_session_binding_and_no_session_right(
     cluster: Cluster, pods: Pods, restored: None, tmp_path: Path
 ) -> None:
     name = "it-runbook"
-    pods.create(name)
+    pods.run(name)
     opened = ctl(
         cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
         "--ttl", "600", "--actor", "it-operator",
@@ -275,7 +275,7 @@ def test_a_pod_stuck_terminating_does_not_keep_the_session_bindings(
     the actuator's pod) does not stop the runbook before the session bindings go. The run fails
     at its end, naming the pod, with no session binding and no session right left."""
     name = "it-runbook-stuck"
-    pods.create(name)
+    pods.run(name)
     # Right after the previous test scaled the control plane back up, the first grant can be lost
     # (the new controller pod's network policy is not programmed yet): the engine sends it again
     # with a backoff (W5), so the open succeeds the first time.
@@ -343,7 +343,7 @@ def test_a_binding_put_back_after_step_4_fails_the_runbook(
     attach on one named pod, which ``can-i`` without a name never sees. Step 5 lists the session
     objects again: the run fails and names it; it never says that no session right is left."""
     name = "it-runbook-late"
-    pods.create(name)
+    pods.run(name)
     opened = ctl(
         cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
         "--ttl", "600", "--actor", "it-operator",

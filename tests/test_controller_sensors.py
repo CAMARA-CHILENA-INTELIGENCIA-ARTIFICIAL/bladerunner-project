@@ -144,9 +144,10 @@ def test_the_jobs_read_the_sessions_sensor_and_check_it(monkeypatch: pytest.Monk
     terminated_pod = {
         **POD,
         "status": {
+            **POD["status"],
             "ephemeralContainerStatuses": [
                 {"name": f"br-sensor-{SID}", "state": {"terminated": {"exitCode": 0}}}
-            ]
+            ],
         },
     }
     api = Api(terminated_pod)

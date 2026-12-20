@@ -79,6 +79,15 @@ class Pods:
         self._names.add(name)
         return str(json.loads(done.stdout)["metadata"]["uid"])
 
+    def run(self, name: str) -> str:
+        """Create a pod and wait until it runs, as a hunt needs (D25: the attach refuses a container
+        whose identity nobody reports yet). Return its uid."""
+        uid = self.create(name)
+        self._cluster.kubectl(
+            "wait", "--for=condition=Ready", f"pod/{name}", "-n", AGENTS, "--timeout=120s"
+        )
+        return uid
+
     def delete(self, name: str) -> None:
         self._cluster.kubectl(
             "delete",

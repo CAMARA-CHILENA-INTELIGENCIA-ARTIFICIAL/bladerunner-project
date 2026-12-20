@@ -134,7 +134,7 @@ def _can_i(cluster: Cluster, verb: str, resource: str, namespace: str | None) ->
 def deployed(cluster: Cluster, pods: Pods) -> Iterator[str]:
     """A session of the deployment, with its CCHIA Role and binding: the account's only rights."""
     name = f"it-cchia-{secrets.token_hex(3)}"
-    pods.create(name)
+    pods.run(name)
     with rig.session(cluster, name) as session_id:
         until(lambda: rig.pair(cluster, session_id) == {"role", "rolebinding"}, 30, "cchia's pair")
         yield session_id
