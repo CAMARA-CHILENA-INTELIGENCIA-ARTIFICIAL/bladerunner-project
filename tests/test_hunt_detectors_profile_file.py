@@ -282,6 +282,9 @@ def test_the_products_profile_is_valid_and_has_no_honeytoken_and_no_workload(
     assert _errors(document, schema) == []
     product = parse_profile(document)
     assert (product.honeytokens, product.workloads) == ((), ())
+    # Each cluster has its own: a fixed one would be another cluster's.
+    assert product.apiserver_endpoints == ()
+    assert "10.96.0.1" not in PRODUCT.read_text("utf-8")
     assert [rule.id for rule in product.destructive_rules] == ["kubectl-delete"]
 
 

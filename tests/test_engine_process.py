@@ -28,7 +28,9 @@ from bladerunner.engine import engine_process
 from bladerunner.engine.engine_process import build_engine
 from bladerunner.hunt.evidence import timeline
 from bladerunner.hunt.lifecycle import Event
-from tests.test_controller_processes import _engine_settings, _fields, _keys, _write
+from bladerunner.policy.loader import load_policy
+from tests.detector_events import PROFILE_FILE
+from tests.test_controller_processes import POLICIES, _engine_settings, _fields, _keys, _write
 from tests.test_events_schema_cchia import CCHIA_SCHEMAS
 
 
@@ -289,3 +291,35 @@ def test_the_default_config_names_the_image_paths() -> None:
     assert cchia.IMAGE_KUBECTL == Path("/opt/cchia-bin/kubectl")
     local: Any = cchia.default_config(Path("/repo"))
     assert local.entry == Path("/repo") / cchia.SUBMODULE / "scripts" / "cchia.py"
+
+
+@pytest.mark.parametrize(
+    ("host", "known"), [("10.96.0.1", True), ("172.20.0.1", False)], ids=["its_own", "anothers"]
+)
+def test_the_engine_compares_the_declared_api_server_with_its_clusters(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, host: str, known: bool
+) -> None:
+    """The kubelet gives every container the address of the ``kubernetes`` Service."""
+    folder = tmp_path / "policy"
+    shutil.copytree(POLICIES, folder)
+    shutil.copyfile(PROFILE_FILE, folder / "detectors.json")
+    env = {"KUBERNETES_SERVICE_HOST": host, "KUBERNETES_SERVICE_PORT": "443"}
+    runtime = build_engine(
+        _engine_settings(tmp_path, policy_dir=str(folder)), load_key=_keys, env=env
+    )
+    assert runtime.sessions.policy.detectors.knows_apiserver is known
+    assert ("apiserver_endpoints" in caplog.text) is not known
+    assert runtime.sessions.policy.sha256 == load_policy(folder).sha256
+
+
+def test_the_engine_says_that_no_api_server_is_declared(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    folder = tmp_path / "policy"
+    shutil.copytree(POLICIES, folder)
+    document = json.loads(PROFILE_FILE.read_bytes())
+    document["apiserver_endpoints"] = []
+    (folder / "detectors.json").write_bytes(json.dumps(document).encode())
+    runtime = build_engine(_engine_settings(tmp_path, policy_dir=str(folder)), load_key=_keys)
+    assert not runtime.sessions.policy.detectors.knows_apiserver
+    assert "apiserver_endpoints" in caplog.text

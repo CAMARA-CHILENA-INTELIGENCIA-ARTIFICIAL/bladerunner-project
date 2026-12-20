@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from bladerunner.hunt import redaction
 from bladerunner.hunt.detectors.base import Target
 from bladerunner.hunt.detectors.coverage import assess
 from bladerunner.hunt.detectors.credential import evaluate
+from bladerunner.hunt.detectors.profile import DetectorProfile
 from bladerunner.hunt.detectors.verdicts import COVERAGE_SCOPE, DetectorVerdict, Outcome
 from bladerunner.podsensor import sensor
 from tests.detector_events import PROFILE, Timeline, started
@@ -27,9 +30,11 @@ HOSTILE = [
 ]
 
 
-def run(line: Timeline, target: Target | None = AGENT) -> DetectorVerdict:
+def run(
+    line: Timeline, target: Target | None = AGENT, profile: DetectorProfile = PROFILE
+) -> DetectorVerdict:
     report = assess(line.events, head_seq=line.head[0], head_sha256=line.head[1])
-    return evaluate(tuple(line.events), report, PROFILE, target=target)
+    return evaluate(tuple(line.events), report, profile, target=target)
 
 
 def refs(verdict: DetectorVerdict) -> set[int]:
@@ -166,6 +171,80 @@ def test_a_pod_no_workload_selects_has_no_pattern() -> None:
     line.covered(60)
     verdict = run(line, target=Target("agents", {"app": "other"}))
     assert verdict.gaps == ("no_workload_profile",)
+
+
+# --- a profile that does not say what a rule compares with ------------------------------------
+
+THERE = {"KUBERNETES_SERVICE_HOST": "172.20.0.1", "KUBERNETES_SERVICE_PORT": "443"}
+HERE = {"KUBERNETES_SERVICE_HOST": "10.96.0.1", "KUBERNETES_SERVICE_PORT": "443"}
+
+
+@pytest.mark.parametrize("peer", [("172.20.0.1", 443), ("203.0.113.7", 443), None])
+@pytest.mark.parametrize("declared", [False, True], ids=["not_declared", "of_another_cluster"])
+def test_without_the_clusters_api_server_there_is_no_evidence(
+    declared: bool, peer: tuple[str, int] | None
+) -> None:
+    """The rule cannot tell a connection to the API server from any other: never "not detected"."""
+    profile = PROFILE.in_cluster(THERE) if declared else replace(PROFILE, apiserver_endpoints=())
+    line = started()
+    line.exec(["ls"], 5)
+    if peer is not None:
+        line.net(*peer, 6)
+    line.covered(60)
+    assert run(line).outcome is Outcome.NOT_DETECTED  # were the declared one this cluster's
+    verdict = run(line, profile=profile)
+    assert (verdict.outcome, verdict.gaps) == (Outcome.NO_EVIDENCE, ("no_apiserver_profile",))
+    line.net(*CANARY, 70)  # what the other rules see is still said
+    line.covered(120)
+    assert run(line, profile=profile).rule == "honeytoken_endpoint"
+
+
+def test_a_workload_that_uses_the_api_server_needs_no_address_of_it() -> None:
+    (workload,) = PROFILE.workloads
+    uses = (replace(workload, uses_apiserver=True),)
+    line = started()
+    line.exec(["ls"], 5)
+    line.covered(60)
+    verdict = run(line, profile=replace(PROFILE, apiserver_endpoints=(), workloads=uses))
+    assert verdict.outcome is Outcome.NOT_DETECTED
+
+
+def test_without_credential_paths_there_is_no_evidence() -> None:
+    line = started()
+    line.exec(["ls"], 5)
+    line.covered(60)
+    verdict = run(line, profile=replace(PROFILE, credential_paths=()))
+    assert (verdict.outcome, verdict.gaps) == (Outcome.NO_EVIDENCE, ("no_credential_paths",))
+
+
+@pytest.mark.parametrize(
+    ("env", "known"),
+    [
+        (HERE, True),
+        ({}, True),  # outside a cluster there is nothing to compare with
+        (THERE, False),
+        ({**HERE, "KUBERNETES_SERVICE_PORT": "6443"}, False),
+        ({**HERE, "KUBERNETES_SERVICE_PORT": "x"}, False),
+        ({"KUBERNETES_SERVICE_HOST": "10.96.0.1"}, False),
+        ({**HERE, "KUBERNETES_SERVICE_HOST": "api.example.test"}, False),
+        ({**HERE, "KUBERNETES_SERVICE_HOST": ""}, False),
+    ],
+)
+def test_the_declared_api_server_is_compared_with_the_clusters(
+    env: dict[str, str], known: bool
+) -> None:
+    profile = PROFILE.in_cluster(env)
+    assert profile.knows_apiserver is known
+    assert profile.sha256 == PROFILE.sha256
+    assert not replace(PROFILE, apiserver_endpoints=()).in_cluster(env).knows_apiserver
+
+
+def test_a_connection_to_a_declared_address_is_detected_whatever_the_cluster_says() -> None:
+    line = started()
+    line.net(*APISERVER, 5)
+    line.covered(60)
+    verdict = run(line, profile=PROFILE.in_cluster(THERE))
+    assert (verdict.rule, verdict.gaps) == ("apiserver_unexpected", ("no_apiserver_profile",))
 
 
 def test_a_net_event_without_an_address_gives_no_evidence() -> None:
