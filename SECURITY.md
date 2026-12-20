@@ -910,11 +910,11 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   quota is shared by every session, and the observed agent can spend part of it: the sensor's limits
   (50 events a second, 50 MB a sensor) are charged in the same 4 KiB blocks, so one agent spends at
   most 50 MB, about a sixteenth (before TASK-026 they counted bytes, and one could spend half in
-  35 minutes). **The other side: a noisy agent blinds its own hunt sooner.** Of the 50 MB, 34 MB are for
-  its `exec` and `net` events, about 8 300 of them: at 50 a second they are gone in a little under 3
+  35 minutes). **The other side: a noisy agent blinds its own hunt sooner.** Of the 50 MB, 32 MB are for
+  its `exec` and `net` events, about 7 800 of them: at 50 a second they are gone in a little over 2 and a half
   minutes (it took about 21 before). From then on none is stored in that session, and no extension
   gives them back. It is declared (DEGRADED `limit_exceeded`, then a count a minute), so a window after
-  it is `no_evidence`, never clean. The other 16 MB are kept for inventories (11.9 MB) and heartbeats
+  it is `no_evidence`, never clean. The other 18 MB are kept for inventories (13.9 MB) and heartbeats
   (4.1 MB), which have their own rate too, so a containment can still be verified. Past 4 hours of an
   extended session, an agent that keeps its inventories as large as they can be can spend their part.
   The heartbeats' lasts the 8 hours: it takes one every 29 s. The sensor also sends one at once when
@@ -923,7 +923,8 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   `unverified`, never still. The controller reads the sensor's log in order, so it sheds the `exec`
   and `net` lines over 75 a second (300 at once), which the session would drop (DEGRADED `events_shed`):
   a flood does not make the heartbeats late, and the counts of `limit_exceeded` are then of what
-  reached the session, not of all that ran. **The 768 MiB are shared and reserve nothing for the
+  reached the session, not of all that ran: how many the controller shed is not in the evidence (its
+  `sensor_status` has no field for a number). **The 768 MiB are shared and reserve nothing for the
   heartbeats**: about 16 sessions that spend their 50 MB leave every other one without them
   (`evidence_quota`, declared). Every
   container has CPU and memory requests and limits, so the pod is never `BestEffort`.

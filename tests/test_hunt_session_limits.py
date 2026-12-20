@@ -121,7 +121,7 @@ def test_default_limits_are_the_design_values() -> None:
     limits = SensorLimits()
     assert (limits.rate, limits.burst) == (50, 200)
     assert (limits.sensor_bytes, limits.session_bytes) == (50_000_000, 500_000_000)
-    assert (limits.inventory_reserve, limits.heartbeat_reserve) == (11_900_000, 4_100_000)
+    assert (limits.inventory_reserve, limits.heartbeat_reserve) == (13_900_000, 4_100_000)
 
 
 @pytest.mark.parametrize("name", ["rate", "burst", "sensor_bytes", "session_bytes"])

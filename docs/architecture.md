@@ -432,11 +432,11 @@ evidence into windows (`window.v1`) for the hunter:
 - 50 MB stored per sensor, and 500 MB for all the sensors of a session, charged in the 4 KiB blocks
   that each event takes on the evidence volume (`hunt.quota`).
 
-Of the pod sensor's 50 MB, 16 MB are kept for what a containment is verified with, so that a flood
-of `exec` and `net` events does not blind it (`hunt.sensor_limits`): 11.9 MB for inventories (one
-a minute for the longest TTL, 4 h, each with all that the sensor lists) and 4.1 MB that only
+Of the pod sensor's 50 MB, 18 MB are kept for what a containment is verified with, so that a flood
+of `exec` and `net` events does not blind it (`hunt.sensor_limits`): 13.9 MB for inventories (one
+a minute for the longest TTL, 4 h, each with all that the sensor lists, and the heartbeats of that time) and 4.1 MB that only
 heartbeats take (one every 29 s for the longest life of a session, 8 h). Those two also have a token
-bucket of their own. The other 34 MB are for events, and running out of them is declared as any other
+bucket of their own. The other 32 MB are for events, and running out of them is declared as any other
 limit. A heartbeat that comes before the next is due (the sensor sends one at once when something
 stops or starts, as often as the suspect makes it) is charged to the events; if it is dropped, the
 engine takes the sensor's last word as unreadable until the next one is stored (`unverified`). Before

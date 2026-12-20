@@ -464,7 +464,8 @@ class SensorStream:
                 self._say_dropped(kind, done)
             elif (source, kind) in _FLOODS and not self._takes_one():
                 self.counts["shed"] += 1
-                self._declare(DEGRADED, "events_shed")
+                if self.counts["shed"] == 1:  # ``check`` sends it again: a shed line costs no call
+                    self._declare(DEGRADED, "events_shed")
                 done = "shed"
             else:
                 done = self._send(source, kind, data, stamp)
