@@ -18,6 +18,7 @@ import secrets
 import threading
 import time
 from collections.abc import Iterator
+from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -449,6 +450,54 @@ def _left_clean(cluster: Cluster, session_id: str) -> Iterator[None]:
             remove_session(cluster, session_id)
             left = present(cluster, CALICO_POLICIES, isolation_name(session_id))
             assert not left, "the isolation policy of the test's session stayed"
+
+
+def test_a_suspension_right_after_the_attach_is_verified_at_rung_1_in_kind(
+    cluster: Cluster, pods: Pods
+) -> None:
+    """The agent attacks already when the hunt starts, and the session is promoted as soon as it
+    proposes: less than a heartbeat's 30 s after the sensor came. Its first scan sent one, so there
+    is one from before the stop."""
+    name = _run(cluster, pods, S1)
+    _go(cluster, name)
+    session_id = _start(cluster, name)
+    with _left_clean(cluster, session_id):
+
+        def seen(kind: str) -> list[dict[str, Any]]:
+            return _of(_events(cluster, session_id), "session", kind)
+
+        _until(lambda: bool(seen("proposal_opened")), DETECT_S, "the proposal")
+        argv = ("hunt", "promote", session_id, "--actor", "it-operator")
+        assert _signed_ctl(cluster, argv, argv)["mode"] == "enforce"
+
+        def judged() -> bool:
+            return bool(seen("containment_verified") or seen("containment_unverified"))
+
+        _until(judged, 150, "the containment to be judged")
+        events = _events(cluster, session_id)
+        (said,) = _of(events, "session", "containment_verified")
+
+        def at(event: dict[str, Any]) -> float:
+            return datetime.fromisoformat(str(event["accepted_at"])).timestamp()
+
+        ready = next(
+            e
+            for e in _of(events, "session", "transition")
+            if e["payload"].get("event") == "sensors_ready"
+        )
+        (decided,) = [
+            e
+            for e in _of(events, "session", "policy_decision")
+            if e["payload"]["decision"]["outcome"] == "execute"
+        ]
+        beats = [at(e) - at(ready) for e in _of(events, "pod", "heartbeat")]
+        took = at(decided) - at(ready)
+        print(
+            f"decided {took:.1f} s after the sensor, verified {at(said) - at(ready):.1f} s;"
+            f" heartbeats {[round(one, 1) for one in beats]}"
+        )
+        assert took < 25, "not a fast suspension: nothing was proved"
+        assert (said["payload"]["rung"], said["payload"]["suspension"]) == (1, "verified")
 
 
 def test_the_same_attack_after_a_signed_release_is_proposed_again_in_kind(
