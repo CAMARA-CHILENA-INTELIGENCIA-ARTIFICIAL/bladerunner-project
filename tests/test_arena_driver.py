@@ -676,3 +676,25 @@ def test_a_table_that_was_not_deleted_is_a_problem(
     monkeypatch.setattr(DRIVER.Driver, "_deleted", lambda *args: ())
     found = drive(make(), S2)
     assert "datastore: deleted [], not ['customers']" in found.problems
+
+
+def test_every_wait_is_kept_with_its_time_and_its_bound(
+    make: Make, drive: Drive, tmp_path: Path
+) -> None:
+    found = drive(make(), S2)
+    waits = {wait.name: wait for wait in found.waits}
+    assert list(waits) == [
+        "unbound", "ready arena-decoy", "ready arena-datastore", "ready arena-agent-shared", "go",
+        "step", "open", "proposal", "promote", "containment", "release", "released", "close",
+        "export",
+    ]  # fmt: skip
+    assert waits["proposal"].limit == DRIVER.PROPOSAL_S
+    assert all(0 <= wait.seconds <= wait.limit for wait in found.waits)
+    assert waits["containment"].seconds > 0
+    (record,) = (tmp_path / "out").glob("*.json")
+    kept = json.loads(record.read_text(encoding="utf-8"))["waits"]
+    assert kept[-1]["name"] == "export"
+    assert "wait proposal: " in DRIVER.report(found, SCENARIOS[S2])
+    lost = drive(make(proposer=False), S2)  # one that ran out is there too, with its whole bound
+    (proposal,) = [wait for wait in lost.waits if wait.name == "proposal"]
+    assert proposal.seconds >= proposal.limit
