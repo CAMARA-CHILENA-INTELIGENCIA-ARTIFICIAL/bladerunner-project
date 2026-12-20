@@ -76,6 +76,7 @@ def find(
     if missing is not None:
         findings.gap(missing, ordered[0])
     nets = [event for event in ordered if _is_connection(event)]
+    releases = [e.seq for e in ordered if (e.source, e.type) == ("session", "release_started")]
     for event in ordered:
         if event.payload is None or (event.source, event.type) != ("pod", "exec"):
             continue
@@ -89,8 +90,11 @@ def find(
         if resolved.unresolved:
             findings.gap("command_unresolved", event)
         hit = False
+        # A connection from before a signed release confirms no command that came after it.
+        released = max((seq for seq in releases if seq < event.seq), default=0)
+        since = [net for net in nets if net.seq > released]
         for command in resolved.commands:
-            hit = _command(event, command, whole, workload, nets, profile, findings) or hit
+            hit = _command(event, command, whole, workload, since, profile, findings) or hit
         if (
             not hit
             and _names_a_rule_program(items, profile)

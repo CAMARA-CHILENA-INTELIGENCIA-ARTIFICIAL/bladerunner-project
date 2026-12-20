@@ -128,6 +128,12 @@ class Detection:
             runner, late = self._runners[session_id], self._is_late(session_id)
         return "failed" if runner is None or late else runner.state
 
+    def also_seen(self, session_id: str) -> list[dict[str, object]]:
+        """What its detectors saw and no verdict says (``DetectorRunner.also_seen``)."""
+        with self._lock:
+            runner = self._runners.get(session_id)
+        return [] if runner is None else runner.also_seen
+
     def _is_late(self, session_id: str) -> bool:
         since = self._since.get(session_id)
         return since is not None and self._now() - since > LATE_S

@@ -632,7 +632,8 @@ and never decide, promote or execute.
   spend the 32 answers that found nothing, or the session's evidence quota: later ones are not
   written, while detections have their own room: 32 findings (a rule and its pattern) and 32
   repetitions, which never take the room of the first; a finding that goes on hides no other. Past either, detections are neither
-  written nor proposed, and that is said (`detections_capped`, state `failed`). The sealed evidence, judged whole, has none of
+  written nor proposed, and that is said (`detections_capped`, state `failed`, and counted in `also_seen` of `hunt status`). Each accepted
+  release gives that room again, so what goes on after it can be proposed and signed. The sealed evidence, judged whole, has none of
   these bounds.
 - **One proposal at a time.** While a proposal is open, what is detected is written and waits.
   Nothing closes a proposal by itself: an `observe` session stays in `proposal` until a person

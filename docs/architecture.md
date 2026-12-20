@@ -819,7 +819,9 @@ written since its last turn, one batch at a time, checking the chain, and runs b
   open, five minutes later (at once if a release came between), at most 32 more: the same
   observation is never said twice, however long the hunt goes on. `hunt status` lists them
   (`detections`). `no_evidence` and `not_detected` are written when the answer changes, up to the last heartbeat
-  that proves it, at most 32 times. That is 96 verdicts a session (`MAX_VERDICTS`).
+  that proves it, at most 32 times. That is 96 verdicts (`MAX_VERDICTS`). Each
+  signed release gives the room of the detections again. What was seen and has no verdict is counted in
+  `also_seen` of `session.status`. A connection from before a release confirms no command after it.
 - **It proposes** rung 1 (`suspend`) for what was detected, when the session is `observing` and
   no containment is in place. After a signed release only what was observed since is proposed, even
   if the release was not complete. With no answer it asks 5 times at most (`not_proposed`). The proposal cites the observations and the detector's event, so

@@ -363,6 +363,7 @@ class Operations:
             "outcomes": outcomes,
             "detectors": self._sessions.detectors_state(info.session_id),
             "detections": [{"event": at, "detector": name} for at, name in session.detections],
+            "also_seen": self._sessions.also_seen(info.session_id),
             "automatic": self._automatic(session),
         }
 

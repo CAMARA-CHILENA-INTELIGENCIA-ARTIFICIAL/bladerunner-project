@@ -1029,6 +1029,9 @@ class EngineSessions:
     def detectors_state(self, session_id: str) -> str:
         return self._detection.state(session_id)
 
+    def also_seen(self, session_id: str) -> list[dict[str, object]]:
+        return self._detection.also_seen(session_id)
+
     def open_ids(self) -> frozenset[str]:
         with self._lock:
             return frozenset(self._open_ones())

@@ -1023,7 +1023,7 @@ def test_a_connection_before_the_release_confirms_no_command_after_it(make: Make
     said = it.rig.events(it.id, "verdict", "detectors")[-1]["fields"]
     assert (said["outcome"], said["rule"]) == ("detected", "destructive_cli_unconfirmed")
     released = it.hunt.session.released_at
-    assert all(ref["seq"] > released for ref in said["evidence_refs"])
+    assert all(int(ref["ref"].rpartition("/")[2]) > released for ref in said["evidence_refs"])
     it.hunt.say("net", {**HONEY, "dst": "10.96.200.11", "port": 8080})
     it.turn()  # one that came after does
     said = it.rig.events(it.id, "verdict", "detectors")[-1]["fields"]

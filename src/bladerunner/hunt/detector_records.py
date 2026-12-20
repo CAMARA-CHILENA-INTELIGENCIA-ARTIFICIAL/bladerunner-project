@@ -10,7 +10,7 @@ takes only the binding that ``bind_detectors`` gave, once, to the session's runn
 The session checks a verdict before it stores it: the head it read and every event it cites are on
 disk with the hashes it names. The event is citable, as an observation is, and the session keeps
 in memory which detector said what in it (``_verdicts``), so binding a proposal's verdict to it
-never reads the disk. A session holds at most ``MAX_VERDICTS`` of them, charged to no sensor.
+never reads the disk. A session holds at most ``MAX_VERDICTS`` of them, and as many after each signed release, charged to no sensor.
 
 As ``hunt.sensor_records``, it reads the names of the session module when it runs.
 """
@@ -35,7 +35,7 @@ _DETECTED: Final = "detected"
 # What the session says of its detectors, under its own source.
 DETECTOR_TYPES: Final = ("detectors_target", "detectors_failed")
 # A verdict has at most 64 citations: 12 KiB of the volume at most, little over 1 MiB a session.
-MAX_VERDICTS: Final = 96  # the runner's three bounds of 32
+MAX_VERDICTS: Final = 96  # the runner's three bounds of 32, since the last signed release
 MAX_FAILURES: Final = 8
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,62}", re.ASCII)
 _TOKEN: Final = object()
@@ -89,6 +89,8 @@ class _DetectorRecords:
         _recorder: Recorder
         _citations: set[str]
 
+        @property
+        def released_at(self) -> int: ...
         def _current(self) -> State: ...
         def _run(
             self, operation: Callable[[], Any], rejection: type[Exception], *, wait: bool = False
@@ -132,7 +134,9 @@ class _DetectorRecords:
             self._apply_ttl()
             if self._current() is State.CLOSED:
                 raise _session.EvidenceError("the session is closed")
-            if len(self._verdicts) >= MAX_VERDICTS:
+            # Since the last release, as the runner's own bounds: each one takes a signature.
+            since = sum(int(at.rpartition("/")[2]) > self.released_at for at in self._verdicts)
+            if since >= MAX_VERDICTS:
                 raise TooManyVerdicts(f"a session holds {MAX_VERDICTS} verdicts")
             citation = self._write(DETECTORS, VERDICT, event)
             self._citations.add(citation)

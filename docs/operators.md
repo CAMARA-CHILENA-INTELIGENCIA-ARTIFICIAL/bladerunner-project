@@ -141,7 +141,10 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   if there was no room for more detections); `off`, when the session has no named sensor. None of them
   says that the workload is clean: read the verdicts (`source` `detectors` in the evidence) with
   their `gaps` and `coverage`. In `observe` a proposal stays open until you promote, abort or close
-  the session, and what is detected meanwhile is written and waits for it. `detections` lists what was
+  the session, and what is detected meanwhile is written and waits for it. `also_seen` counts, by
+  rule and pattern, what the detectors saw and no verdict says (`events`, and the `last` one): a use
+  that goes on behind an open proposal, or a second finding in one command. The proposal does not
+  list it: read it before you sign. `detections` lists what was
   detected, proposed or not: what was detected while the pod was contained is not proposed after you
   release it, so read it before you do.
 - **In `enforce` the engine contains by itself**: a promotion starts the open proposal of rung 1, and

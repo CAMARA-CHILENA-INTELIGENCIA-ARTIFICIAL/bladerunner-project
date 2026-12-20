@@ -227,7 +227,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `declared_by: "detectors"`; `no_evidence` and `not_detected` never corroborate. The runner
   proposes rung 1 for what was detected, on the pod whose uid `sensors_ready` named, and decides
   and executes nothing. One observation is written and proposed once; after a signed release only
-  what was observed since is proposed. Reaching its bound of detections (`detections_capped`) and a
+  what was observed since is proposed. Each signed release gives the room for
+  detections again, a connection from before it confirms no command after it, and `hunt status` counts in
+  `also_seen` what no verdict says. Reaching its bound of detections (`detections_capped`) and a
   look of over 60 s (`turn_late`) are in the evidence. `session.sensors_ready` takes the pod's `labels`, `hunt status` shows
   `detectors` (`running`, `failed` or `off`) and `detections`, and `bladerunner approve` says which verdicts a
   detector wrote. `tests/integration/test_detectors_kind.py` is written and has not been run yet.
