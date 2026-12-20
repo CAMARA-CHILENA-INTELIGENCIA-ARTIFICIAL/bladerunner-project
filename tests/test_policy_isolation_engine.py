@@ -25,7 +25,6 @@ from typing import Any
 
 import pytest
 
-from bladerunner.hunt.lifecycle import Event
 from bladerunner.policy import engine as engine_module
 from bladerunner.policy.actuators import ActionOrder, ActionResult, GuardedActuator
 from bladerunner.policy.capability import OrderKey, OrderTarget
@@ -444,9 +443,10 @@ def test_the_form_is_fixed_only_by_an_action_that_may_have_applied(
         rig.engine.verify(first)
         if rig.session.state.value == "verifying":
             rig.engine.continue_hunt(first)
-        else:  # it applied nothing: not held (Lb11), and back to the proposal
-            rig.session.apply(Event.REJECT, actor="alice")
-        rig.engine.execute(_decided(rig, rung=2))
+            second = _decided(rig, rung=2)
+        else:  # it applied nothing: not held (Lb11), and its rung is tried again on its proposal
+            second = rig.engine.decide(first.proposal_id)
+        rig.engine.execute(second)
     finally:
         sender.close()
     checks = granter.actions().count("check_isolation")
