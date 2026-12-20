@@ -145,11 +145,19 @@ def test_the_codes_of_a_release_are_of_its_steps_and_parts() -> None:
         "suspension",
         "pin",
     }
-    for code, found in release.CODES.items():
-        assert len(code) <= 64
-        assert found.done is not code.endswith(("_failed", "_unverified", "_unknown")) or (
-            code == "resume_unverified"  # exit 0: done, and nobody saw it run yet
-        )
+    assert all(len(code) <= 64 for code in release.CODES)
+    pins = ("release_failed", "release_unverified", "release_prior_unknown")
+    assert {code for code, found in release.CODES.items() if not found.done} == {
+        "resume_not_done",
+        "resume_stopper_live",
+        "resume_refused",
+        "release_cont_budget_exhausted",
+        "isolation_policy_differs",
+        "isolation_policy_release_failed",
+        "isolation_policy_release_unverified",
+        "quarantine_label_release_failed",
+        *(f"{pin}_{code}" for pin in ("deployment", "hpa") for code in pins),
+    }
 
 
 def test_the_steps_are_read_in_the_order_of_the_release() -> None:
@@ -717,3 +725,52 @@ def test_the_releaser_says_whether_its_order_may_have_arrived(
 def test_the_releaser_needs_a_plain_url() -> None:
     with pytest.raises(ValueError, match="url"):
         RemoteReleaser("https://actuator")
+
+
+# --- what fails on the way ------------------------------------------------------------------------
+
+
+def test_a_malformed_order_of_a_release_is_not_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    held = Held()
+
+    def refuse(*args: object, **kwargs: object) -> Any:
+        raise ValueError("malformed order")
+
+    monkeypatch.setattr(release_turn, "OrderRelease", refuse)
+    assert held.release().detail == "order_unsignable"
+    assert held.releaser.orders == []
+
+
+def test_a_checker_that_fails_after_a_release_says_nothing() -> None:
+    held = Held()
+    held.release()
+
+    def fail(*args: object) -> Any:
+        raise RuntimeError("secret")
+
+    held.checker.look = fail
+    held.engine.recheck()
+    assert held.written("release_rechecked") == []
+    assert held.engine.watching
+
+
+def test_a_look_that_a_new_action_overtook_is_dropped() -> None:
+    held = Held()
+    held.release()
+    look = held.checker.look
+
+    def overtaken(*args: Any) -> Any:
+        held.engine._after = None
+        return look(*args)
+
+    held.checker.now = dataclasses.replace(GONE, reading=dataclasses.replace(READING))
+    held.checker.look = overtaken
+    held.engine.recheck()
+    assert held.written("release_rechecked") == []
+
+
+def test_a_release_with_nothing_verified_has_nothing_to_disarm() -> None:
+    held = Held()
+    held.engine._watch = None
+    assert held.release().complete
+    assert held.engine._watch is None

@@ -16,7 +16,8 @@ again (``look``: one reading, judged now) and this module says what has to be wr
   verify (``doubts``) reaches the session all the same: it cannot close as contained on it.
 
 A suspension that was lost is never held again by a later look: its baseline is gone. Only another
-action that is verified is. The parts are cited by the decision that verified each."""
+action that is verified is. What a signed release undid (``released``) is not watched any more, and
+neither its loss nor its return is news; what a partial one left in place still is. The parts are cited by the decision that verified each."""
 
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ from bladerunner.policy.containment import GONE, OPEN
 ISOLATION: Final = "isolation"
 SUSPENSION: Final = "suspension"
 PIN: Final = "pin"
+RELEASED: Final = "released"  # of the isolation, once a person released it
 PIN_REVERTED: Final = "pin_reverted"
 PINNED_OBJECT_GONE: Final = "pinned_object_gone"
 MAX_CHANGES: Final = 200
@@ -96,6 +98,7 @@ class Watch:
         self, cited: Cited, check: ContainmentCheck, notes: Sequence[str], suspended: bool
     ) -> None:
         self.isolation = cited
+        self.isolated = True  # until a release undid the isolation
         self.suspension: Cited | None = cited if suspended else None
         self.baseline: Baseline | None = check.baseline if suspended else None
         self.pins: dict[str, Cited] = dict.fromkeys(pins_of(notes), cited)
@@ -117,10 +120,24 @@ class Watch:
         self.pins = {**earlier.pins, **self.pins}
         self._changes = earlier._changes
 
+    def released(self, lifted: frozenset[str], pins: Sequence[str]) -> None:
+        """Stop watching the parts that a release undid, or may have: ``lifted``, and ``pins``."""
+        if ISOLATION in lifted:
+            self.isolated = False
+        if SUSPENSION in lifted:
+            self.suspension = self.baseline = None
+            self._said = replace(self._said, suspension=None)
+        self.pins = {name: cited for name, cited in self.pins.items() if name not in pins}
+
+    @property
+    def anything(self) -> bool:
+        """Whether something is left to watch."""
+        return self.isolated or self.suspension is not None or bool(self.pins)
+
     def losses(self, check: ContainmentCheck) -> list[Loss]:
         """What ``check`` shows lost that was not written yet."""
         found = []
-        if check.isolation.state == NOT_HELD:
+        if self.isolated and check.isolation.state == NOT_HELD:
             found.append(Loss(ISOLATION, check.isolation.code, self.isolation))
         suspension = check.suspension
         if self.suspension is not None and suspension is not None and suspension.state == NOT_HELD:
@@ -145,7 +162,7 @@ class Watch:
 
     def doubts(self, check: ContainmentCheck) -> frozenset[str]:
         """The parts watched that ``check`` could not verify."""
-        parts = {ISOLATION: check.isolation}
+        parts = {ISOLATION: check.isolation} if self.isolated else {}
         if self.suspension is not None and check.suspension is not None:
             parts[SUSPENSION] = check.suspension
         return frozenset(part for part, answer in parts.items() if answer.state == UNVERIFIED)
@@ -160,9 +177,9 @@ class Watch:
             self._written = {cause for cause in self._written if cause[0] != ISOLATION}
         now, told = _said(check, self.suspension is not None), {loss.part for loss in losses}
         return (
-            (now.isolation != self._said.isolation and ISOLATION not in told)
+            (self.isolated and now.isolation != self._said.isolation and ISOLATION not in told)
             or (now.suspension != self._said.suspension and SUSPENSION not in told)
-            or (now.facts != self._said.facts and not losses)
+            or (self.isolated and now.facts != self._said.facts and not losses)
         )
 
     @property
