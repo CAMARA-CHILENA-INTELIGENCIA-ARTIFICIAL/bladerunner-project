@@ -867,14 +867,19 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   normal or init container with its name and image. It looks again once the sensor is attached, and
   an image changed meanwhile is refused. That refusal comes after the patch, and an ephemeral
   container is never removed: **the sensor stays in the pod**, for 4 hours at most, and is never read. The
-  suspect chooses it: an agent that sees the sensor appear and ends its process for more than 30 s
-  (one that keeps ending is enough) makes the open fail, and if its pod shares its process namespace
+  open ends so when the image or the identity changed under the patch, or when the kubelet stops saying
+  who runs for the 30 s of the attach. On the kind cluster's kubelet (v1.37) a suspect cannot cause the
+  second by ending its process when it sees the sensor: who ran is still said. If the pod shares its
+  process namespace
   the sensor lives on and the pod takes no other hunt until it ends (`sensor_running`). The evidence
   and the answer say it (`sensor_left_attached`), never as a hunt that attached nothing;
-  `docs/operators.md` says what to do. At a hand-over the same exit costs only the time it lasts, up
+  `docs/operators.md` says what to do. At a hand-over a target that ends costs only the time it lasts, up
   to 6 minutes: the sensor already there is confirmed and read, with no other patch. It is recognized by all that was
   sent (image by digest, target, no command), not by its name: another container in its place is
-  `attach_failed`. **What is left
+  `attach_failed`. A mutating webhook that changes ephemeral containers (one more variable, say) makes
+  our own sensor look like another when the patch's answer was also lost: the code is then
+  `attach_failed`, which fails closed but does not say that the sensor may be in the pod. Look for a
+  `br-sensor-*` in it before another hunt. **What is left
   of the identity:** whoever can edit the pod can change a
   container's image **later**, in the same pod; the uid and gid stay (the spec fixes them), but the new
   image's `/etc/group` can add group 61000. Nobody looks again then. The group alone names no

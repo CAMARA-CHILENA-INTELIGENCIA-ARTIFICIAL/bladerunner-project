@@ -59,8 +59,8 @@ its first container as the target of ``targetContainerName``, and sends the patc
 observe Role is created by the granter from the engine's sender thread, so a refusal (403) is
 tried again every ``ATTACH_RETRY_S`` for ``ATTACH_WAIT_S`` at most; every other failure is a
 fixed code (``AttachRefused``). A patch whose answer was lost (a transport or server error) may
-have been applied: the pod is read again, and a sensor of that name on it is attached; one the pod
-cannot be read to confirm is ``attach_unconfirmed``. ``sensor_terminated`` reads the sensor's own
+have been applied: the pod is read again, and the container that was sent, whole and not only its
+name, is attached (another of that name is ``attach_failed``); one the pod cannot be read to confirm is ``attach_unconfirmed``. ``sensor_terminated`` reads the sensor's own
 state from the pod's ``ephemeralContainerStatuses``.
 """
 
