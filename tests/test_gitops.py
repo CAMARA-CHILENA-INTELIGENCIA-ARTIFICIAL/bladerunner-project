@@ -28,7 +28,7 @@ from bladerunner.policy.watch import Cited, Watch
 from tests import test_k8s_granter_contain as chain
 from tests.release_bench import PINNED, Contained, done
 from tests.test_hunt_release import released as start_release
-from tests.test_k8s_contain import DEPLOY, DEPLOY_PATH, HPA, HPA_PATH, SESSION
+from tests.test_k8s_contain import DEPLOY, DEPLOY_PATH, FULL, HPA, HPA_PATH, SESSION
 from tests.test_k8s_release import PRIORS, Cluster
 from tests.test_k8s_release import released as run_release
 from tests.test_k8s_rung_pins import (
@@ -250,6 +250,21 @@ def test_one_that_somebody_changed_or_removed_is_left(value: str | None, code: s
         assert spy.metadata(path).get("annotations", {}).get(RECONCILE) == value
 
 
+DECLARED = dataclasses.replace(FULL, gitops=BOTH)
+
+
+def test_a_doubt_does_not_hold_an_object_the_grant_did_not_declare() -> None:
+    """N-3: no suspension of the session could have written there: it is the owner's."""
+    spy = _flux_cluster()
+    what = OrderRelease(True, *PRIORS, gitops_uncertain=BOTH)
+    declared = dataclasses.replace(FULL, gitops=("deployment",))
+    outcome = run_release(spy, what, scope=declared)
+    assert "deployment_gitops_release_prior_unknown" in outcome.notes
+    assert not any(note.startswith("hpa_gitops") for note in outcome.notes)
+    outcome = run_release(_flux_cluster(), what, scope=FULL)
+    assert outcome.ok and "gitops_not_needed" in outcome.notes, outcome
+
+
 @pytest.mark.parametrize("labels", [LABELS, {f"{FLUX}/name": "app"}, {}])
 @pytest.mark.parametrize("pins_undone", [False, True])
 @pytest.mark.parametrize(
@@ -272,7 +287,7 @@ def test_one_that_may_be_ours_is_not_guessed_and_the_pins_wait(
         spy.spec(HPA_PATH).pop("behavior")
         for path in OBJECTS.values():
             spy.metadata(path)["annotations"].pop(KEY)
-    outcome = run_release(spy, what)
+    outcome = run_release(spy, what, scope=DECLARED)
     assert (outcome.ok, outcome.detail) == (False, "partial_release_not_complete")
     assert "gitops_release_prior_unknown" in outcome.notes
     assert "deployment_gitops_release_prior_unknown" in outcome.notes
