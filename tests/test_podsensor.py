@@ -739,15 +739,39 @@ def test_the_large_argv_sleepers_do_not_hide_a_short_lived_marker(tmp_path: Path
     assert ["marker-tuned-0", "-c", "import time; time.sleep(5)"] in argvs
 
 
+def _growth(unit: str) -> float:
+    """How much more CPU an argv of items made of ``unit`` takes with items four times as long: 4
+    if it is linear, 16 if it is quadratic. The process's CPU time, the least of several, so that
+    what else the machine does is not measured."""
+    import time
+
+    def least(chars: int) -> float:
+        item = (unit * (chars // len(unit) + 1))[:chars].encode()
+        raw = b"\0".join([item] * 16) + b"\0"
+        times = 1
+        while True:  # enough work for a clock that moves by 16 ms
+            started = time.process_time()
+            for _ in range(times):
+                sensor._bounded_argv(raw)
+            took = time.process_time() - started
+            if took >= 0.15:
+                break
+            times *= 2
+        found = [took]
+        for _ in range(3):
+            started = time.process_time()
+            for _ in range(times):
+                sensor._bounded_argv(raw)
+            found.append(time.process_time() - started)
+        return min(found) / times
+
+    return least(sensor.MAX_ARG_CHARS) / least(sensor.MAX_ARG_CHARS // 4)
+
+
 def test_redacting_a_long_argv_item_takes_linear_time() -> None:
     """The URL-password shape was tried at every position of an item and scanned to its end
     from each one: 4 KB items cost about 13 ms each, 1.6 s for one sleeper's argv."""
-    import time
-
-    raw = b"\0".join(_stretch_argv()) + b"\0"
-    started = time.perf_counter()
-    sensor._bounded_argv(raw)
-    assert time.perf_counter() - started < 0.5
+    assert _growth("q") < 6
 
 
 @pytest.mark.parametrize(
@@ -756,12 +780,7 @@ def test_redacting_a_long_argv_item_takes_linear_time() -> None:
 def test_no_item_shape_makes_the_redaction_slow(unit: str) -> None:
     """A 4 KB item made of one pattern's prefix again and again stays linear for every shape
     (V6: an unbounded ``x-...-key`` header name was quadratic, about 0.13 s an item)."""
-    import time
-
-    item = (unit * (sensor.MAX_ARG_CHARS // len(unit) + 1))[: sensor.MAX_ARG_CHARS]
-    started = time.perf_counter()
-    sensor._bounded_argv(b"\0".join([item.encode()] * 16) + b"\0")
-    assert time.perf_counter() - started < 0.5
+    assert _growth(unit) < 6
 
 
 def test_a_reused_pid_with_the_same_argv_is_reported_again(tmp_path: Path) -> None:
@@ -1865,7 +1884,11 @@ def test_who_waited_longest_is_said_first_when_many_come_back(tmp_path: Path) ->
     assert first == 0 and 1000 <= again < 1004
 
 
-def test_the_memory_of_the_connections_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("whole", [True, False])
+def test_the_memory_of_the_connections_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, whole: bool
+) -> None:
+    """Also when no scan could read all the sockets, so that none is ever taken as closed."""
     monkeypatch.setattr(sensor, "MAX_SEEN", 50)
     nets = sensor._Nets()
     for scan in range(100):
@@ -1877,7 +1900,7 @@ def test_the_memory_of_the_connections_is_bounded(monkeypatch: pytest.MonkeyPatc
             )
             for n in range(90)
         ]
-        nets.scan(sockets, True, now)
+        nets.scan(sockets, whole, now)
         assert len(nets._said) <= 50 and len(nets._open) <= 50 and len(nets._again) <= 50
         assert len(nets._new) <= len(sockets)
     assert nets.forgot
@@ -1888,6 +1911,24 @@ def test_a_socket_first_seen_in_a_partial_reading_is_one_connection() -> None:
     assert len(nets.scan([_socket(1, 1)], True, 0.0).say) == 1
     said = [nets.scan([_socket(1, 1), _socket(1, 2)], False, at).say for at in range(2, 400, 2)]
     assert sum(map(len, said)) == 1  # the second socket is one more use, once
+
+
+def test_a_use_that_waits_for_its_turn_outlives_a_partial_reading() -> None:
+    """K-m1: what was not listed then may be open, and it is not a new use when it is listed again."""
+    for partial in ([], [_socket(2, 1)]):
+        nets = sensor._Nets()
+        nets.scan([_socket(1, 1)], True, 0.0)
+        nets.scan([], True, 2.0)
+        nets.scan([_socket(1, 2)], True, 4.0)  # used again, and it waits for a minute
+        assert _socket(1, 1)[1] not in nets.scan(partial, False, 6.0).say
+        said = [nets.scan([_socket(1, 2)], True, at).say for at in range(8, 200, 2)]
+        assert sum(map(len, said)) == 1
+    nets = sensor._Nets()
+    nets.scan([_socket(1, 1)], True, 0.0)
+    nets.scan([_socket(1, 2)], True, 2.0)
+    assert nets.scan([], False, 100.0).say == []  # nothing is said of what is not listed
+    nets.scan([], True, 102.0)
+    assert nets._again == set()  # a whole reading says that it closed
 
 
 def test_noise_that_puts_off_a_use_is_always_declared() -> None:

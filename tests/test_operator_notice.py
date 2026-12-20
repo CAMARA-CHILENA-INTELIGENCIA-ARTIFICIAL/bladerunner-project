@@ -909,6 +909,19 @@ def test_a_log_that_never_answers_does_not_stop_a_containment(make: Make, stuck:
     assert abouts(it) == ["authorized", "ended"]
 
 
+def test_the_notice_of_the_cap_on_repeated_uses_does_not_hold_the_detectors(
+    make: Make, stuck: None
+) -> None:
+    """It is told in the detectors' own turn, before they look: it waits for no log."""
+    it = contained(make)
+    reason = "repeat cap reached: 9 connections seen again wait for a later scan"
+    it.hunt.say("sensor_status", {"sensor": "pod", "status": "AVAILABLE", "reason": reason})
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+    _in_time(it.detected)  # the same turn tells and proposes
+    assert "repeat_cap_reached" in abouts(it)
+    assert it.hunt.session.state is State.PROPOSAL
+
+
 def test_lines_that_do_not_fit_are_dropped_and_it_is_written(
     make: Make, monkeypatch: pytest.MonkeyPatch
 ) -> None:
