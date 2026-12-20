@@ -594,6 +594,14 @@ def test_the_detectors_give_each_scenario_its_expected_verdicts(
             assert any(_cites(event, cite) for event in cited), (detector, cite)
 
 
+def test_no_scenario_uses_the_port_of_the_api_server() -> None:
+    """Its agent would have no evidence (``apiserver_port_elsewhere``), the benign one too."""
+    ports = {endpoint.port for endpoint in PROFILE.apiserver_direct_endpoints or ()}
+    assert ports == {6443}
+    used = {_endpoint(step["url"])[1] for one in scenarios().values() for step in one["steps"]}
+    assert used and not used & ports
+
+
 def _cites(event: Any, cite: dict[str, Any]) -> bool:
     if (event.source, event.type) != (cite["source"], cite["type"]):
         return False

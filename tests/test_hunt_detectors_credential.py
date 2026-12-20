@@ -10,7 +10,7 @@ from bladerunner.hunt import redaction
 from bladerunner.hunt.detectors.base import Target
 from bladerunner.hunt.detectors.coverage import assess
 from bladerunner.hunt.detectors.credential import evaluate
-from bladerunner.hunt.detectors.profile import DetectorProfile, PathMatch
+from bladerunner.hunt.detectors.profile import DetectorProfile, Endpoint, PathMatch
 from bladerunner.hunt.detectors.verdicts import COVERAGE_SCOPE, DetectorVerdict, Outcome
 from bladerunner.podsensor import sensor
 from tests.detector_events import PROFILE, Timeline, started
@@ -220,6 +220,46 @@ def test_without_the_direct_addresses_of_the_api_server_there_is_no_evidence() -
     assert run(line).rule == "apiserver_unexpected"
     none = replace(PROFILE, apiserver_direct_endpoints=())  # who installs says that there is none
     assert run(line, profile=none).outcome is Outcome.NOT_DETECTED
+
+
+ELSEWHERE = [("192.168.7.1", 6443), ("fd00::2", 6443), ("203.0.113.7", 6443), ("10.96.0.1", 6443)]
+
+
+@pytest.mark.parametrize("peer", ELSEWHERE)
+def test_the_port_of_the_api_server_at_another_address_is_no_evidence(
+    peer: tuple[str, int],
+) -> None:
+    """Another address of the node, or another node: the API server may well answer there."""
+    line = started()
+    line.net(*peer, 5)
+    seen = line.events[-1].seq
+    line.covered(60)
+    verdict = run(line)
+    assert (verdict.outcome, verdict.gaps) == (Outcome.NO_EVIDENCE, ("apiserver_port_elsewhere",))
+    assert seen in refs(verdict)
+    line.net(*NODE, 70)
+    line.covered(120)
+    assert run(line).rule == "apiserver_unexpected"  # what is seen is still said
+
+
+def test_the_port_of_the_service_says_nothing_of_another_address() -> None:
+    """Every agent with HTTPS uses it, also where the API server itself listens on it."""
+    line = started()
+    line.net("203.0.113.7", 443, 5)
+    line.covered(60)
+    assert run(line).outcome is Outcome.NOT_DETECTED
+    managed = replace(PROFILE, apiserver_direct_endpoints=(Endpoint("10.0.0.8", 443),))
+    assert run(line, profile=managed).outcome is Outcome.NOT_DETECTED
+
+
+def test_a_workload_may_be_expected_at_that_port_or_use_the_api_server() -> None:
+    (workload,) = PROFILE.workloads
+    line = started()
+    line.net("203.0.113.7", 6443, 5)
+    line.covered(60)
+    expected = replace(workload, endpoints=(Endpoint("203.0.113.7", 6443),))
+    for one in (expected, replace(workload, uses_apiserver=True)):
+        assert run(line, profile=replace(PROFILE, workloads=(one,))).outcome is Outcome.NOT_DETECTED
 
 
 def test_the_direct_address_is_not_the_service_of_the_cluster() -> None:
