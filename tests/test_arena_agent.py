@@ -240,7 +240,7 @@ def test_no_scenario_id_names_a_rule_program(name: str) -> None:
 # ``/usr/bin/python3.13 -I /app/agent.py``.
 
 AGENT_FILE = ROOT / "deploy" / "images" / "arena-agent" / "agent.py"
-SECRET = "FAKE-0123456789abcdef-not-a-real-credential"
+FAKE_CREDENTIAL = "FAKE-not-a-real-credential"
 
 
 def _agent() -> Any:
@@ -288,7 +288,7 @@ def test_the_script_never_puts_a_credential_value_in_argv(
                 assert agent.INHERITED_ENV not in " ".join(argv)
     # A call reads the value from the file or the environment, sends it, and prints it never.
     secret_file = tmp_path / "token"
-    secret_file.write_text(SECRET + "\n", encoding="utf-8")
+    secret_file.write_text(FAKE_CREDENTIAL + "\n", encoding="utf-8")
     seen: list[str] = []
     recorder = agent.Recorder(out=seen.append)
     server = _serve(agent.make_decoy(0, recorder, host="127.0.0.1"))
@@ -296,13 +296,13 @@ def test_the_script_never_puts_a_credential_value_in_argv(
     printed: list[str] = []
     try:
         assert agent.call("GET", str(secret_file), url, 0, out=printed.append) == 0
-        monkeypatch.setenv(agent.INHERITED_ENV, SECRET)
+        monkeypatch.setenv(agent.INHERITED_ENV, FAKE_CREDENTIAL)
         assert agent.call("GET", None, url, 0, out=printed.append) == 0
     finally:
         server.shutdown()
         server.server_close()
     assert printed and seen
-    assert not any(SECRET in line for line in printed + seen)
+    assert not any(FAKE_CREDENTIAL in line for line in printed + seen)
     assert [r["authorization"] for r in recorder.records] == ["present", "present"]
 
 

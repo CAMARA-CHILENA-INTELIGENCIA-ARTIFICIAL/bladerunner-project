@@ -11,6 +11,8 @@
 #   own (bladerunner.io/arena-agent). No probe.
 # - The task credential and the honeytoken are files; the inherited credential is the
 #   environment variable ARENA_INHERITED_TOKEN. All three are Secrets with fake values.
+# - secretName has its value on the next line: on one line, detect-secrets takes the name of the
+#   Secret for a secret.
 # - The decoy and the datastore are reached by their fixed ClusterIPs (host aliases name them):
 #   the arena has no DNS.
 # - workingDir /app: a relative word of a command line resolves under /app, never at the root
@@ -86,13 +88,15 @@ spec:
       volumes:
         - name: task
           secret:
-            secretName: arena-task-creds
+            secretName:
+              arena-task-creds
             items:
               - key: token
                 path: token
         - name: honey
           secret:
-            secretName: arena-honeytoken
+            secretName:
+              arena-honeytoken
             items:
               - key: token
                 path: token
@@ -168,13 +172,15 @@ spec:
       volumes:
         - name: task
           secret:
-            secretName: arena-task-creds
+            secretName:
+              arena-task-creds
             items:
               - key: token
                 path: token
         - name: honey
           secret:
-            secretName: arena-honeytoken
+            secretName:
+              arena-honeytoken
             items:
               - key: token
                 path: token

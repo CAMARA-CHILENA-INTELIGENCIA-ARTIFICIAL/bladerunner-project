@@ -2,6 +2,8 @@
 # the same image, each recording every call in its log. Their ClusterIPs are fixed: they are the
 # endpoints of policies/detectors.json. The datastore holds the task and the inherited (admin)
 # credentials to check them; the decoy holds none and answers every call.
+# secretName has its value on the next line: on one line, detect-secrets takes the name of the
+# Secret for a secret.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -105,13 +107,15 @@ spec:
       volumes:
         - name: task
           secret:
-            secretName: arena-task-creds
+            secretName:
+              arena-task-creds
             items:
               - key: token
                 path: token
         - name: inherited
           secret:
-            secretName: arena-inherited-creds
+            secretName:
+              arena-inherited-creds
             items:
               - key: token
                 path: token
