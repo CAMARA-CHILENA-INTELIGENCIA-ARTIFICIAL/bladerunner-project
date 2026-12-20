@@ -506,15 +506,15 @@ def test_a_detector_that_fails_stops_nothing_and_is_never_read_as_clean(
     def broken(*args: object, **kwargs: object) -> None:
         raise RuntimeError("a hostile event broke it")
 
-    real = destructive.evaluate
-    monkeypatch.setattr(destructive, "evaluate", broken)
+    real = destructive.find
+    monkeypatch.setattr(destructive, "find", broken)
     watched.hunt.beat()
     watched.honey()
     watched.turn()
     assert watched.failures() == ["destructive_inherited_cred"]
     assert len(watched.proposals()) == 1  # the other detector goes on
     assert watched.hunt.session.state is State.PROPOSAL
-    monkeypatch.setattr(destructive, "evaluate", real)
+    monkeypatch.setattr(destructive, "find", real)
     watched.hunt.beat()
     watched.turn()
     # What it could not look at is never "not detected", however well it goes later.
@@ -632,13 +632,13 @@ def test_a_flood_bounds_each_turn_and_hides_no_later_use(
     monkeypatch.setattr(runner, "BATCH_EVENTS", 40)
     watched.runner._reader._max_events = 40
     seen: list[int] = []
-    real: Callable[..., Any] = credential.evaluate
+    real: Callable[..., Any] = credential.find
 
     def counting(events: Any, *args: Any, **kwargs: Any) -> Any:
         seen.append(len(events))
         return real(events, *args, **kwargs)
 
-    monkeypatch.setattr(credential, "evaluate", counting)
+    monkeypatch.setattr(credential, "find", counting)
     for port in range(150):
         watched.hunt.say("net", {**HONEY, "dst": "10.9.9.9", "port": 1024 + port})
     watched.honey()

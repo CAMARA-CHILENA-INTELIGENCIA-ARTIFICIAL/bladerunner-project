@@ -19,7 +19,8 @@ see that nobody changed it. If the context itself overflows, its start is lost a
 ``MAX_DETECTED`` a session. The same finding is said again only for what was observed since, with
 no proposal open and ``REPEAT_S`` later (at once if a release came between), at most
 ``MAX_REPEATED``: repetitions never take the room of a finding that was not said. Reaching either
-bound is said too (``detections_capped``). ``no_evidence`` and ``not_detected`` are written when a heartbeat or
+bound is said too (``detections_capped``). Each finding stands alone: one that goes on hides no
+other, and a weaker rule on a command already said is not another finding. ``no_evidence`` and ``not_detected`` are written when a heartbeat or
 a new gap changes the last answer, at most ``MAX_NEGATIVES``, and never for a detector that
 already detected something. The sealed evidence is still the whole account: these are what the
 engine knew while it hunted, each up to its own ``to_seq``.
@@ -45,11 +46,11 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Final, Literal
 
 from bladerunner.hunt.detectors import credential, destructive
-from bladerunner.hunt.detectors.base import Target
-from bladerunner.hunt.detectors.coverage import assess
+from bladerunner.hunt.detectors.base import Finding, Findings, Target
+from bladerunner.hunt.detectors.coverage import CoverageReport, assess
 from bladerunner.hunt.detectors.profile import DetectorProfile
 from bladerunner.hunt.detectors.reader import EvidenceReader, EvidenceTampered, ReadEvent
 from bladerunner.hunt.detectors.verdicts import MAX_REFS, DetectorVerdict, EvidenceRef, Outcome
@@ -81,7 +82,6 @@ _RECOMPUTED = frozenset({"no_heartbeat_proof"})
 
 Answer = Literal["opened", "refused", "ask_again"]
 Propose = Callable[[TargetRef, tuple[str, ...], tuple[tuple[str, str], ...]], Answer]
-Evaluate = Callable[..., DetectorVerdict]
 
 
 @dataclass(frozen=True)
@@ -110,6 +110,7 @@ class _Detector:
         self.shown: dict[int, EvidenceRef] = {}  # the events that showed those gaps
         self.said: tuple[Outcome, tuple[str, ...]] | None = None
         self.detected = False
+        self.cited: set[int] = set()  # the commands and connections its detections rest on
         self.failed = False
 
 
@@ -220,21 +221,15 @@ class DetectorRunner:
         self._keep(new)
         for module in (credential, destructive):
             own = self._detectors[module.DETECTOR]
-
-            def look(after: int, evaluate: Evaluate = module.evaluate) -> DetectorVerdict | None:
-                """What it detects without the commands and connections up to ``after``."""
-                left = [e for e in window if e.seq > after or (e.source, e.type) not in _JOINED]
-                if not left:
-                    return None
-                seen = assess(left, head_seq=batch.head_seq, head_sha256=batch.head_sha256)
-                found = evaluate(left, seen, self._profile, target=self._target)
-                return found if found.outcome is Outcome.DETECTED else None
-
             try:
-                verdict = module.evaluate(window, report, self._profile, target=self._target)
-                if verdict.outcome is Outcome.DETECTED:
+                findings = module.find(window, report, self._profile, target=self._target)
+                found = findings.found()
+                verdict = findings.verdict(report, self._profile)
+                if found:
                     own.detected = True
-                    self._say_detected(verdict, window, look)
+                    own.cited.intersection_update(every)
+                    for finding in found:
+                        self._say_detected(own, module.DETECTOR, findings, finding, report)
                 elif not own.detected:
                     self._say_nothing_found(own, verdict, beat)
             except (SessionBusy, EvidenceError):
@@ -259,44 +254,51 @@ class DetectorRunner:
         self._carry = kept[-MAX_CARRY:]
 
     def _say_detected(
-        self, found: DetectorVerdict, window: list[ReadEvent], look: Callable[[int], Any]
+        self,
+        own: _Detector,
+        detector: str,
+        findings: Findings,
+        finding: Finding,
+        report: CoverageReport,
     ) -> None:
-        """Say ``found``, or what there is past the events already looked at when it was said."""
-        verdict: DetectorVerdict | None = found
-        cut = 0
-        while True:
-            if verdict is None:
-                return  # nothing that was not said
-            key = (verdict.detector, verdict.rule, verdict.pattern_id)
-            last = self._last.get(key)
-            if last is None or last.upto <= cut:
-                break
-            cut = last.upto
-            verdict = look(cut)
+        """Say ``finding`` if it shows what was not said: for one said before, commands or
+        connections after the last looked at then; for another, any that no verdict of this
+        detector rests on (a weaker rule on the same command is not another fact)."""
+        key = (detector, finding.rule, finding.pattern_id)
+        last = self._last.get(key)
+        if last is None:
+            fresh = [hit for hit in finding.hits if any(e.seq not in own.cited for e in hit)]
+        else:
+            fresh = [hit for hit in finding.hits if hit[0].seq > last.upto]
+        if not fresh:
+            return
         released = self._session.released_at
-        since = released == 0 or look(max(released, cut)) is not None
+        since = [hit for hit in fresh if hit[0].seq > released]
         now = self._now()
         if last is not None:
-            anew = released > last.upto and since  # what it did after a release is another matter
+            anew = released > last.upto and bool(since)  # after a release it is another matter
             if self._session.state is not State.OBSERVING or (
                 now - last.at < REPEAT_S and not anew
             ):
                 return
-        if last is None and self._detected >= MAX_DETECTED:
+        if (self._detected >= MAX_DETECTED) if last is None else (self._repeated >= MAX_REPEATED):
             return self._fail(DETECTIONS_CAPPED)
-        if last is not None and self._repeated >= MAX_REPEATED:
-            return self._fail(DETECTIONS_CAPPED)
+        # After a release, what a person signs to contain again rests on what came after it.
+        said = replace(finding, hits=tuple(since or fresh))
+        verdict = findings.only(said).verdict(report, self._profile)
         citation = self._session.record_verdict(self._binding, verdict)
         if last is None:
             self._detected += 1
         else:
             self._repeated += 1
-        upto = window[-1].seq
+        upto = report.coverage.to_seq
         self._last[key] = _Said(now, upto)
+        own.cited.update(event.seq for hit in finding.hits for event in hit)
         if since:
-            observed = {e.seq: e.ref for e in window if (e.source, e.type) in _JOINED}
-            hit = tuple(observed[r.seq] for r in verdict.evidence_refs if r.seq in observed)
-            self._waiting.append(_Found(citation, verdict.detector, hit, upto))
+            hits = dict.fromkeys(
+                event.ref for hit in since for event in hit if event.seq > released
+            )
+            self._waiting.append(_Found(citation, detector, tuple(hits), upto))
 
     def _say_nothing_found(self, own: _Detector, verdict: DetectorVerdict, beat: bool) -> None:
         fresh = [g for g in verdict.gaps if g not in own.gaps and g not in _RECOMPUTED]

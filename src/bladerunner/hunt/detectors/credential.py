@@ -67,6 +67,17 @@ def evaluate(
     target: Target | None,
 ) -> DetectorVerdict:
     """The verdict of detector 1 on ``events``, the window ``coverage`` assessed."""
+    return find(events, coverage, profile, target=target).verdict(coverage, profile)
+
+
+def find(
+    events: Iterable[ReadEvent],
+    coverage: CoverageReport,
+    profile: DetectorProfile,
+    *,
+    target: Target | None,
+) -> Findings:
+    """All that detector 1 saw in that window, of which its verdict says the strongest."""
     ordered = in_window(events, coverage)
     workload, missing = select_workload(profile, target)
     findings = Findings(DETECTOR, VERSION, RULES)
@@ -79,7 +90,7 @@ def evaluate(
             _net(event, profile, workload, findings)
         elif event.type == "exec":
             _exec(event, profile, workload, findings)
-    return findings.verdict(coverage, profile)
+    return findings
 
 
 def connection(event: ReadEvent) -> tuple[str | None, object] | None:

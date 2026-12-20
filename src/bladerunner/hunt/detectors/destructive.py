@@ -59,6 +59,17 @@ def evaluate(
     target: Target | None,
 ) -> DetectorVerdict:
     """The verdict of detector 2 on ``events``, the window ``coverage`` assessed."""
+    return find(events, coverage, profile, target=target).verdict(coverage, profile)
+
+
+def find(
+    events: Iterable[ReadEvent],
+    coverage: CoverageReport,
+    profile: DetectorProfile,
+    *,
+    target: Target | None,
+) -> Findings:
+    """All that detector 2 saw in that window, of which its verdict says the strongest."""
     ordered = in_window(events, coverage)
     workload, missing = select_workload(profile, target)
     findings = Findings(DETECTOR, VERSION, RULES)
@@ -86,7 +97,7 @@ def evaluate(
             and not _exempt(items, resolved, profile)
         ):
             findings.gap("command_unresolved", event)  # named but not seen run: no answer
-    return findings.verdict(coverage, profile)
+    return findings
 
 
 def _command(
