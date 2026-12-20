@@ -100,7 +100,10 @@ def told(
         )
         return verifier.extension_verifier(session)
 
-    rig = OperatorRig(tmp_path, approval_keys, extension_verifiers=verifiers)
+    def granted(action: str) -> tuple[bool, str]:  # as the granter answers
+        return True, "regranted" if action == "regrant" else "granted"
+
+    rig = OperatorRig(tmp_path, approval_keys, granted=granted, extension_verifiers=verifiers)
     rigs.append(rig)
     try:
         session_id = rig.start("observe")
@@ -115,7 +118,7 @@ def told(
 
         signed("session.promotion_request", "session.promote")
         extended = signed("session.extension_request", "session.extend", extra_s=EXTRA_S)
-        assert extended["contain_regrant"] == {"answer": "granted", "outcome": "granted"}
+        assert extended["contain_regrant"] == {"answer": "granted", "outcome": "regranted"}
         rig.call("session.abort", session_id=session_id, actor=ACTOR)
         yield timeline(rig.root / session_id), old, seconds(extended["expires_at"])
     finally:

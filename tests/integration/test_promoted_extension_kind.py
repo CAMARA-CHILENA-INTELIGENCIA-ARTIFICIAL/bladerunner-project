@@ -101,7 +101,7 @@ def test_a_signed_extension_regrants_contain_through_the_deployed_engine(cluster
             argv = ("hunt", "extend", session_id, "--seconds", str(EXTRA_S), "--actor", ACTOR)
             extended = _signed_ctl(cluster, argv, argv)
             # The engine waited for the granter's answer, so the new Role is there already.
-            assert extended["contain_regrant"] == {"answer": "granted", "outcome": "granted"}
+            assert extended["contain_regrant"] == {"answer": "granted", "outcome": "regranted"}
             new = seconds(extended["expires_at"])
             assert new == old + EXTRA_S
             after = made()
