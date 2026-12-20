@@ -473,6 +473,37 @@ def test_the_runbook_prints_what_each_contain_grant_named_before_deleting_it(
     assert read < calls.index("delete role br-hs-0123456789abcdef-contain")
 
 
+def test_a_contain_grant_made_again_while_it_runs_is_named_too(tmp_path: Path) -> None:
+    """A process that still runs may ask for contain again, on another pod, after step 3 read the
+    Roles: each pass reads them before it deletes, so what the new one named is not lost."""
+    global FAKE_KUBECTL
+    again = FAKE_KUBECTL.replace(
+        '*"wait --for=delete"*) exit 1 ;;', '*"wait --for=delete"*) touch "$state/again"; exit 1 ;;'
+    ).replace(
+        '  *"get roles --all-namespaces"*"target-pod"*)\n',
+        '  *"get roles --all-namespaces"*"target-pod"*)\n'
+        '    [[ ! -e "$state/again" ]] || echo "agents br-hs-fedcba9876543210-contain pod=agent-9'
+        ' pod-uid=77 replicaset= deployment= hpa= isolation-policy="\n',
+    )
+    again = again.replace(
+        '    echo "agents bladerunner-granter"; exit 0 ;;',
+        '    [[ ! -e "$state/again" || -e "$state/again-gone" ]] ||'
+        ' echo "agents br-hs-fedcba9876543210-contain"\n'
+        '    echo "agents bladerunner-granter"; exit 0 ;;\n'
+        '  *"delete role br-hs-fedcba9876543210-contain"*) touch "$state/again-gone"; exit 0 ;;',
+    )
+    assert again.count("fedcba9876543210") == 3
+    saved, FAKE_KUBECTL = FAKE_KUBECTL, again
+    try:
+        done, calls = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    finally:
+        FAKE_KUBECTL = saved
+    assert "delete role br-hs-fedcba9876543210-contain" in calls
+    last = done.stdout[done.stdout.index("the contain grants deleted") :]
+    assert "contain grant br-hs-fedcba9876543210-contain in agents: pod=agent-9 pod-uid=77" in last
+    assert last.count("contain grant br-hs-0123456789abcdef-contain in agents") == 1
+
+
 def test_the_last_step_lists_the_containment_left_with_the_command_that_undoes_it(
     tmp_path: Path,
 ) -> None:
