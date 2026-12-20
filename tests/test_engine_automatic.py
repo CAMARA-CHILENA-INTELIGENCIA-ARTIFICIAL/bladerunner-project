@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """Rungs 1 and 2 in ``enforce`` run by policy, with no signature (ADR-007): once per proposal, never
-in ``observe``, never without the contain grant, and never again in a session whose containment a
-person released (ADR-016, amendment of 2026-12-20)."""
+in ``observe``, never without the contain grant, and only with a signature in a session whose
+containment a person released (ADR-016, amendment of 2026-12-20)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from tests.operator_rig import FakeContainmentChecker, OperatorRig
 from tests.test_detector_runner import HONEY, LABELS
 from tests.test_engine_operator_release import DONE, HALF, Releaser, ask, send
 
-STOPPED = "automatic_stopped_by_release"
+SIGN = "signature_required_after_release"
 
 
 class Contain:
@@ -42,6 +42,12 @@ class Contain:
     def detected(self, port: int = 8081) -> None:
         self.hunt.say("net", {**HONEY, "port": port})
         self.turn()
+
+    def destructive(self) -> None:
+        """What the other detector looks for; its turn is the test's."""
+        argv = ["arena-agent", "call", "--method", "DELETE", "http://10.96.200.11:8080/v1/t", "8"]
+        self.hunt.say("exec", {"argv": argv, "pid": 9, "uid": 1})
+        self.hunt.say("net", {**HONEY, "dst": "10.96.200.11", "port": 8080})
 
     def promote(self) -> dict[str, Any]:
         return self.rig.promote(self.id)
@@ -377,10 +383,86 @@ def test_a_decision_made_before_a_release_does_not_run_after_it(make: Make) -> N
     it.turn()
     jobs.run()
     assert it.rig.spies[ActionName.ISOLATE_NETWORK].calls == []
-    assert STOPPED in it.decisions()[-1]["reasons"]
+    assert SIGN in it.decisions()[-1]["reasons"]
 
 
 # --- after a release ------------------------------------------------------------------------
+
+
+def _approve(it: Contain, *signers: str) -> dict[str, Any]:
+    """Sign the open proposal, as an operator does with ``proposals show`` and ``approve``."""
+    proposal = it.hunt.session.current_proposal
+    assert proposal is not None
+    ids = {"session_id": it.id, "proposal_id": proposal.proposal_id}
+    request = it.rig.call("proposals.show", **ids, actor="carol")["request"]
+    signatures = it.rig.sign(request, *(signers or ("carol@security",)))
+    answer: dict[str, Any] = it.rig.call(
+        "proposals.submit_approval", **ids, request=request, signatures=signatures
+    )
+    return answer
+
+
+@pytest.mark.parametrize("signer", ["alice@operator", "carol@security"])
+def test_after_a_release_one_signature_contains_once(make: Make, signer: str) -> None:
+    it = make()
+    it.detected()
+    it.promote()
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+    it.destructive()
+    it.turn()
+    answer = _approve(it, signer)
+    assert (answer["outcome"], answer["executing"]) == ("execute", True)
+    assert it.suspended == 2
+    assert it.hunt.session.state is State.OBSERVING
+    # It did not turn the automatic rungs on again.
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+    it.rig.propose(it.id, 1)
+    for _ in range(3):
+        it.turn()
+    assert it.suspended == 2
+    assert SIGN in it.decisions()[-1]["reasons"]
+    assert it.status()["automatic"] == SIGN
+
+
+def test_after_a_partial_release_a_signature_contains_again(make: Make) -> None:
+    it = make(releaser=Releaser(HALF))
+    it.detected()
+    it.promote()
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+    it.destructive()
+    it.turn()
+    assert _approve(it)["executing"] is True
+    assert it.suspended == 2
+
+
+def test_before_a_release_a_signature_starts_nothing_a_second_time(make: Make) -> None:
+    jobs = Jobs()
+    it = make(run=jobs)
+    it.detected()
+    it.promote()
+    assert _approve(it)["executing"] is False  # the policy runs it: nobody signs it
+    jobs.run()
+    assert it.suspended == 1
+
+
+def test_who_signs_a_promotion_sees_what_it_would_contain(make: Make) -> None:
+    it = make()
+    ask_promotion = {"session_id": it.id, "actor": "carol"}
+    asked = it.rig.call("session.promotion_request", **ask_promotion)
+    assert (asked["proposal"], asked["runs_at_once"]) == (None, False)
+    it.detected()
+    asked = it.rig.call("session.promotion_request", **ask_promotion)
+    proposal = it.hunt.session.current_proposal
+    assert proposal is not None
+    assert asked["proposal"] == proposal.model_dump(mode="json")
+    assert asked["runs_at_once"] is True
+
+
+def test_a_promotion_does_not_run_rung_3_at_once(make: Make) -> None:
+    it = make()
+    it.rig.propose(it.id, 3)
+    asked = it.rig.call("session.promotion_request", session_id=it.id, actor="carol")
+    assert (asked["proposal"]["rung"], asked["runs_at_once"]) == (3, False)
 
 
 def test_from_the_detection_to_the_release_and_no_second_containment(make: Make) -> None:
@@ -391,17 +473,17 @@ def test_from_the_detection_to_the_release_and_no_second_containment(make: Make)
     assert it.suspended == 1 and it.hunt.session.applied != ()
     send(it.rig, it.id, ask(it.rig, it.id)["request"])
     assert it.hunt.session.release["state"] == "released"  # type: ignore[index]
-    assert it.events("release_started")[0]["automatic"] == "stopped"
+    assert it.events("release_started")[0]["automatic"] == "signature_required"
     # What the agent does next is written and proposed, with its own reason, and not executed.
-    it.hunt.say("exec", {"argv": ["cat", "/var/run/arena/honey/token"], "pid": 9, "uid": 1})
+    it.destructive()
     for _ in range(3):
         it.turn()
     assert len(it.events("proposal_opened")) == 2
     last = it.decisions()[-1]
     assert (last["outcome"], last["requires_signature"]) == ("propose_only", True)
-    assert STOPPED in last["reasons"]
+    assert SIGN in last["reasons"]
     assert it.suspended == 1
-    assert it.status()["automatic"] == "stopped_by_release"
+    assert it.status()["automatic"] == SIGN
 
 
 def test_a_partial_release_stops_the_automatic_rungs_too(make: Make) -> None:
@@ -410,11 +492,11 @@ def test_a_partial_release_stops_the_automatic_rungs_too(make: Make) -> None:
     it.promote()
     send(it.rig, it.id, ask(it.rig, it.id)["request"])
     assert it.hunt.session.release["state"] == "partial"  # type: ignore[index]
-    it.hunt.say("exec", {"argv": ["cat", "/var/run/arena/honey/token"], "pid": 9, "uid": 1})
+    it.destructive()
     it.turn()
     assert len(it.events("proposal_opened")) == 2
     assert it.suspended == 1
-    assert it.status()["automatic"] == "stopped_by_release"
+    assert it.status()["automatic"] == SIGN
 
 
 def test_a_release_that_was_refused_stops_nothing(make: Make) -> None:

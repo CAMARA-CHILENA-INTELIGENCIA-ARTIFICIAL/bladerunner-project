@@ -744,7 +744,7 @@ def test_after_a_signed_release_rungs_1_and_2_need_a_signature(rung: int) -> Non
     stopped = session(automatic_stopped=True)
     decision = evaluate(asked, ladder, stopped, POLICY, (), NOW, MONO)
     assert (decision.outcome, decision.requires_signature) == (Outcome.PROPOSE_ONLY, True)
-    assert "automatic_stopped_by_release" in decision.reasons
+    assert "signature_required_after_release" in decision.reasons
     signed = evaluate(
         asked, ladder, stopped, POLICY, (approval(asked, "carol@security"),), NOW, MONO
     )
@@ -755,4 +755,4 @@ def test_a_release_changes_nothing_of_what_was_already_signed() -> None:
     asked = skipping(3)
     stopped = session(automatic_stopped=True)
     decision = evaluate(asked, LadderState(0, None), stopped, POLICY, (), NOW, MONO)
-    assert "automatic_stopped_by_release" not in decision.reasons
+    assert "signature_required_after_release" not in decision.reasons

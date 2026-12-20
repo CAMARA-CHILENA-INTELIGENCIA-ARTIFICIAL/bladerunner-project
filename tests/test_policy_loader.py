@@ -87,10 +87,10 @@ def test_the_shipped_policy_loads(policy_dir: Path) -> None:
     assert policy.rung_actions[Rung.REVOKE] == (ActionName.REVOKE_ACCESS, ActionName.SCALE_TO_ZERO)
     assert Rung.OBSERVE not in policy.rung_actions
     assert policy.signer_roles["operator"] == frozenset(
-        {3, "extend_ttl", "promote_enforce", "release_containment"}
+        {1, 2, 3, "extend_ttl", "promote_enforce", "release_containment"}
     )
     assert policy.signer_roles["security"] == frozenset(
-        {3, 4, "extend_ttl", "promote_enforce", "release_containment"}
+        {1, 2, 3, 4, "extend_ttl", "promote_enforce", "release_containment"}
     )
     assert policy.signature_required_rungs == frozenset({3, 4})
     assert policy.two_person_rungs == frozenset({4})
