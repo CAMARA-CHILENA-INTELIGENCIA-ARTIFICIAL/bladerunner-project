@@ -1353,6 +1353,39 @@ def test_a_sensor_within_the_rate_loses_no_line() -> None:
     assert path.statuses == []
 
 
+def test_a_quiet_hour_does_not_save_up_a_longer_burst() -> None:
+    """Review RR2-4: the bucket is never over ``EVENT_BURST``."""
+    clock, spy = Clock(), Spy()
+    stream = SensorStream(SESSION, spy.record, spy.status, clock=clock)
+    assert stream.feed(_line(1)) == "recorded"
+    clock.now += 3600
+    done = [stream.feed(_line(n)) for n in range(2, sensor_stream.EVENT_BURST + 52)]
+    assert done == ["recorded"] * sensor_stream.EVENT_BURST + ["shed"] * 50
+
+
+def test_a_flood_whose_status_cannot_be_sent_costs_no_call_for_each_line() -> None:
+    """Review RR2-3: shedding is what keeps the heartbeats on time, so a line shed costs nothing:
+    the status that failed is sent again by ``check``, as any other."""
+    tried: list[str] = []
+    spy, fails = Spy(), True
+
+    def status(session_id: str, state: str, code: str) -> None:
+        tried.append(code)
+        if fails:
+            raise OSError("the engine socket is down")
+
+    stream = SensorStream(SESSION, spy.record, status, clock=Clock())
+    for n in range(1, sensor_stream.EVENT_BURST + 2001):
+        stream.feed(_line(n))
+    assert stream.counts["shed"] == 2000 and tried == ["events_shed"]
+    stream.check()
+    assert tried == ["events_shed"] * 2 and stream.pending() == [("DEGRADED", "events_shed")]
+    fails = False
+    stream.check()
+    stream.check()
+    assert tried == ["events_shed"] * 3 and stream.pending() == []
+
+
 def test_a_shed_line_is_taken_and_counted() -> None:
     """It leaves no gap, and a log read again from its start skips it."""
     spy = Spy()
