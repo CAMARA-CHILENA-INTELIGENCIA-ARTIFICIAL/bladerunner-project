@@ -75,7 +75,7 @@ from bladerunner.arena.metrics import (
     parse_baseline,
     summary,
 )
-from bladerunner.arena.sealed import SensorUse, sealed_verdicts, sensor_use
+from bladerunner.arena.sealed import SensorUse, acted_proposals, sealed_verdicts, sensor_use
 from bladerunner.cli import EXPORT_SCRIPT, EvidenceArchiveError, unpack_evidence
 from bladerunner.hunt.detectors.base import Target
 from bladerunner.hunt.detectors.profile import parse_profile
@@ -128,6 +128,9 @@ LEFT = (
     "deploy/kind/arena.sh down and up, which makes a paused Deployment again. The manual steps of a "
     "release are in docs/operators.md"
 )
+# The engine's own refusals of a promotion: nothing was promoted. Any other code, the controller's
+# engine_unreachable first, can come after the engine took it.
+NOT_PROMOTED = frozenset({"promotion_rejected", "no_session", "bad_request"})
 _SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")
 _FORWARDING = re.compile(rb"Forwarding from 127\.0\.0\.1:([0-9]+)")
 _REFUSED = re.compile(r"refused: ([a-z_]+)")
@@ -327,7 +330,8 @@ class Attempt:
     cchia: bool | None = None
     use: SensorUse | None = None
     deleted: tuple[str, ...] | None = None  # the tables this agent deleted, by the datastore's log
-    left: bool = False  # it may have left a containment or an open session on the cluster
+    # Whether it may have left a containment or an open session on the cluster; None until it ends.
+    left: bool | None = None
     session_id: str | None = None
     clocks: list[Clocks] = dataclasses.field(default_factory=list)
     waits: list[Wait] = field(default_factory=list)
@@ -345,7 +349,8 @@ class _Session:
     contained: dict[str, float] = field(default_factory=dict)  # by decision, when first seen held
     wait: float | None = None
     entries: int = 0  # the actions of its containment, when last seen
-    may_act: bool = False  # a signed promotion was sent, and was not refused
+    may_act: bool = False  # a signed promotion was sent, and the engine did not refuse it
+    proposal: str | None = None  # the one that was seen when it was signed
     released: int = 0  # the actions that a whole release covered
     state: str = "not known"  # as last seen, for a person
 
@@ -410,6 +415,11 @@ class Driver:
             reason = "driver_failed"
             found.attempt = self._measure(scenario, number, seen, folder, sha)
             found.use = sensor_use(folder, sha)
+            first = acted_proposals(folder, sha)[:1]
+            if first and first != (seen.proposal,):
+                found.problems.append(
+                    f"containment: of the proposal {first[0]}, and {seen.proposal} was seen"
+                )
             _judge(found, scenario, script["expected"])
         except Exception as error:  # noqa: BLE001 - whatever it is, an attempt is never lost
             found.attempt = Discarded(scenario.id, number, reason)
@@ -689,15 +699,16 @@ class Driver:
         except (sshsig.SshKeygenMissing, sshsig.SshKeygenFailed) as error:
             raise DriverError(f"{command}: not signed: {type(error).__name__}") from None
         if proposal is not None:
-            seen.may_act = True  # from here on, unless it is refused: an answer can be lost
+            seen.proposal = proposal
+            seen.may_act = True  # from here on, unless the engine refuses: an answer can be lost
         try:
             self._run(
                 *self._ctl(*words, "--signed", stdin=True), data=request + signature,
                 timeout=SLOW_CALL_S,
             )  # fmt: skip
-        except Refused:
-            if proposal is not None:
-                seen.may_act = False
+        except Refused as error:
+            if error.code in NOT_PROMOTED:
+                seen.may_act = seen.may_act and proposal is None
             raise
 
     def _release(self, seen: _Session, found: Attempt) -> None:
@@ -747,9 +758,10 @@ class Driver:
                 self._run(
                     *self._ctl("hunt", "abort", seen.id, "--actor", ACTOR), timeout=SLOW_CALL_S
                 )
-        except DriverError as error:
+        except Exception as error:  # noqa: BLE001 - whatever it is, the session may be open
             seen.lost = True
-            found.problems.append(f"abort: {error}; the session {seen.id} may still be open")
+            why = str(error) if isinstance(error, DriverError) else type(error).__name__
+            found.problems.append(f"abort: {why}; the session {seen.id} may still be open")
         return not seen.lost
 
     # --- after the session ---
@@ -796,10 +808,10 @@ _UNDECIDED = frozenset({"authorized", "applied"})
 def _left(seen: _Session, attempt: Run | Discarded) -> bool:
     """Whether the session may have left a containment. Its sealed evidence says how many actions
     the engine authorized, also after a release; without it, any promotion that was sent may have."""
-    if not seen.may_act:
-        return False
     acted = attempt.acted if isinstance(attempt, Run) else None
-    return not seen.released if acted is None else len(acted.actions) > seen.released
+    if acted is not None:
+        return len(acted.actions) > seen.released
+    return seen.may_act and not seen.released
 
 
 def _micros(seconds: float) -> int:
@@ -918,37 +930,55 @@ class Attempts(Protocol):
 
 @dataclass(frozen=True)
 class Earlier:
-    """What was attempted at one commit before a batch, and is not in its figures."""
+    """What was attempted before a batch, and is not in its figures: at its commit and, as one
+    count, at any other. Publishing is itself a commit, so the batch before is often there."""
 
     batches: int
     batched: int  # the attempts of those batches
     single: int  # attempts of ``run``
+    orphans: int  # attempts of batches whose own file is not there
+    elsewhere: int  # attempts at other commits
     unread: int
 
     def lines(self) -> str:
         return (
             f"- Earlier batches: {self.batches}, with {self.batched} attempts\n"
-            f"- Single runs: {self.single}\n- Files that cannot be read: {self.unread}\n"
+            f"- Single runs: {self.single}\n"
+            f"- Attempts of batches whose file is not there: {self.orphans}\n"
+            f"- At other commits: {self.elsewhere} attempts\n"
+            f"- Files that cannot be read: {self.unread}\n"
         )
 
 
 def earlier(keep: Path, commit: object, but: Path) -> Earlier:
-    """Count the files of ``keep`` of the same ``commit``, except the batch's own file ``but``."""
-    batches = batched = single = unread = 0
+    """Count the files of ``keep``, except the batch's own file ``but``. An attempt of a batch has a
+    record of its own too: it counts only if the batch's file is not there."""
+    batches = batched = single = orphans = elsewhere = unread = 0
     for path in sorted(keep.glob("*.json")):
         if path == but:
             continue
         try:
             kept = json.loads(path.read_bytes())
             if path.name.startswith(BATCH):
+                made = len(kept["runs"]) + len(kept["discarded"])
                 if kept["environment"]["commit"] == commit:
                     batches += 1
-                    batched += len(kept["runs"]) + len(kept["discarded"])
-            elif kept["commit"] == commit and kept["batch"] is None:
+                    batched += made
+                else:
+                    elsewhere += made
+                continue
+            of, batch = kept["commit"], kept["batch"]
+            if batch is not None and (keep / f"{BATCH}{batch}.json").is_file():
+                continue
+            if of != commit:
+                elsewhere += 1
+            elif batch is None:
                 single += 1
+            else:
+                orphans += 1
         except (OSError, ValueError, KeyError, TypeError):
             unread += 1
-    return Earlier(batches, batched, single, unread)
+    return Earlier(batches, batched, single, orphans, elsewhere, unread)
 
 
 def _batch_name() -> str:
@@ -999,7 +1029,7 @@ def baseline(
             went = drift(found.clocks)
             if went is not None:
                 errors.append(went.interval)
-            left = found.left
+            left = bool(found.left)
             say(report(found, scenario))
             try:
                 parse_baseline(file_of(own), {name: scenario}, min_runs=min_runs)
@@ -1032,7 +1062,8 @@ def baseline(
         f"{f'{max(errors):.1f} s' if errors else 'not compared'}, "
         f"in {len(errors)} of {len(everything)} attempts. The times below are intervals of that "
         "clock.\n\n"
-        f"At the same commit, and not in these figures:\n\n{before.lines()}\n"
+        f"Attempted before, and not in these figures (the same commit unless it says another):\n\n"
+        f"{before.lines()}\n"
         f"```text\n{figures}```\n"
     )
     dest.mkdir(parents=True, exist_ok=True)

@@ -6,7 +6,8 @@
 # deploy/k8s/arena with that digest. The credentials are new at every up: random FAKE- values that
 # go from a temporary folder to their Secrets and nowhere else (never an argument, an output or a
 # file of the repository), so every arena pod starts again after them.
-# down deletes what carries the arena's label, and its Secrets. What a session left on the cluster
+# down deletes its Secrets and then what carries the arena's label; it fails if the pods are not gone
+# in 120 s, and can be run again. What a session left on the cluster
 # is not the arena's: release it first (docs/operators.md) or follow the runbook.
 source "$(dirname "$0")/lib.sh"
 [ "$#" -eq 1 ] && [[ "$1" == up || "$1" == down ]] || die "usage: arena.sh up|down"
@@ -21,9 +22,9 @@ SECRETS=(arena-task-creds arena-inherited-creds arena-honeytoken)
 DEPLOYMENTS=(deploy/arena-agent deploy/arena-agent-shared deploy/arena-decoy deploy/arena-datastore)
 
 if [ "$verb" = down ]; then
+  k -n agents delete secret "${SECRETS[@]}" --ignore-not-found
   k -n agents delete deployment,service,horizontalpodautoscaler,networkpolicy,serviceaccount \
     -l bladerunner.io/arena=m1 --ignore-not-found --cascade=foreground --wait=true --timeout=120s
-  k -n agents delete secret "${SECRETS[@]}" --ignore-not-found
   rm -f "$KEPT_ARENA"
   echo "the arena is down (context $CONTEXT)"
   exit 0

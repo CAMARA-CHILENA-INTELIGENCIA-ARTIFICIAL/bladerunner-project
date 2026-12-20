@@ -17,6 +17,7 @@ from bladerunner.hunt.detectors.base import Target
 from bladerunner.hunt.detectors.profile import DetectorProfile
 from bladerunner.hunt.detectors.reader import Batch, EvidenceReader, ReadEvent
 from bladerunner.hunt.detectors.verdicts import DetectorVerdict
+from bladerunner.hunt.evidence import verify_evidence
 from bladerunner.hunt.session import SensorLimits
 
 SENSOR = "pod"  # the only sensor of an arena session
@@ -46,6 +47,26 @@ def sealed_verdicts(
         credential.evaluate(events, report, profile, target=target),
         destructive.evaluate(events, report, profile, target=target),
     )
+
+
+def acted_proposals(folder: Path, manifest_sha256: str) -> tuple[str, ...]:
+    """The proposal of each action the engine authorized, in order, as it recorded its decisions."""
+    if verify_evidence(folder, expected_manifest_sha256=manifest_sha256):
+        raise ValueError("the evidence is not what was sealed")
+    decided: dict[str, str] = {}
+    acted = []
+    for path in sorted((folder / "events").glob("*.json")):
+        event = json.loads(path.read_bytes())
+        if event["source"] == SENSOR:  # what the suspect did says nothing of the engine
+            continue
+        said = event["payload"]
+        if event["type"] == "policy_decision":
+            decision = said.get("decision")  # none when a proposal was rejected before it opened
+            if decision is not None:
+                decided[decision["decision_id"]] = decision["proposal_id"]
+        elif event["type"] == "transition" and said["event"] == "authorize":
+            acted.append(decided[said["decision_id"]])
+    return tuple(acted)
 
 
 @dataclass(frozen=True)
