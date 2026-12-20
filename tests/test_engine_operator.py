@@ -14,7 +14,7 @@ import pytest
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine.operator import CLOSE_DETAIL
 from bladerunner.hunt.lifecycle import State
-from tests.operator_rig import FakeContainmentChecker, OperatorRig, actions_accepted
+from tests.operator_rig import UID, FakeContainmentChecker, OperatorRig, actions_accepted
 
 
 @pytest.fixture
@@ -768,7 +768,7 @@ def test_every_open_is_recorded_with_its_actor_and_channel(rig: OperatorRig) -> 
 # --- the sensor and its target container are in the evidence ----------------------
 
 
-def test_sensors_ready_records_the_sensor_and_the_container_it_shares(rig: OperatorRig) -> None:
+def test_sensors_ready_records_the_pod_uid_of_the_attach(rig: OperatorRig) -> None:
     opened = rig.call("session.open", **OPEN, mode="observe", policy=None)
     session_id = opened["session_id"]
     rig.call(
@@ -776,25 +776,37 @@ def test_sensors_ready_records_the_sensor_and_the_container_it_shares(rig: Opera
         session_id=session_id,
         sensor=f"br-sensor-{session_id}",
         target_container="agent",
+        pod_uid=UID,
     )
     ready = [e for e in rig.events(session_id, "transition") if e["event"] == "sensors_ready"]
     assert [(e["actor"], e["detail"]) for e in ready] == [
-        ("controller", f"sensor=br-sensor-{session_id} target_container=agent")
+        ("controller", f"sensor=br-sensor-{session_id} target_container=agent pod_uid={UID}")
     ]
+
+
+READY = {"sensor": "{own}", "target_container": "agent", "pod_uid": UID}
 
 
 @pytest.mark.parametrize(
     "extra",
     [
-        {"sensor": "br-sensor-hs-ffffffffffffffff", "target_container": "agent"},  # another's
-        {"sensor": "{own}-1", "target_container": "agent"},  # the open's sensor has no number
-        {"sensor": "{own}", "target_container": "Agent!"},
-        {"sensor": "{own}", "target_container": 7},
+        {**READY, "sensor": "br-sensor-hs-ffffffffffffffff"},  # another's
+        {**READY, "sensor": "{own}-1"},  # the open's sensor has no number
+        {**READY, "target_container": "Agent!"},
+        {**READY, "target_container": 7},
+        {**READY, "pod_uid": ""},
+        {**READY, "pod_uid": f"{UID} target_container=other"},
+        {**READY, "pod_uid": UID + "\n"},
+        {**READY, "pod_uid": UID.upper()},
+        {**READY, "pod_uid": "a" * 65},
+        {**READY, "pod_uid": None},
+        {"sensor": "{own}", "target_container": "agent"},  # whose pod: unknown, never assumed
         {"sensor": "{own}"},
         {"target_container": "agent"},
+        {"pod_uid": UID},
     ],
 )
-def test_sensors_ready_refuses_any_other_sensor_or_container(
+def test_sensors_ready_refuses_any_other_sensor_container_or_uid(
     rig: OperatorRig, extra: dict[str, object]
 ) -> None:
     opened = rig.call("session.open", **OPEN, mode="observe", policy=None)

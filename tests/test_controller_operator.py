@@ -13,7 +13,7 @@ import pytest
 from bladerunner.controller.ingest import SensorIngest
 from bladerunner.controller.operator import OPERATOR_COMMANDS, operator_handlers
 from bladerunner.controller.wire import DeadlineExceeded, RequestRefused
-from bladerunner.k8s.ephemeral import AttachRefused
+from bladerunner.k8s.ephemeral import Attached, AttachRefused
 from bladerunner.k8s.ephemeral import sensor_name as ephemeral_sensor_name
 from tests.test_controller_ingest import FakeWorker
 
@@ -266,6 +266,9 @@ def test_the_ctl_waits_for_every_step_of_a_start_and_its_rollback() -> None:
 # --- TASK-014 E7: the session's pod sensor is attached at the open and stops with the session -----
 
 
+POD_UID = "1f2e3d4c-0000-4000-8000-000000000001"
+
+
 class FakeSensors:
     """The controller's pod sensors (``controller.sensors.PodSensors``): what it was asked."""
 
@@ -280,11 +283,11 @@ class FakeSensors:
     def generation(self, session_id: str) -> int:
         return self.current
 
-    def attach(self, opened: Mapping[str, object]) -> str | None:
+    def attach(self, opened: Mapping[str, object]) -> Attached | None:
         self.calls.append(("attach", dict(opened)))
         if self.refuse is not None:
             raise self.refuse
-        return "agent"
+        return Attached("agent", POD_UID)
 
     def start(self, session_id: str) -> None:
         self.calls.append(("start", session_id))
@@ -476,11 +479,16 @@ def _left(code: str, generation: int = 0) -> tuple[str, object]:
     return ("session.sensor_status", status)
 
 
-def test_the_sensors_ready_names_the_sensor_and_its_target_container() -> None:
+def test_the_sensors_ready_names_the_sensor_its_target_container_and_the_pods_uid() -> None:
     engine, _sensors, handlers, _ = declaring_rig()
     handlers["session.open"](dict(OPEN))
     (ready,) = [args for _, kind, args in engine.calls if kind == "session.sensors_ready"]
-    assert ready == {"session_id": SID, "sensor": f"br-sensor-{SID}", "target_container": "agent"}
+    assert ready == {
+        "session_id": SID,
+        "sensor": f"br-sensor-{SID}",
+        "target_container": "agent",
+        "pod_uid": POD_UID,
+    }
 
 
 def test_a_start_whose_reading_does_not_start_is_rolled_back() -> None:

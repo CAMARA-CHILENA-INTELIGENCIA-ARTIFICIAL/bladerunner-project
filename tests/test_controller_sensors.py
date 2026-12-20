@@ -100,7 +100,7 @@ def _sensors(
 
 def test_the_sensor_is_attached_to_the_sessions_target_with_the_pinned_image() -> None:
     sensors, api, _, spawned = _sensors()
-    sensors.attach(OPENED)
+    assert sensors.attach(OPENED) == ("agent", POD["metadata"]["uid"])
     assert api.calls == [("GET", POD_PATH), ("PATCH", POD_PATH + "/ephemeralcontainers")]
     assert spawned.jobs == []  # nothing is read before the sensors are marked ready
     assert sensors.sessions() == [SID]

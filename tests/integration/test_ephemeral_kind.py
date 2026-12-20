@@ -401,7 +401,8 @@ def test_a_hunt_attaches_the_pinned_sensor_and_records_what_the_agent_runs(
             for e in events
             if e.get("type") == "transition" and _field(e["payload"], "event") == "sensors_ready"
         ]
-        assert ready == [f"sensor={ephemeral.sensor_name(session_id)} target_container=agent"]
+        sensor = ephemeral.sensor_name(session_id)
+        assert ready == [f"sensor={sensor} target_container=agent pod_uid={uid}"]
 
         # Outside its session the controller can attach nothing and read no log.
         assert _can_i(cluster, "patch", "ephemeralcontainers", name)
@@ -637,7 +638,7 @@ def test_an_extended_sessions_next_sensor_follows_the_first_ones_end(
             "scope": session.info.scope.model_dump(),
             "expires_at": session.expires_at.isoformat(),
         }
-        assert sensors.attach(opened) == "agent"
+        assert sensors.attach(opened).target_container == "agent"
         sensors.start(session_id)
         first = sensors.stream(session_id)
         folder = tmp_path / "ev" / session_id
