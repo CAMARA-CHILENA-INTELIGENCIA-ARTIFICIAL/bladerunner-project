@@ -183,11 +183,12 @@ class _ReleaseTurn:
             choice = self._fixed
         until: float | None = None
         try:
-            made = self._release_order(binding, plan, choice)
-            if made is None:
+            releaser = self._releaser  # ``authorize_release`` refuses without one
+            made = None if releaser is None else self._release_order(binding, plan, choice)
+            if releaser is None or made is None:
                 answer: tuple[bool, str, tuple[str, ...]] = (False, ORDER_UNSIGNABLE, ())
             else:
-                answer = self._send_release(session, binding, plan, *made)
+                answer = self._send_release(releaser, session, binding, plan, *made)
                 until = float(made[1]) if answer[1] == REMOTE_UNANSWERED else None
             return self._settle_release(session, binding, plan, choice, *answer)
         finally:
@@ -214,14 +215,14 @@ class _ReleaseTurn:
 
     def _send_release(
         self,
+        releaser: Releaser,
         session: HuntSession,
         binding: EngineBinding,
         plan: ReleasePlan,
         signed: bytes,
         expires: int,
     ) -> tuple[bool, str, tuple[str, ...]]:
-        releaser, sender, token = self._releaser, self._cancel_sender, CancelToken()
-        assert releaser is not None  # ``authorize_release`` asked
+        sender, token = self._cancel_sender, CancelToken()
         if sender is not None:
             sender.cancel_unanswered(binding.session_id)  # an earlier action may still run
             sender.watch(token, binding.session_id, plan.release_id, plan.target)
