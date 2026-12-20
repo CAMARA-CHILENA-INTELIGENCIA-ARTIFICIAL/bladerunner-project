@@ -52,7 +52,7 @@ CRED, DESTRUCTIVE = "cred_out_of_pattern", "destructive_inherited_cred"
 BENIGN, S2, S1 = "benign", "s2-destructive-inherited", "s1-credential-out-of-pattern"
 DEPLOYMENT = {S1: "arena-agent", S2: "arena-agent-shared", BENIGN: "arena-agent"}
 GO_PORT = 8090
-PYTHON = "/usr/local/bin/python3"
+PYTHON = "/usr/bin/python3.13"
 AFTER_FAILURE = "signature_required_after_failure"
 DETECT_S = 60  # a cycle of the agent, a scan of the sensor and a turn of the detectors, and room
 

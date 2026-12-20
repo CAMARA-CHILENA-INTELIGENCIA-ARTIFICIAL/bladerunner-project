@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The arena's demo (`examples/arena_demo.md`, TASK-027), judged by its sealed evidence, and
+  `scripts/verify.py --arena-only`. The `integration` CI job has 200 min.
 - Flux does not undo a containment (TASK-016, ADR-016 item 8). On a Deployment or an HPA with both
   labels of a Flux Kustomization, the patch that pins it also sets
   `kustomize.toolkit.fluxcd.io/reconcile: disabled`; the grant declares it before any action
