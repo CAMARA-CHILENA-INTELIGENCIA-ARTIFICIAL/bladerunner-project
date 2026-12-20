@@ -104,14 +104,6 @@ class _Said:
     upto: int
 
 
-@dataclass
-class _Unsaid:
-    """Commands or connections of a finding that no verdict says."""
-
-    events: int = 0
-    last: int = 0
-
-
 class _Detector:
     """What one detector has said so far."""
 
@@ -163,7 +155,7 @@ class DetectorRunner:
         self._last: dict[tuple[str, str, str], _Said] = {}
         self._detected = self._repeated = self._negatives = self._asked = 0
         self._released = 0  # the release after which those bounds were given again
-        self._unsaid: Mapping[tuple[str, str, str], _Unsaid] = {}
+        self._unsaid: Mapping[tuple[str, str, str], frozenset[int]] = {}
         self._waiting: list[_Found] = []
         self._failures: set[str] = set()
 
@@ -181,8 +173,8 @@ class DetectorRunner:
                 "detector": detector,
                 "rule": rule,
                 "pattern": pattern,
-                "events": unsaid.events,
-                "last": f"events/{unsaid.last}",
+                "events": len(unsaid),
+                "last": f"events/{max(unsaid):06d}",
             }
             for (detector, rule, pattern), unsaid in self._unsaid.items()
         ]
@@ -194,6 +186,7 @@ class DetectorRunner:
         try:
             if self._stopped or self._session.state is State.CLOSED:
                 return
+            self._give_room()
             self._look()
             self._ask()
         except EvidenceTampered:
@@ -303,9 +296,7 @@ class DetectorRunner:
             ):  # the same pattern, seen weaker, is the same fact
                 self._not_said(key, finding.hits)
             return
-        released = self._session.released_at
-        if released > self._released:
-            self._released, self._detected, self._repeated = released, 0, 0
+        released = self._give_room()
         since = [hit for hit in fresh if hit[0].seq > released]
         now = self._now()
         if last is not None:
@@ -327,7 +318,10 @@ class DetectorRunner:
             self._repeated += 1
         upto = report.coverage.to_seq
         self._last[key] = _Said(now, upto)
-        self._unsaid = {k: unsaid for k, unsaid in self._unsaid.items() if k != key}
+        self._not_said(key, fresh)
+        left = self._unsaid[key] - {ref.seq for ref in verdict.evidence_refs}
+        others = {k: unsaid for k, unsaid in self._unsaid.items() if k != key}
+        self._unsaid = {**others, key: left} if left else others
         own.cited.update(event.seq for hit in finding.hits for event in hit)
         if since:
             hits = dict.fromkeys(
@@ -337,10 +331,18 @@ class DetectorRunner:
 
     def _not_said(self, key: tuple[str, str, str], hits: Sequence[tuple[ReadEvent, ...]]) -> None:
         """Count each of ``hits`` once. A new mapping each time: ``also_seen`` has no lock."""
-        was = self._unsaid.get(key, _Unsaid())
-        more = {hit[0].seq for hit in hits if hit[0].seq > was.last}
-        if more:
-            self._unsaid = {**self._unsaid, key: _Unsaid(was.events + len(more), max(more))}
+        was = self._unsaid.get(key, frozenset())
+        more = was | {hit[0].seq for hit in hits}
+        if more != was:
+            self._unsaid = {**self._unsaid, key: more}
+
+    def _give_room(self) -> int:
+        """After a signed release, the bounds of what is detected again, and the last release."""
+        released = self._session.released_at
+        if released > self._released:
+            self._released, self._detected, self._repeated = released, 0, 0
+            self._failures.discard(DETECTIONS_CAPPED)  # said again if it is reached again
+        return released
 
     def _say_nothing_found(self, own: _Detector, verdict: DetectorVerdict, beat: bool) -> None:
         fresh = [g for g in verdict.gaps if g not in own.gaps and g not in _RECOMPUTED]

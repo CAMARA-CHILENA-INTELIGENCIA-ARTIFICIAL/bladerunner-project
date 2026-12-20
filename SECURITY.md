@@ -633,8 +633,13 @@ and never decide, promote or execute.
   written, while detections have their own room: 32 findings (a rule and its pattern) and 32
   repetitions, which never take the room of the first; a finding that goes on hides no other. Past either, detections are neither
   written nor proposed, and that is said (`detections_capped`, state `failed`, and counted in `also_seen` of `hunt status`). Each accepted
-  release gives that room again, so what goes on after it can be proposed and signed. The sealed evidence, judged whole, has none of
+  release gives that room again, so what goes on after it can be proposed and signed. `also_seen` keeps
+  the uses from before a release that no verdict says. The sealed evidence, judged whole, has none of
   these bounds.
+- **A connection is said once, not counted.** The pod sensor says each destination, port and state the
+  first time it sees them in a run: hundreds of connections to one service are one `net` event, and so
+  is a destination used again later, also after a release. The number of connections is not in the evidence, they do not
+  reach the sensor's cap of 64 new ones a scan, and a repeated use may show no new event.
 - **One proposal at a time.** While a proposal is open, what is detected is written and waits.
   Nothing closes a proposal by itself: an `observe` session stays in `proposal` until a person
   promotes, aborts or closes it.

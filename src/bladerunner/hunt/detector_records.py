@@ -82,6 +82,7 @@ class _DetectorRecords:
     # By citation, the detector and its outcome; replaced whole, never changed.
     _verdicts: Mapping[str, tuple[str, str]] = MappingProxyType({})
     _detector_failures = 0
+    _failures_from = 0  # the release they are counted from
 
     if TYPE_CHECKING:  # what the session defines
         _lock: threading.RLock
@@ -169,10 +170,13 @@ class _DetectorRecords:
         )
 
     def record_detectors_failed(self, binding: DetectorBinding, code: str) -> str | None:
-        """Say that the detectors failed, with a fixed code. None past ``MAX_FAILURES``."""
+        """Say that the detectors failed, with a fixed code. None past ``MAX_FAILURES``
+        since the last signed release."""
         self._check_runner(binding)
         if type(code) is not str or _CODE.fullmatch(code) is None:
             raise ValueError("code must be a fixed code")
+        if self.released_at > self._failures_from:  # as the verdicts: room again
+            self._failures_from, self._detector_failures = self.released_at, 0
         if self._detector_failures >= MAX_FAILURES:
             return None
         self._detector_failures += 1
