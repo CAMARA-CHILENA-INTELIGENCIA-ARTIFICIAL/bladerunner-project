@@ -986,10 +986,14 @@ def test_what_was_repeated_while_contained_leaves_room_to_propose_after_each_rel
         now[0] += runner.REPEAT_S
         it.detected()
         assert len(it.hunt.session.detections) == said  # its room is gone
-        capped = [e["code"] for e in it.events("detectors_failed")]
+        capped = [e["code"] for e in it.events("detectors_capped")]
         assert capped == ["detections_capped"] * done  # said each time
-        assert it.status()["detectors"] == "failed"
+        assert it.events("detectors_failed") == []
+        assert it.status()["detectors"] == "capped"
         _release(it)
+        it.hunt.beat()
+        it.turn()  # nothing found since: its room was given again all the same
+        assert it.status()["detectors"] == "running"
         it.detected()  # the same fact, again
         assert it.status()["detectors"] == "running"  # its room was given again
         assert it.hunt.session.state is State.PROPOSAL
@@ -1253,3 +1257,25 @@ def test_the_sensors_cap_on_repeated_uses_is_shown_and_after_a_release_nothing_i
     said = last("destructive_inherited_cred")
     assert (said["outcome"], said["gaps"]) == ("no_evidence", ["repeat_cap_reached"])
     assert it.status()["limits_reached"] == ["repeat_cap_reached"]
+
+
+def test_the_cap_reached_in_a_released_session_is_told_once_per_release(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The place where the operator's notice of it is connected (``Detection(after_release=...)``)."""
+    told: list[tuple[str, str]] = []
+    it = make()
+    detection = it.rig.sessions._detection
+    monkeypatch.setattr(detection, "_after_release", lambda *said: told.append(said))
+    reason = "repeat cap reached: 9 connections seen again wait for a later scan"
+    it.hunt.say("sensor_status", {"sensor": "pod", "status": "AVAILABLE", "reason": reason})
+    it.detected()
+    it.promote()
+    it.hunt.beat()
+    it.turn()
+    assert told == []  # nobody released it
+    _release(it)
+    for _ in range(3):
+        it.hunt.beat()
+        it.turn()
+    assert told == [(it.id, "repeat_cap_reached")]

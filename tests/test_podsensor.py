@@ -1881,3 +1881,25 @@ def test_the_memory_of_the_connections_is_bounded(monkeypatch: pytest.MonkeyPatc
         assert len(nets._said) <= 50 and len(nets._open) <= 50 and len(nets._again) <= 50
         assert len(nets._new) <= len(sockets)
     assert nets.forgot
+
+
+def test_a_socket_first_seen_in_a_partial_reading_is_one_connection() -> None:
+    nets = sensor._Nets()
+    assert len(nets.scan([_socket(1, 1)], True, 0.0).say) == 1
+    said = [nets.scan([_socket(1, 1), _socket(1, 2)], False, at).say for at in range(2, 400, 2)]
+    assert sum(map(len, said)) == 1  # the second socket is one more use, once
+
+
+def test_noise_that_puts_off_a_use_is_always_declared() -> None:
+    """Security S-I1 and G-2: whatever the noise, a use that waits for its turn is counted, also
+    when new destinations fill every scan and nothing is left over."""
+    for noise, fresh in ((100, 0), (1000, 0), (64, 64)):
+        nets = sensor._Nets()
+        nets.scan([_socket(0, 0)], True, 0.0)
+        for scan in range(1, 1 + noise // 50 + 1):
+            many = [_socket(1 + n, 0) for n in range(min(noise, 50 * scan))]
+            nets.scan(many, True, scan * 2.0)
+        new = [(str(n), {**_socket(0, 0)[1], "port": 1000 + n}) for n in range(fresh)]
+        back = [*(_socket(n, 9) for n in range(noise + 1)), *new]
+        found = nets.scan(back, True, 600.0)
+        assert found.say != [] and found.waiting > 0, (noise, fresh)
