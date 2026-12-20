@@ -7,7 +7,9 @@
 engine says of it. It repeats what other events of the evidence hold already, so it moves no state,
 is no proof and never closes the session on its own: the TTL is not looked at here. (A disk that
 takes no event closes the session, as at any other write.) The session keeps the last one
-(``notice``), also past ``MAX_NOTICES``, when no more are written. One that failed leaves an
+(``notice``), also past ``MAX_NOTICES``, when no more are written: the last written one says so
+(``last_written``). A loss that still stands is shown with whatever notice came after it
+(``still_lost``). One that failed leaves an
 ``operator_notice_failed`` with its fixed code.
 
 Whatever was named by somebody else than the engine goes as data (``as_data``), never as text of
@@ -40,18 +42,44 @@ LOST: Final = "containment_lost"
 IN_DOUBT: Final = "containment_in_doubt"
 RELEASE_ENDED: Final = "release_ended"
 SENSOR_LEFT: Final = "sensor_left"
+TARGET_CHANGED: Final = "target_changed"
+NOT_RUN: Final = "proposal_not_run"
+DOUBTS_NOT_TOLD: Final = "doubts_not_told"
+DETECTORS_FAILED: Final = "detectors_failed"
 ABOUT: Final = frozenset(
-    {AUTHORIZED, ENDED, SIGNATURE_NEEDED, LOST, IN_DOUBT, RELEASE_ENDED, SENSOR_LEFT}
+    {
+        AUTHORIZED,
+        ENDED,
+        SIGNATURE_NEEDED,
+        LOST,
+        IN_DOUBT,
+        RELEASE_ENDED,
+        SENSOR_LEFT,
+        TARGET_CHANGED,
+        NOT_RUN,
+        DOUBTS_NOT_TOLD,
+        DETECTORS_FAILED,
+    }
 )
 
+LOOK: Final = "look_at_the_pod"  # before anything else, whatever else there is to do
 EARLIER_POLICIES: Final = "look_at_the_earlier_policies"
 SIGN: Final = "sign_the_proposal"
-RELEASE: Final = "release"
+RELEASE: Final = "release"  # only to end a release that a person signed already
 ABORT_OR_WAIT: Final = "abort_or_wait_for_the_deadline"
 CLOSE: Final = "close"
 RELEASE_LATER: Final = "release_when_the_incident_is_over"
-LOOK: Final = "look_at_the_pod"
-TODO: Final = (EARLIER_POLICIES, SIGN, RELEASE, ABORT_OR_WAIT, CLOSE, RELEASE_LATER, LOOK)
+HUNT_AGAIN: Final = "hunt_again"
+TODO: Final = (
+    LOOK,
+    EARLIER_POLICIES,
+    SIGN,
+    RELEASE,
+    ABORT_OR_WAIT,
+    CLOSE,
+    RELEASE_LATER,
+    HUNT_AGAIN,
+)
 
 
 def as_data(text: str) -> dict[str, object]:
@@ -69,11 +97,13 @@ class _Notices:
     """How the session keeps its operator's notices. Mixed into ``HuntSession``."""
 
     _notice: Mapping[str, object] | None = None
+    _loss: Mapping[str, object] | None = None  # the last one told
     _notices = 0
     _notices_failed = 0
 
     if TYPE_CHECKING:  # what the session defines
         _lock: threading.RLock
+        _containment: list[dict[str, object]]
 
         def _current(self) -> State: ...
         def _run(
@@ -84,9 +114,16 @@ class _Notices:
 
     @property
     def notice(self) -> dict[str, object] | None:
-        """The last notice. A copy."""
+        """The last notice, with the loss that it would hide, if one still stands
+        (``still_lost``). A copy."""
         with self._lock:
-            return None if self._notice is None else copy.deepcopy(dict(self._notice))
+            if self._notice is None:
+                return None
+            shown = copy.deepcopy(dict(self._notice))
+            lost = any(entry.get("status") == "lost" for entry in self._containment)
+            if lost and self._loss is not None and self._loss is not self._notice:
+                shown["still_lost"] = copy.deepcopy(dict(self._loss))
+            return shown
 
     def engine_notice(
         self,
@@ -114,9 +151,12 @@ class _Notices:
         def write() -> None:
             self._check_open(binding, actor)
             self._notice = payload
+            if about == LOST:
+                self._loss = payload
             if self._notices < MAX_NOTICES:
                 self._notices += 1
-                self._write(_session._SESSION, NOTICE, payload)
+                last = {"last_written": True} if self._notices == MAX_NOTICES else {}
+                self._write(_session._SESSION, NOTICE, {**payload, **last})
 
         self._run(write, _session.TransitionRejected)
 

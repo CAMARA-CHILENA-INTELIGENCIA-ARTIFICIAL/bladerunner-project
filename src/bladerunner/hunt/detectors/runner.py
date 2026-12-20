@@ -137,14 +137,16 @@ class DetectorRunner:
         pod_uid: str,
         labels: Mapping[str, str] | None,
         room: Callable[[], bool] = lambda: True,
+        failed: Callable[[str], None] = lambda code: None,
     ) -> None:
         """``labels``: the pod's when its sensor was attached, or None if they are not known.
-        ``room``: whether the evidence has room for an answer that found nothing."""
+        ``room``: whether the evidence has room for an answer that found nothing. ``failed``: who
+        is told each code of a failure, once, after it is on the record."""
         self._session, self._profile, self._propose = session, profile, propose
         scope = session.info.scope
         self._pod = TargetRef(**scope.model_dump(), uid=pod_uid)
         self._target = None if labels is None else Target(scope.namespace, labels)
-        self._room = room
+        self._room, self._tell_failed = room, failed
         self._binding = session.bind_detectors()
         session.record_detectors_target(self._binding, pod_uid, labels)
         self._reader = EvidenceReader(
@@ -232,6 +234,7 @@ class DetectorRunner:
             self._session.record_detectors_failed(self._binding, code)
         except Exception as exc:  # noqa: BLE001 - said in the log and in the session's status
             logger.error("%s: not on the record: %s", self._id, type(exc).__name__)
+        self._tell_failed(code)
 
     # --- look and say ---
 

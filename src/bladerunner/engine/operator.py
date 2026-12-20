@@ -106,7 +106,9 @@ from bladerunner.hunt.session import (
     TransitionRejected,
 )
 from bladerunner.policy.engine import (
+    BELOW_THRESHOLD,
     CONTAIN_GRANT_UNKNOWN,
+    CORROBORATION_MISSING,
     SIGNATURE_AFTER_FAILURE,
     SIGNATURE_AFTER_RELEASE,
     DecisionRefused,
@@ -120,6 +122,8 @@ from bladerunner.policy.release_turn import NOT_STARTED
 
 logger = logging.getLogger(__name__)
 
+# Reasons of a decision that no signature changes: the proposal and the policy are what they are.
+UNSIGNABLE: Final = frozenset({BELOW_THRESHOLD, CORROBORATION_MISSING})
 MAX_LABELS = 64  # of a pod: as many as the controller sends (``k8s.ephemeral``)
 _LABEL_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?"
 _LABEL_KEY = re.compile(rf"(?:[a-z0-9](?:[a-z0-9.-]{{0,251}}[a-z0-9])?/)?{_LABEL_NAME}")
@@ -231,6 +235,11 @@ def _why_signed(decision: Decision) -> str:
     """Why a decision needs a signature, as the policy engine says it."""
     found = [reason for reason in decision.reasons if reason.startswith("signature_required")]
     return next(iter((*found, *decision.reasons)), "signature_required")
+
+
+def _no_signature_runs(decision: Decision) -> bool:
+    """Whether a decision that is not to execute stays so whoever signs."""
+    return not decision.requires_signature or bool(UNSIGNABLE & set(decision.reasons))
 
 
 class Operations:
@@ -745,10 +754,12 @@ class Operations:
             self._give_back(session_id, engine, proposal_id, NOT_DECIDED)
             return
         self._outcome(session_id, proposal_id, decision=_decision(decision), action=None)
+        if decision.outcome is not Outcome.EXECUTE and _no_signature_runs(decision):
+            logger.error("%s: %s: nothing runs it", session_id, decision.decision_id)
+            engine.notify_not_run(proposal_id, decision.reasons)
+            return
         if decision.requires_signature:  # nobody else says that it waits for a person
             engine.notify_signature(proposal_id, _why_signed(decision))
-            return
-        if decision.outcome is not Outcome.EXECUTE:
             return
         refusal = self._sessions.contain_refusal(session_id)
         if refusal is not None:

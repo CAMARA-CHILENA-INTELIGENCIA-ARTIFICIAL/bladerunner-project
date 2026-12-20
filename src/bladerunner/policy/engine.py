@@ -1835,6 +1835,7 @@ class PolicyEngine(_ReleaseTurn, _Notices):
             self._tell(session, binding, watch, loss, check)
         says: dict[str, object] | None = None
         changed = watch.changed(check, losses)
+        silent = changed and watch.last_change
         flux = watch.flux(check, self._clock.monotonic(), self._policy.gitops_reverify)
         if changed or flux is not None:
             suspension = check.suspension
@@ -1845,7 +1846,7 @@ class PolicyEngine(_ReleaseTurn, _Notices):
                 "lost": watch.lost,
                 **_found(check),
             }
-            if changed and watch.last_change:
+            if silent:
                 says["last_change"] = True
             if flux is not None:
                 says["gitops"] = flux
@@ -1861,6 +1862,8 @@ class PolicyEngine(_ReleaseTurn, _Notices):
             came, watch.doubted = doubts - (watch.doubted or frozenset()), doubts
             if changed and came and not losses:  # a loss was just told, and says more
                 self._notify_doubt(watch.isolation.decision_id, came, check)
+            if silent:
+                self._notify_silence(watch.isolation.decision_id, doubts)
         if flux is not None:
             watch.flux_said()
         if losses or changed:

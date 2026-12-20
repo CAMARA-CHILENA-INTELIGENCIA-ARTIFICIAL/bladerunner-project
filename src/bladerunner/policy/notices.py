@@ -11,8 +11,16 @@ the engine's log, to the session's evidence and to ``hunt status`` (``hunt.notic
   trying it, a signed release came before, a signed run did not start);
 * ``containment_lost`` and ``containment_in_doubt``: what held and does not any more, and what
   cannot be verified now, an earlier policy of the namespace (``earlier_policy_present``) included;
+* ``doubts_not_told``: there is no room for more changes of what cannot be verified
+  (``watch.MAX_CHANGES``), so no later doubt of that containment is told. Its losses are;
 * ``release_ended``: whole, ``partial`` or ``unknown``, with its steps;
-* ``sensor_left``: a sensor stays in the pod with nobody reading it.
+* ``sensor_left``: a sensor stays in the pod with nobody reading it;
+* ``detectors_failed``: the detectors may have missed something, so maybe nothing is proposed;
+* ``target_changed`` and ``proposal_not_run``: an open proposal that no signature can run, because
+  its pod is not there any more, or because the policy does not let it.
+
+``release`` is asked for only after a release that was not whole. To release gives the network back
+and wakes the agent, and a suspect can cause a loss or a doubt: the answer to those is to look.
 
 A notice is told after the fact is in the evidence, or instead of nothing. It decides nothing and
 raises nothing: one that fails is ``operator_notice_failed``, or a line of the log if that cannot
@@ -48,6 +56,8 @@ CHANNEL_FAILED: Final = "channel_failed"
 HELD: Final = "held"
 # What the controller may declare of a sensor that runs on in the pod (``controller.sensors``).
 SENSOR_CODES: Final = frozenset({"sensor_left_attached", "sensor_unconfirmed"})
+# The pod of the proposal is not there, or another has its name: a signature runs nothing.
+TARGET_CODES: Final = frozenset({"target_uid_mismatch", "target_not_found", "target_recreated"})
 
 _Build = Callable[[], "tuple[Mapping[str, object], Sequence[str]]"]
 
@@ -84,14 +94,29 @@ class _Notices:
             if fixed is not None and fixed.form != WIDE:
                 says["replacement_not_covered"] = fixed.reason  # ADR-016 item 4
             code = action.get("code")
+            if not held and action.get("detail") in TARGET_CODES:
+                return says, [said.LOOK, said.HUNT_AGAIN]
             return {**says, **_earlier(code, check)}, self._todo(held=held, code=code)
 
         self._notify(moment, build)
 
     def notify_signature(self, proposal_id: str, reason: str) -> None:
-        """``proposal_id`` is open and runs only with a signature, for ``reason``."""
+        """``proposal_id`` is open and runs only with a signature, for ``reason``; or with none, if
+        its pod is not there."""
         says = {"proposal_id": proposal_id, "reason": reason}
-        self._notify(said.SIGNATURE_NEEDED, lambda: (says, [said.SIGN, said.LOOK]))
+        if reason in TARGET_CODES:
+            self._notify(said.TARGET_CHANGED, lambda: (says, [said.LOOK, said.HUNT_AGAIN]))
+        else:
+            self._notify(said.SIGNATURE_NEEDED, lambda: (says, [said.LOOK, said.SIGN]))
+
+    def notify_not_run(self, proposal_id: str, reasons: Sequence[str]) -> None:
+        """``proposal_id`` is open and nothing runs it, signed or not, for ``reasons``."""
+        says = {"proposal_id": proposal_id, "reasons": list(reasons)}
+        self._notify(said.NOT_RUN, lambda: (says, [said.LOOK, said.HUNT_AGAIN]))
+
+    def notify_detectors(self, code: str) -> None:
+        """The session's detectors failed, with ``code``. Whoever calls does it once per code."""
+        self._notify(said.DETECTORS_FAILED, lambda: ({"code": code}, [said.LOOK]))
 
     def notify_sensor(self, sensor: str, code: str) -> None:
         """The controller declared ``code`` of ``sensor``: told once for each of ``SENSOR_CODES``,
@@ -132,10 +157,21 @@ class _Notices:
 
         self._notify(said.IN_DOUBT, build)
 
+    def _notify_silence(self, decision_id: str, parts: frozenset[str]) -> None:
+        """No later doubt is told; ``parts`` are in doubt now."""
+        says = {"decision_id": decision_id, "parts": sorted(parts)}
+        self._notify(said.DOUBTS_NOT_TOLD, lambda: (says, [said.LOOK]))
+
     def _notify_release(self, complete: bool) -> None:
         def build() -> tuple[dict[str, object], list[str]]:
-            release = self._bound()[0].release or {}
-            return release, [] if complete else self._todo(held=False, code=None)
+            session, _ = self._bound()
+            release = session.release or {}
+            if complete:
+                return release, []
+            todo = self._todo(held=False, code=None)
+            if session.state in (State.PROPOSAL, State.OBSERVING) and session.applied:
+                todo.append(said.RELEASE)
+            return release, todo
 
         self._notify(said.RELEASE_ENDED, build)
 
@@ -152,8 +188,6 @@ class _Notices:
             todo.append(said.ABORT_OR_WAIT)
         if state is State.PROPOSAL:
             todo.append(said.SIGN)
-        if state in (State.PROPOSAL, State.OBSERVING) and session.applied:
-            todo.append(said.RELEASE)
         return todo
 
     def _notify(self, about: str, build: _Build) -> None:

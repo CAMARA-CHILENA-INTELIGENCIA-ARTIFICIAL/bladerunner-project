@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 DETECT_PERIOD_S: Final = 2.0  # the pod sensor's own period
 LATE_S: Final = 60.0  # of one turn: a batch takes well under a second
 VERDICT_RESERVE_BYTES: Final = 16 * 1024
+NOT_MADE: Final = "not_made"  # of a session's detectors
 
 
 def proposer(engine: PolicyEngine) -> Propose:
@@ -110,9 +111,11 @@ class Detection:
                 pod_uid=pod_uid,
                 labels=labels,
                 room=lambda: self._fits(VERDICT_RESERVE_BYTES),
+                failed=engine.notify_detectors,  # never raises
             )
         except Exception as exc:  # noqa: BLE001 - see above
             logger.error("%s: no detectors: %s", session_id, type(exc).__name__)
+            engine.notify_detectors(NOT_MADE)
         with self._lock:
             self._runners[session_id] = runner
 

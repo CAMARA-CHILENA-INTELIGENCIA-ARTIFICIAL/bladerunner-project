@@ -384,7 +384,12 @@ def test_nobody_is_asked_to_sign_for_a_pod_that_is_not_there(
     it = make()
     it.detected()
     uid = None if reason == "target_not_found" else "0f6c2b1e-9999-4a2b-9c3d-0123456789ab"
-    monkeypatch.setattr(it.rig.resolver, "current_uid", lambda target: uid)
+    real = it.rig.resolver.current_uid
+    monkeypatch.setattr(
+        it.rig.resolver,
+        "current_uid",
+        lambda target: uid if it.hunt.session.mode.value == "enforce" else real(target),
+    )
     it.promote()
     for _ in range(operator.MAX_AUTOMATIC_TRIES + 1):
         it.turn()
@@ -415,7 +420,7 @@ def test_a_proposal_that_nothing_can_run_is_told_once(
         it.detected()
         it.promote()
         send(it.rig, it.id, ask(it.rig, it.id)["request"])
-    monkeypatch.setattr(engine, "_threshold", lambda policy, rung: 1)
+    monkeypatch.setattr(engine, "_threshold", lambda policy, rung: 99)
     before = len(said(it))
     if released:
         it.destructive()
