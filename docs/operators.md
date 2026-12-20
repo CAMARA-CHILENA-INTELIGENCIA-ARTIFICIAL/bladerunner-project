@@ -129,7 +129,9 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   it, or use `hunt abort`. An accepted close answers how each containment stands (`containment`). A suspension takes about a minute
   to be verified. `containment_verified` says the rung reached, with `suspension_reason` when
   only the isolation held; one that nobody could read is `containment_unverified`, and the session
-  closes at its verifying deadline.
+  closes at its verifying deadline. A
+  `verified` suspension says that the pod is stopped now; an agent that escaped the stop and then
+  stopped by itself may have run up to some 32 s after it, with nothing that says so.
 - While the session lives its containment is looked at again every 15 s (up to about 30 s with five
   or more containments and a slow API): look for
   `containment_lost` (something does not hold any more) and `containment_rechecked` (a source went

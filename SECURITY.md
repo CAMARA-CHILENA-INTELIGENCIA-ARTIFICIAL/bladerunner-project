@@ -1241,7 +1241,9 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   count over zero after a stopper that succeeded is never "only" a process at work. To take the baseline the
   scan reads every thread twice and both readings must be equal. A process that woke, worked and
   stopped again between the end of the suspend container and the first reading of its threads in
-  that scan (one sensor interval and the scan's own time, 10 s at most) is not seen. Nor is, once
+  that scan is not seen. If it never looked stopped in between, that lasts until the sensor's next
+  heartbeat (30 s and one scan, some 32 s): the sensor sees it run and has nothing new to say. The
+  suspension is then `held` with the pod stopped, and what it did in that time is not told. Nor is, once
   there is a baseline, a process that starts and ends between two scans (a short `kubectl exec`):
   it leaves no thread to compare. (3) Only `verify` and the later looks decide on these fields
   (above). The heartbeats are recorded as `(pod, heartbeat)`, and the controller refuses

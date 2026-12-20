@@ -1869,7 +1869,8 @@ a process at every period, so
 its suspension is `not_achievable`, with that reason. A wake that works and
 stops itself again between the end of the suspend container and the sensor's
 first scan is not seen: that gap, at most one sensor interval after the
-container ends, is residual and declared. The rest of item 7 stands.
+container ends, is residual and declared (a heartbeat's period in fact: see the
+amendment of 2026-12-20, second). The rest of item 7 stands.
 
 **Items 5 and 6 gain:**
 - The suspend program makes itself not dumpable before anything else, so a
@@ -2098,6 +2099,25 @@ close every way to contain, as another proposal cannot open meanwhile. It holds
 for that proposal: the next one is automatic. An action with no verdict is not
 one of these: its session stays in `verifying`, where nothing is signed, and ends
 by an abort or its deadline (TASK-036).
+
+### Amendment (2026-12-20, second): how long what escapes a stop can go unseen
+
+- **Status:** accepted (2026-12-20, a correction after the security review of
+  TASK-014)
+- **Tasks:** TASK-014, TASK-016
+
+The second amendment of 2026-12-18 says that what runs after the suspend
+container ends and then stops by itself goes unseen for at most one sensor
+interval (2 s). That is wrong. The sensor scans every 2 s, but it sends a
+heartbeat only when what it would say changes, or 30 s after the last one. A pod
+that was running before the stop and goes on running gives the same reason
+(`not_stopped`), so nothing is sent until then. The gap is a heartbeat's
+period and one scan: 32 s with scans that take no time, and a slow one adds its
+own. What still runs when that heartbeat is due is `not_held`. When `held` is
+said the pod is stopped, and a wake after it is seen.
+
+It takes a process that escapes a suspend container that saw everything
+stopped. Nothing else of item 7 changes.
 
 **Policy.** The default `signer_roles` give `operator` and `security` the right
 to rungs 1 and 2, one person. The thresholds and the ceiling on declared verdicts

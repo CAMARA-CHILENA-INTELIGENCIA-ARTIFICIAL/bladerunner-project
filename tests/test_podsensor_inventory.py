@@ -27,6 +27,7 @@ from bladerunner.k8s import sensor_stream
 from bladerunner.podsensor import sensor
 from bladerunner.policy.checker import (
     HELD,
+    NOT_HELD,
     NOTHING_RAN,
     SENSOR_LATE,
     UNVERIFIED,
@@ -673,13 +674,8 @@ def test_an_ordinary_pod_sends_a_heartbeat_at_the_first_scan_and_then_at_its_int
     assert beats[0]["data"]["complete"] is True
 
 
-def test_a_pod_stopped_right_after_the_sensor_came_is_verified_and_only_with_that_heartbeat(
-    proc: Proc,
-) -> None:
-    """P1 of the arena: with the first heartbeat 30 s later, a fast suspension had none from before
-    it and was ``unverified``. The verifier asks for one as it did."""
-    proc.add(7, state="S")
-    events = _run(proc, 20, {1: lambda: proc.thread(7, 7, state="T")})
+def _stored(events: list[dict[str, Any]]) -> tuple[Beat, ...]:
+    """The heartbeats as the session keeps them."""
     beats: tuple[Beat, ...] = ()
     for event in events:
         if event["kind"] == "heartbeat":
@@ -687,11 +683,38 @@ def test_a_pod_stopped_right_after_the_sensor_came_is_verified_and_only_with_tha
             at = datetime.fromtimestamp(event["ts"], UTC).isoformat()
             said = {"accepted_at": at, "sensor": READING.sensor}
             beats = add_beat(beats, read_beat({"fields": fields}, said, event["ts"]))
+    return beats
+
+
+def _judged(beats: tuple[Beat, ...]) -> Answer:
+    """A suspension whose stopper ended at the second second, looked at after the last one."""
     reading = dataclasses.replace(READING, stopper_finished=int(START) + 1)
     end = beats[-1].scan_start
-    now = datetime.fromtimestamp(end, UTC)
-    assert judge_suspension(reading, beats, now, end)[0] == Answer(HELD, NOTHING_RAN)
-    assert judge_suspension(reading, beats[1:], now, end)[0] == Answer(UNVERIFIED, SENSOR_LATE)
+    return judge_suspension(reading, beats, datetime.fromtimestamp(end, UTC), end)[0]
+
+
+def test_a_pod_stopped_right_after_the_sensor_came_is_verified_and_only_with_that_heartbeat(
+    proc: Proc,
+) -> None:
+    """P1 of the arena: with the first heartbeat 30 s later, a fast suspension had none from before
+    it and was ``unverified``. The verifier asks for one as it did."""
+    proc.add(7, state="S")
+    beats = _stored(_run(proc, 20, {1: lambda: proc.thread(7, 7, state="T")}))
+    assert _judged(beats) == Answer(HELD, NOTHING_RAN)
+    assert _judged(beats[1:]) == Answer(UNVERIFIED, SENSOR_LATE)
+
+
+@pytest.mark.parametrize(
+    ("stops_at", "answer"),
+    [(14, Answer(HELD, NOTHING_RAN)), (16, Answer(NOT_HELD, "ran_not_stopped"))],
+)
+def test_what_escapes_the_stop_and_stops_by_itself_is_seen_from_the_next_heartbeat_on(
+    proc: Proc, stops_at: int, answer: Answer
+) -> None:
+    """The gap that ADR-016 declares (security H-m1): a heartbeat's period, and not a scan's."""
+    proc.add(7, state="S")
+    events = _run(proc, 60, {stops_at: lambda: proc.thread(7, 7, state="T")})
+    assert _judged(_stored(events)) == answer
 
 
 # --- the clocks (M-1) ------------------------------------------------------------------------------
