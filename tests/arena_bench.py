@@ -4,7 +4,7 @@
 over the product's own engine (``tests.operator_rig``), with real evidence, real signatures and
 the real ``bladerunner-ctl`` arguments. The clock moves only when the driver asks or waits.
 
-The proposer is played here: nothing in production proposes before c11-c13 of TASK-026."""
+The detectors' proposal is played here, when and by whom the test says, and so is its action."""
 
 from __future__ import annotations
 
@@ -82,11 +82,12 @@ def declare(session: Any, *detectors: str, by: str = "detectors") -> None:
 
 class FakeCluster:
     """What ``kubectl`` answers the driver. ``unreachable``: words of a command that the engine
-    carries out and whose answer the controller never gets. ``retry_s``: how long after a
-    containment that failed the next action comes. ``calls`` are its arguments, in order.
+    carries out and whose answer the controller never gets. ``calls`` are its
+    arguments, in order.
 
     ``proposer``: play the detectors' proposals. An action is applied and only ``verify_s`` later
-    verified, as the product's checker does; the first ``fails`` of them do not hold. Without
+    verified, as the product's checker does; with ``fails`` it does not hold, and as in the engine
+    no other one runs without a signature. Without
     ``shared`` the pod does not share its processes: it is isolated, and not suspended.
     ``jumps``: the engine's machine counts 0.9 s a second and puts its wall clock 3 s forward every
     30 s, as kind's did. ``cut``: words
@@ -104,12 +105,11 @@ class FakeCluster:
         tamper: Callable[[list[str], bytes], bytes] | None = None,
         releaser: Any = None,
         verify_s: float = 20.0,
-        fails: int = 0,
+        fails: bool = False,
         shared: bool = True,
         jumps: bool = False,
         cut: tuple[str, ...] = (),
         unreachable: tuple[str, ...] = (),
-        retry_s: float = 0.0,
     ) -> None:
         self.clock = ManualClock(datetime.now(timezone.utc), 1000.0)
         self.rig = OperatorRig(
@@ -124,7 +124,7 @@ class FakeCluster:
         self.proposer, self.cchia, self.broken = proposer, cchia, broken
         self.tamper = tamper or (lambda args, data: data)
         self.verify_s, self.fails, self.cut = verify_s, fails, cut
-        self.unreachable, self.retry_s, self._not_before = unreachable, retry_s, 0.0
+        self.unreachable = unreachable
         self.shared, self.jumps = shared, jumps
         self.applied: tuple[Any, float] | None = None  # the action not verified yet, and when it is
         self.calls: list[list[str]] = []
@@ -227,14 +227,11 @@ class FakeCluster:
                 self.applied = None
                 if engine.verify(decision).held:
                     engine.continue_hunt(decision)
-                else:
-                    self._not_before = self.clock.monotonic() + self.retry_s
-        elif self.clock.monotonic() < self._not_before:
+        elif session.automatic_over:  # a person signs the next one
             return
         elif session.state is State.PROPOSAL and session.mode.value == "enforce":
             decision = engine.decide(self.proposal)
             if self.fails:
-                self.fails -= 1
                 self.rig.checker.answers[decision.decision_id] = False
             elif not self.shared:
                 self.rig.checker.answers[decision.decision_id] = ContainmentCheck(

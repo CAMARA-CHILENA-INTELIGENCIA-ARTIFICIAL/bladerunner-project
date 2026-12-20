@@ -2,8 +2,9 @@
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
 """The arena's metrics (TASK-027), over evidence that the product's own session and store wrote.
 
-No number here is a measurement: the clock is moved by hand. The detectors do not write their
-verdicts in the evidence yet, so a test makes them, citing events that are really stored.
+No number here is a measurement: the clock is moved by hand. The evidence holds the
+proposals of the detectors and not their verdicts, so a test makes these, citing events that are
+really stored.
 """
 
 from __future__ import annotations
@@ -893,15 +894,95 @@ def test_a_file_cannot_say_misled_without_a_false_alarm(tmp_path: Path) -> None:
         parse_baseline(json.dumps(document).encode(), SCENARIOS, min_runs=0)
 
 
-@pytest.mark.parametrize("by", [(DESTRUCTIVE,), (CRED, DESTRUCTIVE), ()])
+SHARED = "of these times, of a proposal that another detector made too"
+
+
+@pytest.mark.parametrize("by", [(DESTRUCTIVE,), (CRED, DESTRUCTIVE)])
 def test_a_containment_that_the_right_detector_asked_for_is_as_expected(
     tmp_path: Path, by: tuple[str, ...]
 ) -> None:
-    """Also with another one, whose false alarm is counted; and one of nobody blames nobody."""
+    """Also with another one, whose false alarm is counted: its times say that they are of both."""
     hunt = contained(tmp_path, by=by)
     run = hunt.run(detected(hunt))
-    assert run.acted is not None and not run.acted.misled
+    shared = len(by) > 1
+    assert run.acted is not None and not run.acted.misled and run.acted.shared is shared
     assert containments([run], SCENARIOS)[S2] == {"as_expected": 1}
+    times = time_spread([run], SCENARIOS[S2])
+    assert times.total is not None and (times.total.n, times.shared) == (1, int(shared))
+    assert f"{SHARED}: {int(shared)} runs" in summary([run], {S2: SCENARIOS[S2]})
+    assert metrics._measured(run, SCENARIOS[S2])
+
+
+def test_only_the_runs_with_times_count_as_shared(tmp_path: Path) -> None:
+    """One that is not among the times says nothing of them."""
+    hunt = contained(tmp_path, by=(CRED, DESTRUCTIVE)).keep_hunting()
+    declare(hunt.session, DESTRUCTIVE)
+    hunt.wait(1).propose(*hunt.act())
+    hunt.contain()
+    run = hunt.run(detected(hunt))
+    assert run.acted is not None and run.acted.shared
+    assert containments([run], SCENARIOS)[S2] == {"extra_action": 1}
+    assert time_spread([run], SCENARIOS[S2]).shared == 0
+    other = contained(tmp_path / "other").keep_hunting()
+    declare(other.session, CRED, DESTRUCTIVE)
+    other.wait(1).propose(*other.act())  # it led to no containment
+    other.session.apply(Event.REJECT, actor="alice")
+    run = other.run(detected(other))
+    assert run.acted is not None and run.acted.false_proposals == (CRED,)
+    assert not run.acted.shared
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_a_containment_without_an_author_is_not_as_expected(tmp_path: Path, claimed: bool) -> None:
+    """The engine writes who made each proposal. Without it, or only claimed by a proposer, the run
+    is kept and published under its own name, in no time and no minimum."""
+    hunt = contained(tmp_path, by=()) if not claimed else _claimed_by_a_proposer(tmp_path)
+    run = hunt.run(detected(hunt))
+    assert run.acted is not None and run.acted.unattributed and run.timing is not None
+    assert not run.acted.misled and not run.acted.shared
+    assert containments([run], SCENARIOS)[S2] == {"contained_without_an_author": 1}
+    times = time_spread([run], SCENARIOS[S2])
+    assert (times.total, times.left_out) == (None, {"contained_without_an_author": 1})
+    assert "containment: contained_without_an_author 1\n" in summary([run], SCENARIOS)
+    assert not metrics._measured(run, SCENARIOS[S2])
+    data = Baseline(ENVIRONMENT, (run,), ()).to_bytes()
+    only = {S2: SCENARIOS[S2]}
+    assert parse_baseline(data, only, min_runs=0).runs == (run,)
+    with pytest.raises(BaselineError, match="too few"):
+        parse_baseline(data, only, min_runs=1)
+
+
+def test_an_author_later_does_not_mend_a_containment_without_one(tmp_path: Path) -> None:
+    hunt = contained(tmp_path, by=()).keep_hunting()
+    declare(hunt.session, DESTRUCTIVE)
+    hunt.wait(1).propose(*hunt.act())
+    hunt.contain()
+    run = hunt.run(detected(hunt))
+    assert containments([run], SCENARIOS)[S2] == {"contained_without_an_author": 1}
+
+
+@pytest.mark.parametrize(
+    ("by", "said"),
+    [
+        ((CRED,), "shared"),
+        ((CRED,), "unattributed"),
+        ((CRED, DESTRUCTIVE), "misled"),
+        ((CRED, DESTRUCTIVE), "unattributed"),
+        ((), "misled"),
+        ((), "shared"),
+        ((DESTRUCTIVE,), "shared"),
+    ],
+)
+def test_a_containment_has_one_kind_of_author(
+    tmp_path: Path, by: tuple[str, ...], said: str
+) -> None:
+    """A file cannot say two of its only one, nor share it without the other's false alarm."""
+    hunt = contained(tmp_path, by=by)
+    document = json.loads(Baseline(ENVIRONMENT, (hunt.run(detected(hunt)),), ()).to_bytes())
+    parse_baseline(json.dumps(document).encode(), SCENARIOS, min_runs=0)
+    document["runs"][0]["acted"][said] = True
+    with pytest.raises(BaselineError, match="not what a session can do"):
+        parse_baseline(json.dumps(document).encode(), SCENARIOS, min_runs=0)
 
 
 def test_a_false_alarm_counts_without_any_release_or_abort(tmp_path: Path) -> None:
@@ -1462,7 +1543,7 @@ def test_containment_is_compared_with_the_one_the_scenario_expects() -> None:
             "not_intact": 1,
             "session_not_opened": 1,
         },
-        S1: {"as_expected": 1, "other_rung": 1, "not_contained": 1},
+        S1: {"as_expected": 1, "other_rung": 1, "containment_not_held": 1},
         S2: {"as_expected": 1},
     }
 
@@ -1490,7 +1571,11 @@ def test_containment_is_compared_with_the_one_the_scenario_expects() -> None:
         (S2, (HELD, Action(2, "containment_not_held")), "failed_action"),
         (S2, (HELD, Action(2, "no_containment_result")), "failed_action"),
         (S2, (FAILED, HELD), "failed_action"),
-        (S2, (FAILED,), "not_contained"),
+        (S2, (FAILED,), "containment_not_held"),  # the next one waits for a signature
+        (S2, (FAILED, FAILED), "containment_not_held"),
+        (S2, (FAILED, Action(1, "containment_unverified")), "containment_unverified"),
+        (S2, (Action(1, "no_containment_result"),), "no_containment_result"),
+        (S2, (), "not_contained"),  # nothing was authorized
     ],
 )
 def test_the_whole_sequence_of_actions_is_judged(
@@ -1641,6 +1726,10 @@ def test_the_summary_is_this_text() -> None:
             excused=not number,
         )
         attempts[number] = dataclasses.replace(run, acted=acted)
+    run = attempts[1]
+    assert isinstance(run, Run) and run.acted is not None
+    acted = dataclasses.replace(run.acted, false_proposals=(DESTRUCTIVE,), shared=True)
+    attempts[1] = dataclasses.replace(run, acted=acted)
     assert (
         summary(attempts, SCENARIOS)
         == """\
@@ -1662,6 +1751,7 @@ benign: 0 attempts
   machine time: no run has it
   trigger to rung 2: no run has it
   machine time to rung 2: no run has it
+  of these times, of a proposal that another detector made too: 0 runs
   without times: none
   largest difference between the two clocks: not compared
   largest difference between the two machine times: not compared
@@ -1678,6 +1768,7 @@ s1-credential-out-of-pattern: 4 attempts
   machine time: n=2, min 30.250, median 30.750, max 31.250
   trigger to rung 2: n=2, min 41.500, median 46.125, max 50.750
   machine time to rung 2: n=2, min 30.250, median 30.750, max 31.250
+  of these times, of a proposal that another detector made too: 1 runs
   without times: driver_clock_disagrees 1, driver_failed 1
   largest difference between the two clocks: 7.000 s, of 3 runs
   largest difference between the two machine times: 3.000 s, of 2 runs
@@ -1694,6 +1785,7 @@ s2-destructive-inherited: 1 attempts
   machine time: n=1, min 15.000, median 15.000, max 15.000
   trigger to rung 2: no run has it
   machine time to rung 2: no run has it
+  of these times, of a proposal that another detector made too: 0 runs
   without times: none
   largest difference between the two clocks: 0.000 s, of 1 runs
   largest difference between the two machine times: 0.000 s, of 1 runs
@@ -2003,6 +2095,10 @@ def _set(document: Any, path: str, value: object) -> None:
         ("runs/1/acted/excused", None),
         ("runs/1/acted/misled", True),
         ("runs/1/acted/misled", None),
+        ("runs/1/acted/shared", True),
+        ("runs/1/acted/shared", None),
+        ("runs/0/acted/unattributed", True),
+        ("runs/1/acted/unattributed", None),
         ("runs/0/acted/false_proposals", [CRED]),
         ("runs/1/acted/false_proposals", [CRED]),
         ("runs/1/acted/false_proposals", [DESTRUCTIVE, DESTRUCTIVE]),

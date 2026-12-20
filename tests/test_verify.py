@@ -2332,10 +2332,11 @@ def test_the_judge_reads_only_what_the_session_wrote(tmp_path: Path) -> None:
 def test_a_containment_that_is_not_the_scenarios_fails_the_arena_demo(
     evidence: ArenaEvidence, sealed: Sealed
 ) -> None:
-    """Every step is there in its order, and one action failed before the one that held."""
-    evidence.put("s1", *sealed(S1, fails=1))
+    """Its action ran and did not hold: the engine runs no other one without a signature."""
+    evidence.put("s1", *sealed(S1, fails=True))
     judged = v.judge_arena_demo(proc(0), evidence.folder)
-    assert judged.status is Status.FAIL and "containment: " in judged.detail
+    assert judged.status is Status.FAIL
+    assert "containment: containment_not_held" in judged.detail
 
 
 class AbortedLater(StillAttacking):

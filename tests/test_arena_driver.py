@@ -179,7 +179,7 @@ def test_the_metrics_get_only_sealed_and_verified_evidence(
 def test_a_run_without_a_proposer_is_judged_by_its_verdicts_and_signs_nothing(
     make: Make, drive: Drive
 ) -> None:
-    """Nothing in production proposes before c11-c13: the same run, without its containment."""
+    """The same run, without its containment: nobody waits for the proposal."""
     cluster = make(proposer=False)
     found = drive(cluster, S2, propose=False)
     run = found.attempt
@@ -723,16 +723,47 @@ def test_an_applied_containment_is_not_released_before_it_is_verified(
     assert not found.left
 
 
-def test_a_containment_that_failed_does_not_end_the_wait_for_the_next_one(
+def test_after_a_containment_that_did_not_hold_nobody_waits_for_the_next_one(
     make: Make, drive: Drive
 ) -> None:
-    cluster = make(fails=1, retry_s=30)
+    """The next one needs a signature, and the driver signs no action."""
+    cluster = make(fails=True)
     found = drive(cluster, S2)
     run = found.attempt
     assert isinstance(run, Run) and run.acted is not None
-    assert [action.result for action in run.acted.actions] == ["containment_not_held", "held"]
-    assert "containment: failed_action" in found.problems
+    assert [action.result for action in run.acted.actions] == ["containment_not_held"]
+    assert not run.acted.signed
+    (wait,) = [wait for wait in found.waits if wait.name == "containment"]
+    assert cluster.verify_s <= wait.seconds < cluster.verify_s + 10
+    said = r"no verified containment, and the next action needs a signature \(.*dc-\d+ failed\)"
+    assert any(re.fullmatch(said, problem) for problem in found.problems)
+    assert "containment: containment_not_held" in found.problems
     assert len(events(cluster, "containment_released")) == 1
+    assert not found.left
+
+
+def test_an_engine_that_gave_up_without_an_action_ends_the_wait(
+    make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cluster = make()
+    act = cluster._act
+    monkeypatch.setattr(cluster, "_act", lambda: act() if cluster.proposal is None else None)
+    answer = cluster._answer
+
+    def over(args: list[str], data: bytes | None) -> Any:
+        """As after the last of its tries, with nothing authorized."""
+        code, out, error = answer(args, data)
+        if "status" in args and code == 0 and json.loads(out)["mode"] == "enforce":
+            said = {**json.loads(out), "automatic": "signature_required_after_failure"}
+            out = json.dumps(said).encode()
+        return code, out, error
+
+    monkeypatch.setattr(cluster, "_answer", over)
+    found = drive(cluster, S2)
+    (wait,) = [wait for wait in found.waits if wait.name == "containment"]
+    assert wait.seconds < 10
+    assert "containment: not_contained" in found.problems
+    assert not any("release" in call for call in cluster.ctl_calls())
 
 
 def test_a_pod_that_cannot_be_suspended_is_contained_at_rung_2_and_released(
