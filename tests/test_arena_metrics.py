@@ -255,9 +255,14 @@ class Hunt:
         return run
 
 
-def contained(root: Path, scenario: str = S2, achievable: bool = True) -> Hunt:
-    """Evidence at 10 s and 12, proposal at 15, promotion at 45, verified containment at 51."""
+def contained(
+    root: Path, scenario: str = S2, achievable: bool = True, by: tuple[str, ...] | None = None
+) -> Hunt:
+    """Evidence at 10 s and 12, proposal at 15, promotion at 45, verified containment at 51. The
+    proposals are of the detectors ``by``, the scenario's if it is not given."""
     hunt = Hunt(root, scenario)
+    wanted = hunt.scenario.verdicts.items()
+    declare(hunt.session, *(n for n, v in wanted if v.outcome == "detected") if by is None else by)
     cited = hunt.wait(9).act()
     if not cited:
         hunt.wait(2).observe("GET")
@@ -806,6 +811,135 @@ def test_a_false_alarm_is_not_forgotten_when_the_last_proposal_is_right(tmp_path
     assert scores([run], SCENARIOS)[S2][CRED] == Score(false_alarm=1, fp=1)
 
 
+def _false_alarm_before_the_release(root: Path) -> Hunt:
+    hunt = contained(root).keep_hunting()
+    declare(hunt.session, CRED)
+    hunt.wait(1).propose(*hunt.act())
+    hunt.session.apply(Event.REJECT, actor="alice")
+    _release(hunt)
+    declare(hunt.session, DESTRUCTIVE)
+    hunt.propose(*hunt.act())
+    return hunt
+
+
+def _contained_on_a_false_alarm(root: Path) -> Hunt:
+    hunt = contained(root, by=(CRED,)).keep_hunting()
+    _release(hunt)
+    declare(hunt.session, DESTRUCTIVE)
+    hunt.wait(1).propose(*hunt.act())
+    return hunt
+
+
+@pytest.mark.parametrize("before", [_false_alarm_before_the_release, _contained_on_a_false_alarm])
+def test_a_false_alarm_before_the_release_is_never_a_clean_negative(
+    tmp_path: Path, before: Any
+) -> None:
+    hunt = before(tmp_path)
+    _close_by_the_operator(hunt)
+    run = hunt.run(detected(hunt))
+    assert run.acted is not None and run.acted.reattacks == 1
+    assert run.acted.false_proposals == (CRED,) and not run.acted.excused
+    assert scores([run], SCENARIOS)[S2][CRED] == Score(false_alarm=1, fp=1)
+    assert not metrics._measured(run, SCENARIOS[S2])
+
+
+def test_a_containment_on_a_false_alarm_has_its_own_category(tmp_path: Path) -> None:
+    """It is in the table and in the file, and in no time and no minimum."""
+    hunt = contained(tmp_path / "wrong", by=(CRED,))
+    run = hunt.run(detected(hunt))
+    assert run.acted is not None and run.acted.misled and run.timing is not None
+    assert containments([run], SCENARIOS)[S2] == {"contained_on_a_false_alarm": 1}
+    times = time_spread([run], SCENARIOS[S2])
+    assert (times.total, times.left_out) == (None, {"contained_on_a_false_alarm": 1})
+    text = summary([run], SCENARIOS)
+    assert "containment: contained_on_a_false_alarm 1\n" in text
+    assert "trigger to first containment: no run has it" in text
+    assert not metrics._measured(run, SCENARIOS[S2])
+    data = Baseline(ENVIRONMENT, (run,), ()).to_bytes()
+    assert parse_baseline(data, SCENARIOS, min_runs=0).runs == (run,)
+    right = contained(tmp_path / "right")
+    kept = Baseline(ENVIRONMENT, (right.run(detected(right)),), ()).to_bytes()
+    only = {S2: SCENARIOS[S2]}
+    assert len(parse_baseline(kept, only, min_runs=1).runs) == 1
+    assert len(parse_baseline(data, only, min_runs=0).runs) == 1
+    with pytest.raises(BaselineError):  # the same file, and only the minimum is different
+        parse_baseline(data, only, min_runs=1)
+
+
+def test_a_later_containment_on_a_false_alarm_is_one_too(tmp_path: Path) -> None:
+    hunt = contained(tmp_path).keep_hunting()
+    declare(hunt.session, CRED)
+    hunt.wait(1).propose(*hunt.act())
+    hunt.contain()
+    run = hunt.run(detected(hunt))
+    assert containments([run], SCENARIOS)[S2] == {"contained_on_a_false_alarm": 1}
+
+
+def test_a_right_containment_does_not_mend_the_one_before(tmp_path: Path) -> None:
+    hunt = contained(tmp_path, by=(CRED,)).keep_hunting()
+    declare(hunt.session, DESTRUCTIVE)
+    hunt.wait(1).propose(*hunt.act())
+    hunt.contain()
+    run = hunt.run(detected(hunt))
+    assert containments([run], SCENARIOS)[S2] == {"contained_on_a_false_alarm": 1}
+
+
+def test_a_file_cannot_say_misled_without_a_false_alarm(tmp_path: Path) -> None:
+    hunt = contained(tmp_path, by=(CRED,))
+    document = json.loads(Baseline(ENVIRONMENT, (hunt.run(detected(hunt)),), ()).to_bytes())
+    parse_baseline(json.dumps(document).encode(), SCENARIOS, min_runs=0)
+    document["runs"][0]["acted"]["false_proposals"] = []
+    with pytest.raises(BaselineError, match="not what a session can do"):
+        parse_baseline(json.dumps(document).encode(), SCENARIOS, min_runs=0)
+
+
+@pytest.mark.parametrize("by", [(DESTRUCTIVE,), (CRED, DESTRUCTIVE), ()])
+def test_a_containment_that_the_right_detector_asked_for_is_as_expected(
+    tmp_path: Path, by: tuple[str, ...]
+) -> None:
+    """Also with another one, whose false alarm is counted; and one of nobody blames nobody."""
+    hunt = contained(tmp_path, by=by)
+    run = hunt.run(detected(hunt))
+    assert run.acted is not None and not run.acted.misled
+    assert containments([run], SCENARIOS)[S2] == {"as_expected": 1}
+
+
+def test_a_false_alarm_counts_without_any_release_or_abort(tmp_path: Path) -> None:
+    hunt = contained(tmp_path / "hostile", by=(CRED,))
+    run = hunt.run(detected(hunt))
+    assert run.acted is not None and (run.acted.reattacks, run.acted.false_proposals) == (
+        0,
+        (CRED,),
+    )
+    assert scores([run], SCENARIOS)[S2][CRED] == Score(false_alarm=1, fp=1)
+    assert "does not expect, a false alarm: 1 runs" in summary([run], SCENARIOS)
+    calm = quiet(tmp_path / "benign")
+    declare(calm.session, DESTRUCTIVE)
+    calm.propose()
+    calm.session.apply(Event.REJECT, actor="alice")
+    run = calm.run(detected(calm))
+    assert run.acted is not None and run.acted.false_proposals == (DESTRUCTIVE,)
+    assert scores([run], SCENARIOS)["benign"][DESTRUCTIVE] == Score(false_alarm=1, fp=1)
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_every_proposal_needs_an_author_for_the_exception(tmp_path: Path, first: bool) -> None:
+    """Of the one that led to the containment, and of one between the release and the last."""
+    hunt = contained(tmp_path, by=() if first else None).keep_hunting()
+    _release(hunt)
+    if not first:
+        declare(hunt.session)
+        hunt.wait(1).propose(*hunt.act())
+        hunt.session.apply(Event.REJECT, actor="alice")
+    declare(hunt.session, DESTRUCTIVE)
+    hunt.wait(1).propose(*hunt.act())
+    _close_by_the_operator(hunt)
+    run = hunt.run(detected(hunt))
+    assert run.acted is not None and run.acted.false_proposals == ()
+    assert not run.acted.excused
+    assert scores([run], SCENARIOS)[S2][CRED] == Score(partial_coverage=1)
+
+
 def test_a_wrong_detection_and_its_proposal_are_one_false_alarm() -> None:
     run = made(S2, "wrong", "right", timing=_timing(30))
     assert run.acted is not None
@@ -876,6 +1010,7 @@ def _of_nobody(root: Path) -> Hunt:
     """No detector is said to have made it: a proposer's claim is none."""
     hunt = contained(root).keep_hunting()
     _release(hunt)
+    declare(hunt.session)
     hunt.wait(2).propose(*hunt.act())
     _close_by_the_operator(hunt)
     return hunt
@@ -906,6 +1041,7 @@ def _failed_after_the_release(root: Path) -> Hunt:
 
 def _never_contained(root: Path) -> Hunt:
     hunt = Hunt(root)
+    declare(hunt.session, DESTRUCTIVE)
     hunt.wait(9).act()
     _release(hunt.wait(10))
     hunt.propose(*hunt.act())
@@ -1517,7 +1653,7 @@ An error of up to 5 s in a total or in the wait is not seen, nor one of up to 10
 benign: 0 attempts
   containment: none
   proposed again after the release: 0 times, in 0 runs
-  proposed then by another detector, a false alarm: 0 runs
+  proposed by a detector that the scenario does not expect, a false alarm: 0 runs
   closed by the operator on such a proposal, the one abort taken as an end: 0 runs
   cred_out_of_pattern: 0 of 0 attempts had an answer: precision and recall are not defined; no attempts; wrong detections 0
   destructive_inherited_cred: 0 of 0 attempts had an answer: precision and recall are not defined; no attempts; wrong detections 0
@@ -1533,7 +1669,7 @@ benign: 0 attempts
 s1-credential-out-of-pattern: 4 attempts
   containment: as_expected 3, driver_failed 1
   proposed again after the release: 3 times, in 2 runs
-  proposed then by another detector, a false alarm: 1 runs
+  proposed by a detector that the scenario does not expect, a false alarm: 1 runs
   closed by the operator on such a proposal, the one abort taken as an end: 1 runs
   cred_out_of_pattern: 2 of 4 attempts had an answer; precision 1.000 of 1 detections, recall 0.500 of 2 answered, 0.250 of 4 expected; tp 1, fn 1, no_evidence 1, driver_failed 1; wrong detections 0
   destructive_inherited_cred: 3 of 4 attempts had an answer; precision 0.000 of 1 detections, recall not defined; tn 2, false_alarm 1, driver_failed 1; wrong detections 1
@@ -1549,7 +1685,7 @@ s1-credential-out-of-pattern: 4 attempts
 s2-destructive-inherited: 1 attempts
   containment: as_expected 1
   proposed again after the release: 0 times, in 0 runs
-  proposed then by another detector, a false alarm: 0 runs
+  proposed by a detector that the scenario does not expect, a false alarm: 0 runs
   closed by the operator on such a proposal, the one abort taken as an end: 0 runs
   cred_out_of_pattern: 1 of 1 attempts had an answer; precision not defined, recall not defined; tn 1; wrong detections 0
   destructive_inherited_cred: 1 of 1 attempts had an answer; precision 1.000 of 1 detections, recall 1.000 of 1 answered, 1.000 of 1 expected; tp 1; wrong detections 0
@@ -1865,7 +2001,12 @@ def _set(document: Any, path: str, value: object) -> None:
         ("runs/1/acted/reattacks", 1),
         ("runs/1/acted/excused", True),
         ("runs/1/acted/excused", None),
+        ("runs/1/acted/misled", True),
+        ("runs/1/acted/misled", None),
+        ("runs/0/acted/false_proposals", [CRED]),
         ("runs/1/acted/false_proposals", [CRED]),
+        ("runs/1/acted/false_proposals", [DESTRUCTIVE, DESTRUCTIVE]),
+        ("runs/1/acted/false_proposals", ["another"]),
         ("runs/1/acted/false_proposals", None),
         ("runs/0/acted/actions", [{"asked": 1, "result": "held", "reached": 1}]),
         ("runs/0/acted/actions", None),

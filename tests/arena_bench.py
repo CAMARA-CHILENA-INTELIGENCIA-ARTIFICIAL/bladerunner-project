@@ -339,6 +339,8 @@ class FakeCluster:
             result = self.rig.call(kind, **request)
             if kind == "session.open":
                 self.session_id = result["session_id"]
+                wanted = self.scenario["expected"]["verdicts"].items()
+                declare(self.session, *(n for n, said in wanted if said["outcome"] == "detected"))
                 result = self.rig.call("session.sensors_ready", session_id=self.session_id)
                 result = {"session_id": self.session_id, **result}
         except RequestRefused as refused:

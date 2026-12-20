@@ -2296,6 +2296,24 @@ def test_a_false_alarm_after_the_release_fails_the_arena_demo(
     assert judged.status is Status.FAIL and "destructive_inherited_cred" in judged.detail
 
 
+class WrongFromTheStart(arena_bench.FakeCluster):
+    """The detector of the other attack makes the proposal that leads to the containment."""
+
+    def _ctl(self, words: list[str], data: bytes | None) -> Any:
+        answer = super()._ctl(words, data)
+        if words[:2] == ["hunt", "start"]:
+            arena_bench.declare(self.session, "destructive_inherited_cred")
+        return answer
+
+
+def test_a_containment_on_a_false_alarm_fails_the_arena_demo(
+    evidence: ArenaEvidence, sealed: Sealed
+) -> None:
+    evidence.put("s1", *sealed(S1, WrongFromTheStart))
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "contained_on_a_false_alarm" in judged.detail
+
+
 def test_the_judge_reads_only_what_the_session_wrote(tmp_path: Path) -> None:
     """The pod may name an event as it likes: it does not speak for the engine."""
     (tmp_path / "events").mkdir()
