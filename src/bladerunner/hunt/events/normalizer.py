@@ -255,6 +255,8 @@ _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
         "pod_uid": _TEXT,  # the controller's, never the sensor's
     },
     ("pod", "text"): {"text": _TEXT, "stream": _choice("stdout", "stderr")},
+    # The pod sensor's own words about itself: text of the observed pod, never its state.
+    ("pod", "sensor_report"): {"status": _TEXT, "reason": _TEXT},
     ("sensors", "limit_exceeded"): {
         "sensor": _TEXT,
         "dropped_rate": _COUNT,

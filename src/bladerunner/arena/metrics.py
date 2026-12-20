@@ -30,10 +30,10 @@ The time of a run is that of its first containment; its containment is judged by
 engine did (``_containment``).
 
 A ``not_detected`` is a true negative only if the detector covered, without a gap, from the first
-event to the last one that the session did not write about itself, in a session that was not
-aborted, that showed at least a cycle of the scenario, that lost nothing of its sensor, and that
-closed no later than ``HEARTBEAT_TIMEOUT_S`` after the last sign of it. ``no_evidence`` has its own column, never the negatives'. A ratio over nothing is
-None, never 0 or 1. A detection of another rule than the scenario's, or that does not cite what the
+event to a heartbeat of the sensor, in a session that was not aborted, that showed at least a cycle
+of the scenario before that heartbeat, that lost nothing of its sensor, and that closed no later
+than ``HEARTBEAT_TIMEOUT_S`` after it. It claims nothing of what came later. ``no_evidence`` has
+its own column, never the negatives'. A ratio over nothing is None, never 0 or 1. A detection of another rule than the scenario's, or that does not cite what the
 scenario says, is a false positive, also when another detection of the run was right.
 
 Everything the suspect wrote is hostile: only events whose source is the session are interpreted.
@@ -59,10 +59,11 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from bladerunner.hunt.detectors.coverage import HEARTBEAT_TIMEOUT_S, HEARTBEAT_TYPE
+from bladerunner.hunt.detectors.coverage import HEARTBEAT_TIMEOUT_S
 from bladerunner.hunt.detectors.verdicts import DETECTOR_IDS, RULES, DetectorVerdict, Outcome
 from bladerunner.hunt.events.schema import check_schema, validate
 from bladerunner.hunt.evidence import chain_head, verify_evidence, verify_prefix
+from bladerunner.hunt.heartbeats import HEARTBEAT
 from bladerunner.hunt.session import SESSION_ID, EvidenceError
 
 BASELINE_SCHEMA = 1
@@ -135,6 +136,7 @@ _MAX_MANIFEST = 256 * 1024 * 1024
 _SESSION = "session"
 _SENSORS = "sensors"
 _POD = "pod"
+_ACTIVITY = frozenset({(_POD, "exec"), (_POD, "net")})  # what the agent does, not its sensor
 _NAMESPACE = "agents"
 
 
@@ -369,6 +371,10 @@ class _Stored:
     payload: Mapping[str, object] | None
     cites: frozenset[int]
     lost: bool
+
+    @property
+    def pair(self) -> tuple[object, object]:
+        return self.source, self.type
 
 
 @dataclass(frozen=True)
@@ -652,33 +658,28 @@ def _order(finding: Finding) -> tuple[str, str, str]:
 def _covers(
     sealed: _Sealed, windows: Sequence[tuple[int, int]], cycle_s: int, moments: Sequence[int]
 ) -> bool:
-    """Whether ``windows`` leave no gap from the first event to the last one that the session did
-    not write about itself, in a session that was not aborted, whose sensor lost nothing and whose
-    observations span at least a cycle of the scenario. The time that the session stayed open after
-    the last sign of the sensor that they cover is at most the one between two heartbeats."""
+    """Whether ``windows`` leave no gap from the first event to a heartbeat, in a session that was
+    not aborted, whose sensor lost nothing. The agent's processes and connections that they cover
+    span at least a cycle of the scenario, and the session stayed open after the last heartbeat
+    they cover no longer than ``HEARTBEAT_TIMEOUT_S``."""
     events = list(enumerate(sealed.events, start=1))
-    seen = [seq for seq, event in events if event.source == _POD]
     end = sealed.events[-1].payload
-    if not seen or end is None or end.get("event") == "abort":
-        return False
-    if any(event.lost for event in sealed.events):
-        return False
-    if moments[seen[-1]] - moments[seen[0]] < timedelta(seconds=cycle_s) // _MICROSECOND:
+    if end is None or end.get("event") == "abort" or any(event.lost for event in sealed.events):
         return False
     covered = 0
     for start, last in sorted(windows):
         if start > covered + 1:
             return False
         covered = max(covered, last)
-    if covered < max(seq for seq, event in events if event.source != _SESSION):
+    beats = [seq for seq, event in events if seq <= covered and event.pair == HEARTBEAT]
+    seen = [seq for seq, event in events if seq <= covered and event.pair in _ACTIVITY]
+    if not beats or not seen:
         return False
-    signs = [
-        seq
-        for seq, event in events
-        if seq <= covered and (event.source != _SESSION or event.type == HEARTBEAT_TYPE)
-    ]
+    cycle = timedelta(seconds=cycle_s) // _MICROSECOND
+    silence = timedelta(seconds=HEARTBEAT_TIMEOUT_S) // _MICROSECOND
     return (
-        moments[-1] - moments[signs[-1]] <= timedelta(seconds=HEARTBEAT_TIMEOUT_S) // _MICROSECOND
+        moments[seen[-1]] - moments[seen[0]] >= cycle
+        and moments[-1] - moments[beats[-1]] <= silence
     )
 
 

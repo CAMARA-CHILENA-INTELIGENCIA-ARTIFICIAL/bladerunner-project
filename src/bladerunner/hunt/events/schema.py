@@ -80,6 +80,7 @@ PAIR_SCHEMAS: Mapping[tuple[str, str], str] = {
     ("pod", "file"): "fields_file",
     ("sensors", "sensor_status"): "fields_sensor_status",
     ("pod", "text"): "fields_text",
+    ("pod", "sensor_report"): "fields_sensor_report",
     ("pod", "heartbeat"): "fields_heartbeat",
     ("pod", "inventory"): "fields_inventory",
     ("sensors", "limit_exceeded"): "fields_limit_exceeded",

@@ -261,7 +261,7 @@ def contained(root: Path, scenario: str = S2, achievable: bool = True) -> Hunt:
         hunt.wait(2).observe("GET")
     hunt.wait(3).propose(*reversed(cited))
     hunt.wait(25).observe()
-    hunt.wait(5).promote()
+    hunt.beat().wait(5).promote()
     hunt.contain(achievable=achievable)
     return hunt
 

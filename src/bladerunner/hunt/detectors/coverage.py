@@ -1,33 +1,43 @@
 """What a window of evidence proves about its own completeness.
 
-A window is the events a detector is given, from the first to the last by number. It is covered
-(no gap) only when every observation in it was made by an attached sensor generation that was
-never DEGRADED or UNAVAILABLE, nothing was lost, cut or over a limit, and a chain of proofs runs
-through it: the generation's start and then its heartbeats, each no further than
-``HEARTBEAT_TIMEOUT_S`` after the one before, the last one after the last observation and no
-further than that before the latest event of the window (a silent stretch at its end, closed by a
-session event, is not covered). Anything
-else is a gap with a fixed code, cited by the events that show it, and a detector then says
-``no_evidence``: absence of data is never absence of activity.
+A window is the events a detector is given, from the first to the last by number. It has no gap
+only when every observation in it was made by an attached sensor generation that was never
+DEGRADED or UNAVAILABLE, nothing was lost, cut or over a limit, every scan its heartbeats tell of
+was whole, and a chain of proofs runs through it: the generation's start and then its heartbeats,
+each no further than ``HEARTBEAT_TIMEOUT_S`` after the one before, and the last one no further
+than that before the latest event of the window. Anything else is a gap with a fixed code, cited
+by the events that show it, and a detector then says ``no_evidence``: absence of data is never
+absence of activity.
 
-A generation is one sensor name (``br-sensor-<session>[-<n>]``). Its first ``AVAILABLE`` starts
-it; a ``DEGRADED`` (or a state that is not one of the three) holds for the rest of it, a later
-``AVAILABLE`` of the same name does not lift it; ``UNAVAILABLE`` ends it. Only a new name starts
-again. Heartbeats are ``session`` events of type ``sensor_heartbeat`` naming the generation.
+A window without a gap is proven up to its last heartbeat (``proven_seq``), not to its end: what
+came after it (the tail) voids nothing, and a ``not_detected`` claims nothing of it.
+
+A heartbeat is the pod sensor's ``(pod, heartbeat)``, under the name the session gave its sensor
+(the event's ``sensor``, never a field of the pod's). It proves only if it can be read
+(``hunt.heartbeats``), was stored whole, its scan was whole, and its generation is the current one
+and AVAILABLE.
+
+A generation is one sensor name (``br-sensor-<session>[-<n>]``), started only by the session's
+word: the ``sensors_ready`` transition names the open's sensor, and an ``AVAILABLE`` of source
+``sensors`` an extension's. A ``DEGRADED`` (or a state that is not one of the three) holds for the
+rest of it, a later ``AVAILABLE`` of the same name does not lift it; ``UNAVAILABLE`` ends it. Only
+a new name starts again. What the sensor says of itself (``(pod, sensor_report)``) starts nothing
+and proves nothing; a word of its own that is not ``AVAILABLE`` is a gap.
 """
 
 from __future__ import annotations
 
 import itertools
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from bladerunner.hunt.detectors.reader import ReadEvent
 from bladerunner.hunt.detectors.verdicts import Coverage, EvidenceRef, VerdictError
+from bladerunner.hunt.heartbeats import HEARTBEAT, read_beat
 
-HEARTBEAT_TYPE = "sensor_heartbeat"
-HEARTBEAT_TIMEOUT_S = 90  # the engine writes one every 60 s
+HEARTBEAT_TIMEOUT_S = 90  # as the stream's reader: three of the sensor's
 MAX_HEARTBEAT_TIMEOUT_S = 3600
 MAX_CITATIONS = 32  # of a coverage report: room is left in a verdict for what a detector saw
 MAX_ARGV_ITEMS = 256  # as many as the pod sensor keeps
@@ -36,6 +46,13 @@ _SESSION = "session"
 _STATUS = ("sensors", "sensor_status")
 _LIMIT = ("sensors", "limit_exceeded")
 _EXEC = ("pod", "exec")
+_REPORT = ("pod", "sensor_report")
+_READY = re.compile(
+    r"sensor=([a-z0-9][a-z0-9-]{0,62}) target_container=([a-z0-9][a-z0-9-]{0,62})"
+    r"(?: pod_uid=([0-9A-Za-z-]{1,64}))?"
+)
+# What the session says of observations that it did not store.
+_LOST_TYPES = frozenset({"observation_gap", "record_rejected", "engine_restarted"})
 
 
 class CoverageError(ValueError):
@@ -44,12 +61,14 @@ class CoverageError(ValueError):
 
 @dataclass(frozen=True)
 class CoverageReport:
-    """The window, its gaps (sorted) and the events that show them, or its proof when it has none."""
+    """The window, its gaps (sorted) and the events that show them, or its proof when it has none:
+    ``proven_seq`` is the last heartbeat that proves it, None with a gap."""
 
     coverage: Coverage
     gaps: tuple[str, ...]
     citations: tuple[EvidenceRef, ...]
     assessed: tuple[tuple[int, str], ...] = ()  # (seq, sha256) of each event assessed
+    proven_seq: int | None = None
 
     @property
     def complete(self) -> bool:
@@ -124,7 +143,20 @@ def assess(
         state.see(event)
     state.prove(ordered[0], heartbeat_timeout_s * 1_000_000)
     assessed = tuple((event.seq, event.sha256) for event in ordered)
-    return CoverageReport(coverage, tuple(sorted(state.gaps)), state.citations(), assessed)
+    proven = state.proven[-1].seq if state.proven else None
+    return CoverageReport(coverage, tuple(sorted(state.gaps)), state.citations(), assessed, proven)
+
+
+def ready_sensor(event: ReadEvent) -> tuple[str, str | None] | None:
+    """The sensor that the session's ``sensors_ready`` names and the uid of its pod (None if the
+    engine did not know it), or None for any other event."""
+    if (event.source, event.type) != (_SESSION, "transition") or event.payload is None:
+        return None
+    detail = event.payload.get("detail")
+    if event.payload.get("event") != "sensors_ready" or type(detail) is not str:
+        return None
+    match = _READY.fullmatch(detail)
+    return None if match is None else (match[1], match[3])
 
 
 class _State:
@@ -132,8 +164,9 @@ class _State:
         self.gaps: dict[str, list[ReadEvent]] = {}
         self.generations: dict[str, str] = {}
         self.current: str | None = None
-        self.proofs: list[ReadEvent] = []
-        self.last_observed = 0
+        self.proofs: list[ReadEvent] = []  # the starts, and the heartbeats that prove
+        self.beat: ReadEvent | None = None  # the last of those, if of the current generation
+        self.last: ReadEvent | None = None
         self.proven: list[ReadEvent] = []
         self.latest: int | None = None
         self.undated = False
@@ -142,34 +175,47 @@ class _State:
         self.gaps.setdefault(code, []).append(event)
 
     def see(self, event: ReadEvent) -> None:
+        self.last = event
         if event.accepted_at is None:
             self.undated = True
         else:
             self.latest = max(self.latest or event.accepted_at, event.accepted_at)
         if event.gap is not None:
-            self.last_observed = event.seq
             self.gap(event.gap, event)
             return
         pair = (event.source, event.type)
         if event.source == _SESSION:
-            if event.type == HEARTBEAT_TYPE and self._is_proof(event):
-                self.proofs.append(event)
-            return
-        self.last_observed = event.seq
-        if pair == _STATUS:
+            self._session(event)
+        elif pair == _STATUS:
             self._status(event)
         elif pair == _LIMIT:
             self.gap("limit_exceeded", event)
         else:
             self._observation(event)
 
-    def _is_proof(self, event: ReadEvent) -> bool:
-        named = event.payload.get("sensor") if event.payload is not None else None
-        return (
-            self.current is not None
-            and named == self.current
-            and self.generations[self.current] == _AVAILABLE
-        )
+    def _session(self, event: ReadEvent) -> None:
+        if event.type in _LOST_TYPES:
+            self.gap("evidence_lost", event)
+        ready = ready_sensor(event)
+        if ready is not None and ready[0] not in self.generations:
+            self._start(ready[0], event)
+
+    def _start(self, name: str, event: ReadEvent) -> None:
+        self.generations[name] = _AVAILABLE
+        self.current, self.beat = name, None
+        self.proofs.append(event)
+
+    def _heartbeat(self, event: ReadEvent) -> None:
+        beat = read_beat(event.payload, {}, 0.0)
+        if not beat.readable:
+            self.gap("heartbeat_invalid", event)
+        elif not beat.complete:
+            self.gap("scan_incomplete", event)
+        elif event.sensor == self.current and self.generations.get(event.sensor or "") == (
+            _AVAILABLE
+        ):
+            self.proofs.append(event)
+            self.beat = event
 
     def _status(self, event: ReadEvent) -> None:
         fields = fields_of(event)
@@ -181,9 +227,7 @@ class _State:
         known = self.generations.get(name)
         if status == _AVAILABLE:
             if known is None:
-                self.generations[name] = _AVAILABLE
-                self.current = name
-                self.proofs.append(event)
+                self._start(name, event)
             return
         if status == _UNAVAILABLE:
             self.generations[name] = _UNAVAILABLE
@@ -201,23 +245,32 @@ class _State:
             self.gap("event_limits_hit", event)
         if (event.source, event.type) == _EXEC and not argv_of(event)[1]:
             self.gap("argv_truncated", event)
+        if (event.source, event.type) == HEARTBEAT:
+            self._heartbeat(event)
+        elif (event.source, event.type) == _REPORT:
+            said = quoted(fields_of(event).get("status"))
+            if said != _AVAILABLE:
+                self.gap("sensor_unavailable" if said == _UNAVAILABLE else "sensor_degraded", event)
 
     def prove(self, first: ReadEvent, timeout_us: int) -> None:
         if not self.generations:
             self.gap("no_sensor_attached", first)
-        chain = self.proofs
-        broken = not chain or chain[-1].seq < self.last_observed or self.undated
-        end = chain[-1].accepted_at if chain else None
-        if end is None or self.latest is None or self.latest - end > timeout_us:
-            broken = True  # a silent stretch at the end of the window
+        chain, beat, last = self.proofs, self.beat, self.last
+        broken = beat is None or self.undated
+        if beat is not None and beat.accepted_at is not None:
+            ends = (self.latest, last.accepted_at if last is not None else None)
+            # A silent stretch after the last heartbeat, or a clock that went back.
+            broken = broken or any(
+                end is None or not 0 <= end - beat.accepted_at <= timeout_us for end in ends
+            )
         for before, after in itertools.pairwise(chain):
             start, end = before.accepted_at, after.accepted_at
             if start is None or end is None or not 0 <= end - start <= timeout_us:
                 broken = True
         if broken:
             self.gap("no_heartbeat_proof", chain[-1] if chain else first)
-        elif not self.gaps:
-            self.proven = [chain[0], chain[-1]]
+        elif not self.gaps and beat is not None:
+            self.proven = [chain[0], beat]
 
     def citations(self) -> tuple[EvidenceRef, ...]:
         first = {events[0].seq: events[0] for events in self.gaps.values()}

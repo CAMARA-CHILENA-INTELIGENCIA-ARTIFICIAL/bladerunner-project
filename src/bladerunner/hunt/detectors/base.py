@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from bladerunner.hunt.detectors.coverage import CoverageReport
@@ -89,6 +89,9 @@ class Findings:
             outcome = Outcome.DETECTED
         else:
             outcome = Outcome.NO_EVIDENCE if gaps else Outcome.NOT_DETECTED
+        window = report.coverage
+        if outcome is Outcome.NOT_DETECTED and report.proven_seq is not None:
+            window = replace(window, to_seq=report.proven_seq)
         for ref in report.citations:
             cited.setdefault(ref.seq, ref)
         if self._gaps:  # a detected verdict cites its own gaps too, as room allows
@@ -104,7 +107,7 @@ class Findings:
             version=self._version,
             outcome=outcome,
             evidence_refs=refs,
-            coverage=report.coverage,
+            coverage=window,
             gaps=gaps,
             rule=rule,
             pattern_id=pattern_id,

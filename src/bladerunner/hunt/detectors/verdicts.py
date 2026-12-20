@@ -72,6 +72,8 @@ GAPS = frozenset(
         "no_sensor_attached",
         "limit_exceeded",
         "no_heartbeat_proof",
+        "heartbeat_invalid",
+        "scan_incomplete",
         "no_workload_profile",
         "target_uid_changed",
         "target_identity_unknown",
@@ -144,7 +146,8 @@ class EvidenceRef:
 
 @dataclass(frozen=True)
 class Coverage:
-    """The events a verdict looked at (``from_seq`` to ``to_seq``) and the head it read."""
+    """The events a verdict speaks of (``from_seq`` to ``to_seq``) and the head it read. Those of a
+    ``not_detected`` end at the last heartbeat that proves them: it says nothing of a later one."""
 
     from_seq: int
     to_seq: int

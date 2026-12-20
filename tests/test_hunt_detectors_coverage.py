@@ -74,7 +74,7 @@ def test_a_degraded_sensor_gives_no_evidence_for_the_rest_of_its_generation() ->
     # Heartbeats of the degraded generation prove nothing.
     line.heartbeat(250, SENSOR)
     line.exec(["ls"], 255)
-    line.heartbeat(260, SENSOR)
+    line.heartbeat(331, SENSOR)
     assert "no_heartbeat_proof" in report(line.events[start:]).gaps
 
 
@@ -258,7 +258,7 @@ def test_a_heartbeat_nobody_can_read_is_a_gap(changes: dict[str, object]) -> Non
     line = started()
     line.heartbeat(30, **changes)
     line.heartbeat(60)
-    assert report(line.events).gaps == ("heartbeat_invalid",)
+    assert "heartbeat_invalid" in report(line.events).gaps
 
 
 def test_a_heartbeat_that_was_cut_is_a_gap() -> None:

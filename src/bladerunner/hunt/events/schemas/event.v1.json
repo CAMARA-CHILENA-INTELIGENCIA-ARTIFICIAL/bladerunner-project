@@ -299,6 +299,15 @@
         "stream": {"$ref": "#/$defs/stream"}
       }
     },
+    "fields_sensor_report": {
+      "description": "Fields of (pod, sensor_report): what the pod sensor says of itself, as untrusted text. Its state is (sensors, sensor_status), by the session.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {"$ref": "#/$defs/text_slot"},
+        "reason": {"$ref": "#/$defs/text_slot"}
+      }
+    },
     "seconds": {
       "description": "A time (seconds since the epoch) or a duration the pod sensor wrote; null for a value that is not one (limits_hit tells).",
       "type": ["number", "null"],

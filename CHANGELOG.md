@@ -182,9 +182,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
   one canonical form; an incremental evidence reader anchored to a head or a sealed manifest that
   verifies the chain and stops on tampering; coverage per sensor generation with a heartbeat
   proof; detector 1 (credential and honeytoken access) and detector 2 (destructive commands,
-  fail closed). Their runner and the binding of verdicts to proposals are not wired yet, and
-  neither is the engine's `sensor_heartbeat` event that the heartbeat proof reads: until it is,
-  a window's coverage would answer `no_heartbeat_proof`.
+  fail closed). Coverage is proven by the pod sensor's `(pod, heartbeat)` events, one whole scan
+  each: a window is proven up to its last heartbeat, a later stretch of 90 s or less with no gap
+  voids nothing and is not claimed, and a partial scan is a gap. The open's sensor is the one that
+  `sensors_ready` names, and `(pod, sensor_report)` is a registered pair.
   `SECURITY.md` lists what they cover and their remaining risks.
 - The pins of rung 1 (TASK-016, `k8s/pins.py`; ADR-013 items 1 and 5, ADR-016 items 5 and 9):
   `pin_deployment` (`spec.paused: true`) and `pin_hpa` (`selectPolicy: Disabled` in both

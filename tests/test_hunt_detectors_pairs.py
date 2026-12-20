@@ -32,7 +32,7 @@ WRITERS = frozenset(
 HANDED = {
     "bladerunner.hunt.engine_gate": 1,  # engine_record: tests/test_policy_static.py
     "bladerunner.hunt.sensor_limits": 1,  # _write_about_sensor writes the type it is given
-    "bladerunner.hunt.session": 2,  # _store and record
+    "bladerunner.hunt.session": 1,  # _store: ``record`` hands its pair on
     "bladerunner.k8s.sensor_stream": 2,  # an inventory, and any other line of the pod's
 }
 
