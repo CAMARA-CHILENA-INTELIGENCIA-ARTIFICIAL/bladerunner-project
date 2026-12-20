@@ -40,8 +40,8 @@ One abort counts as the end of a whole run (``_Steps.attacked_again``): the oper
 session whose containment was verified and released in full, and that has a proposal open that came
 after, by the order of the events, of the scenario's own detector. The agent goes on, so it is
 proposed again. Those proposals are counted apart (``reattacks``), and so are the runs that ended so
-(``excused``). One of another detector is a false alarm of it (``false_proposals``), and never an
-end. Only the abort is lifted: a negative still has to cover the run (``_covers``).
+(``excused``). A proposal of another detector, at any moment of any run, is a false alarm of it
+(``false_proposals``): with one, or with one that no detector made, the abort is no end. Only the abort is lifted: a negative still has to cover the run (``_covers``).
 
 Everything the suspect wrote is hostile: only events whose source is the session are interpreted.
 Of an observation only whether it is one that the scenario expects to be cited is kept. A ``Run``
@@ -247,7 +247,7 @@ class Acted:
     says whether the promotion answered a proposal, None if there was no promotion. ``signed`` says
     that an action needed a signature of its own. ``reattacks`` are the proposals, of ``proposals``,
     that were opened once a verified containment had been released; ``false_proposals``, the
-    detectors that the scenario does not expect and made one of them; ``excused``, that the session
+    detectors that the scenario does not expect and made any of ``proposals``; ``excused``, that the session
     ended with ``_Steps.attacked_again``."""
 
     proposals: int
@@ -319,7 +319,8 @@ def _possible(acted: Acted) -> bool:
         # The first containment had a proposal of its own, before its release.
         and 0 <= acted.reattacks <= (acted.proposals - 1 if acted.rungs else 0)
         and acted.false_proposals == tuple(sorted(set(acted.false_proposals) & set(DETECTOR_IDS)))
-        and (acted.reattacks > 0 or not (acted.false_proposals or acted.excused))
+        and (acted.proposals > 0 or not acted.false_proposals)
+        and (acted.reattacks > 0 or not acted.excused)
         and not (acted.excused and (acted.false_proposals or last[0].result != HELD))
     )
 
@@ -536,6 +537,7 @@ class _Steps:
         self._reattacks = 0
         self._by: frozenset[str] = frozenset()  # the detectors that made the last proposal
         self._false: set[str] = set()
+        self._of_nobody = False  # a proposal that no detector made
         self._left_open = False  # the operator closed it with a proposal open
         for seq, event in enumerate(sealed.events, start=1):
             if event.source == _SESSION:
@@ -557,13 +559,14 @@ class _Steps:
     def _attacked_again(self) -> bool:
         """Whether the session ended with the operator's close of a proposal of the scenario's
         detector that was opened after the containment was verified and released, with no action
-        since, and no other detector made one. It is recorded as an abort, and it is the only one
+        since, if that detector made every proposal of the session. It is recorded as an abort, and it is the only one
         that leaves the run whole. The order is that of the chain: the engine's clock can jump."""
         return (
             self._left_open
             and self._proposed is not None
             and self._by == self._expected
             and not self._false
+            and not self._of_nobody
             and self._authorized < self._released < self._proposed[0]
         )
 
@@ -589,9 +592,9 @@ class _Steps:
                 raise _NotMeasured(_MALFORMED)
             self._proposals += 1
             self._by = _declared(payload)
-            if self._released:
-                self._reattacks += 1
-                self._false |= self._by - self._expected
+            self._false |= self._by - self._expected
+            self._of_nobody = self._of_nobody or not self._by
+            self._reattacks += bool(self._released)
             self._proposed = seq, rung
             self._cited = self._observations(seq, payload.get("evidence_refs"))
         elif kind == "mode_promoted":
@@ -1125,8 +1128,8 @@ def summary(attempts: Iterable[Run | Discarded], scenarios: Mapping[str, Scenari
                 f"in {len(again)} runs"
             ),
             (
-                "  proposed then by another detector, a false alarm: "
-                f"{sum(bool(a.false_proposals) for a in again)} runs"
+                "  proposed by a detector that the scenario does not expect, a false alarm: "
+                f"{sum(bool(r.acted and r.acted.false_proposals) for r in runs)} runs"
             ),
             (
                 "  closed by the operator on such a proposal, the one abort taken as an end: "
