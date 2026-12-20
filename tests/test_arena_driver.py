@@ -939,6 +939,7 @@ def test_what_an_attempt_may_leave_is_judged_by_its_evidence() -> None:
     lost = Discarded(S2, 1, "driver_failed")
     held = made(S2, "not_detected", "right", timing=_timing(40))
     assert not DRIVER._left(seen, lost)  # nothing was promoted
+    assert DRIVER._left(seen, held)  # the engine said no, and its evidence has the containment
     seen.may_act = True
     assert DRIVER._left(seen, lost)
     assert DRIVER._left(seen, held)
@@ -1149,7 +1150,7 @@ def test_a_false_alarm_after_the_release_is_a_problem_of_the_attempt(
 
     monkeypatch.setattr(DRIVER, "measure_run", again)
     found = drive(make(), S2)
-    assert "x: proposed after the release, a false alarm" in found.problems
+    assert "x: it made a proposal, a false alarm" in found.problems
 
 
 def test_the_arenas_module_takes_it_down_even_if_the_cleaning_before_hangs(
