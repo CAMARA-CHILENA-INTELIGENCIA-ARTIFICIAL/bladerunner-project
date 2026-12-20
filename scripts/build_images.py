@@ -56,7 +56,7 @@ CONFIGS = {
     "bladerunner-signer": ("controller.yaml",),
     CONFIG_PREFIX: ("controller.yaml",),
     "bladerunner-engine-config": ("controller.yaml",),
-    "bladerunner-cchia-config": ("controller.yaml",),
+    "bladerunner-cchia-config": ("cchia/controller.yaml",),
     "bladerunner-granter-config": ("granter.yaml",),
     "bladerunner-actuator-config": ("actuator.yaml",),
 }

@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1033,7 +1034,7 @@ def test_every_immutable_config_is_named_by_the_hash_of_its_content(prefix: str)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:10]
     assert config["metadata"]["name"] == f"{prefix}-{digest}"
     for deployment in IMMUTABLE_CONFIGS[prefix]:
-        spec = _named("Deployment", deployment)["spec"]["template"]["spec"]
+        spec = (_pod_with_cchia if "cchia" in prefix else _pod)(deployment)
         named = [v["configMap"]["name"] for v in spec["volumes"] if "configMap" in v]
         assert _of_prefix(prefix, named) == [config["metadata"]["name"]], deployment
 
@@ -1589,7 +1590,9 @@ def test_one_line_of_the_kustomization_turns_cchia_on() -> None:
     on = [{"name": "BLADERUNNER_CCHIA", "value": "on"}]
     spec = _pod_with_cchia("bladerunner-controller")
     assert {c["name"]: c.get("env") for c in spec["containers"]} == {
-        **{"controller": None, "engine": on, "cchia": None}
+        "controller": None,
+        "engine": on,
+        "cchia": None,
     }
     (granter,) = _pod_with_cchia("bladerunner-granter")["containers"]
     assert granter["env"] == on
@@ -1612,6 +1615,7 @@ def test_kustomize_renders_both_ways(tmp_path: Path) -> None:
     kubectl = shutil.which("kubectl")
     if kubectl is None:
         pytest.skip("needs kubectl")
+    in_order = partial(json.dumps, sort_keys=True)
     shutil.copytree(SYSTEM, tmp_path / "base")
     for components in ([], ["../base/cchia"]):  # as deploy/kind/up.sh turns it on
         overlay = tmp_path / f"overlay{len(components)}"
@@ -1622,7 +1626,11 @@ def test_kustomize_renders_both_ways(tmp_path: Path) -> None:
         )
         (overlay / "kustomization.yaml").write_text(text, encoding="utf-8")
         done = subprocess.run(
-            [kubectl, "kustomize", str(overlay)], capture_output=True, text=True, encoding="utf-8"
+            [kubectl, "kustomize", str(overlay)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
         )
         assert done.returncode == 0, done.stderr
         rendered = [d for d in yaml.safe_load_all(done.stdout) if d["kind"] == "Deployment"]
@@ -1635,11 +1643,13 @@ def test_kustomize_renders_both_ways(tmp_path: Path) -> None:
                 found = dict(_container(pods[name], container["name"]))
                 assert found.pop("image") == "bladerunner@sha256:" + "1" * 64
                 expected_one = {k: v for k, v in container.items() if k != "image"}
-                key = {"volumeMounts": sorted(found.pop("volumeMounts"), key=str)}
-                wanted = {"volumeMounts": sorted(expected_one.pop("volumeMounts"), key=str)}
+                key = {"volumeMounts": sorted(found.pop("volumeMounts"), key=in_order)}
+                wanted = {"volumeMounts": sorted(expected_one.pop("volumeMounts"), key=in_order)}
                 assert found == expected_one and key == wanted, container["name"]
             assert len(pods[name]["containers"]) == len(expected["containers"])
-            assert sorted(pods[name]["volumes"], key=str) == sorted(expected["volumes"], key=str)
+            assert sorted(pods[name]["volumes"], key=in_order) == sorted(
+                expected["volumes"], key=in_order
+            )
 
 
 def test_the_engines_cchia_section_names_its_container() -> None:

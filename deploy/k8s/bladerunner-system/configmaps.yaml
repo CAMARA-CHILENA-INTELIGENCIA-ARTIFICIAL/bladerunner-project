@@ -46,19 +46,15 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bladerunner-engine-config-1b33525281
+  name: bladerunner-engine-config-ffc280349d
   namespace: bladerunner-system
   labels:
     app.kubernetes.io/part-of: bladerunner
 immutable: true
 data:
   # controller_uid: the runAsUser of the controller container, the only peer of the engine socket.
-  # cchia: CCHIA's own container (ADR-017). "enabled" is the one switch of CCHIA in the deployment:
-  #   true   every session asks for its token and has its two passes in the cchia container;
-  #   false  no token is asked for and nothing is run; `status` says cchia "off". The container stays
-  #          up, idle, with no credential.
-  # To change it: edit the value here, run `python scripts/build_images.py --write-config-names` (this
-  # ConfigMap is immutable and named by its content) and apply the manifests.
+  # cchia: where CCHIA's own container is (ADR-017). Whether it runs is not said here: it is off
+  # unless kustomization.yaml names the cchia component.
   config.json: |
     {
       "cluster": "kind-bladerunner",
@@ -74,7 +70,6 @@ data:
       "controller_uid": 10001,
       "cchia": {
         "socket": "/run/bladerunner/cchia/cchia.sock",
-        "enabled": true,
         "container_uid": 10003,
         "output_dir": "/run/bladerunner/cchia-output",
         "entry": "/opt/cchia/scripts/cchia.py",

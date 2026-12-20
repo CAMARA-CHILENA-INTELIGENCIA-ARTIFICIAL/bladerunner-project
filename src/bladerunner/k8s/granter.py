@@ -191,6 +191,7 @@ REVOKE: Final = "revoke"
 REGRANT: Final = "regrant"
 CHECK_ISOLATION: Final = "check_isolation"
 CCHIA_TOKEN: Final = "cchia_token"
+CCHIA_OFF: Final = "cchia_off"
 GRANT_ACTIONS: Final = frozenset(
     {GRANT_OBSERVE, GRANT_CONTAIN, REVOKE, REGRANT, CHECK_ISOLATION, CCHIA_TOKEN}
 )
@@ -278,7 +279,9 @@ class Granter:
         cchia_wait_s: float = CCHIA_ANSWER_S,
         max_marks: int = MAX_MARKS,
         max_cchia_parts: int = MAX_CCHIA_PARTS,
+        cchia: bool = True,
     ) -> None:
+        """Without ``cchia`` a session gives CCHIA's account nothing, and no token is issued."""
         if type(namespaces) is not frozenset or not namespaces:
             raise ValueError("namespaces must be a non-empty frozenset")
         if any(type(n) is not str or not _LABEL.fullmatch(n) for n in namespaces):
@@ -290,6 +293,7 @@ class Granter:
         self._verifier = OrderVerifier(
             key, kind=KIND_GRANT, actions=GRANT_ACTIONS, clock=clock, not_before=clock()
         )
+        self._cchia = cchia
         self._cchia_wait_s = cchia_wait_s
         self._max_marks = max_marks
         self._cchia_parts = threading.BoundedSemaphore(max_cchia_parts)
@@ -326,6 +330,8 @@ class Granter:
         if order.action == CHECK_ISOLATION:
             return _outcome(lambda: self._check_isolation(order))
         if order.action == CCHIA_TOKEN:
+            if not self._cchia:
+                return GrantOutcome(False, CCHIA_OFF)
             return _outcome(lambda: self._cchia_token(order))
         return self._grant(order, expires_at, began)
 
@@ -353,6 +359,8 @@ class Granter:
             def cchia() -> GrantOutcome:
                 return self._regrant_cchia(order, expires_at)
 
+        if not self._cchia:
+            return outcome
         code = self._beside(order, cchia, began)
         if code == UNDO_FAILED:
             return GrantOutcome(False, UNDO_FAILED)

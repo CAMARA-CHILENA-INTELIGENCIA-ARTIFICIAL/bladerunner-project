@@ -1,0 +1,8 @@
+# CCHIA in the deployment (TASK-034, ADR-017). Off unless the kustomization names this component.
+# Before turning it on read "CCHIA in deployed sessions" in SECURITY.md: in M1 it shares the
+# controller pod's network, so a compromised CCHIA can make a containment fail while it runs.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - path: controller.yaml
+  - path: granter.yaml

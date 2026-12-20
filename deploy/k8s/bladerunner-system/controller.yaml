@@ -1,4 +1,4 @@
-# The controller pod (ADR-014 1; D5, as amended on 2026-12-10): three containers that share no
+# The controller pod (ADR-014 1; D5, as amended on 2026-12-10): two containers that share no
 # process namespace and run as different users.
 # - controller: everything hostile before it is an event: the target resolver, the sensor
 #   ingest (normalizer and a redaction worker per session), and the operator's socket for
@@ -10,12 +10,7 @@
 #   evidence and the cancel sender. No token. It mounts K_act, K_grant and the immutable signer
 #   ConfigMap, serves a Unix socket in the engine-socket emptyDir that answers the controller's
 #   uid only, and mounts the resolver-socket emptyDir read-only to reach the controller.
-# - cchia (ADR-017 item 8): the CCHIA Security Compiler, third-party code that reads the suspect's
-#   namespace with each run's short-lived token, which the engine sends it. It mounts no token, no
-#   key, no signer and no evidence (tests/test_k8s_manifests.py lists all it may mount), only: its
-#   config, the API server's CA, the socket it answers the engine on, a memory volume of its own
-#   for the run's folder and kubeconfig, its own /dev/shm, and the memory volume of its output,
-#   which the engine mounts read-only. Nothing it can write is on the node's disk.
+# A third, cchia, runs only if kustomization.yaml names the component cchia/ (ADR-017, amendment 2).
 # The policy files are mounted one by one with subPath: a ConfigMap volume serves each key as a
 # symlink, which the policy loader refuses (not a regular file).
 # One replica, recreated rather than rolled, so two controllers never run at once.
@@ -193,51 +188,8 @@ spec:
               readOnly: true
             - name: evidence
               mountPath: /var/lib/bladerunner/evidence
-            # The engine connects to CCHIA's socket and copies its output; it writes in neither.
-            - name: cchia-socket
-              mountPath: /run/bladerunner/cchia
-              readOnly: true
-            - name: cchia-output
-              mountPath: /run/bladerunner/cchia-output
-              readOnly: true
             - name: engine-tmp
               mountPath: /tmp
-        - name: cchia
-          image: bladerunner:0.1.0@sha256:2df0650acec710bd703801e5ee1ba10cba600d3defba1261a3e439123382ac2e
-          imagePullPolicy: IfNotPresent
-          command: ["bladerunner-cchia", "--config", "/etc/bladerunner/cchia/config.json"]
-          securityContext:
-            runAsUser: 10003
-            runAsGroup: 10003
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-            seccompProfile:
-              type: RuntimeDefault
-          resources:
-            requests: {cpu: 100m, memory: 256Mi}
-            limits: {cpu: "1", memory: 1Gi}
-          volumeMounts:
-            - name: cchia-config
-              mountPath: /etc/bladerunner/cchia
-              readOnly: true
-            - name: cchia-api-ca
-              mountPath: /etc/bladerunner/api
-              readOnly: true
-            - name: cchia-socket
-              mountPath: /run/bladerunner/cchia
-            - name: cchia-work
-              mountPath: /run/bladerunner/cchia-work
-            - name: cchia-output
-              mountPath: /run/bladerunner/cchia-output
-            # Its own: without it, /dev/shm is the pod's, shared by the three containers.
-            - name: cchia-shm
-              mountPath: /dev/shm
-          # The kubelet mounts a file of the node's disk here, with no limit and writable by any
-          # uid. /root is 0700 in the image, so nothing of this container reaches it.
-          terminationMessagePath: /root/termination-log
-          terminationMessagePolicy: File
       volumes:
         - name: kube-api-access
           projected:
@@ -261,16 +213,7 @@ spec:
             name: bladerunner-controller-config-01f07ced97
         - name: engine-config
           configMap:
-            name: bladerunner-engine-config-1b33525281
-        - name: cchia-config
-          configMap:
-            name: bladerunner-cchia-config-208b363732
-        # The API server's CA alone: no token is projected next to it.
-        - name: cchia-api-ca
-          configMap:
-            name: kube-root-ca.crt
-            items:
-              - {key: ca.crt, path: ca.crt}
+            name: bladerunner-engine-config-ffc280349d
         - name: signer
           configMap:
             name: bladerunner-signer-5528777952
@@ -310,27 +253,6 @@ spec:
             medium: Memory
             sizeLimit: 1Mi
         - name: resolver-socket
-          emptyDir:
-            medium: Memory
-            sizeLimit: 1Mi
-        - name: cchia-socket
-          emptyDir:
-            medium: Memory
-            sizeLimit: 1Mi
-        # The run's folder (at most 64 MiB, MAX_OUTPUT_BYTES, with its output), its kubeconfig and
-        # the copy of kubectl it checks (60 MB).
-        - name: cchia-work
-          emptyDir:
-            medium: Memory
-            sizeLimit: 192Mi
-        # In memory, as all that cchia can write: a disk emptyDir does not stop a write at its
-        # sizeLimit, the kubelet evicts the whole pod, with the engine and its evidence. One in
-        # memory is full, and the write fails.
-        - name: cchia-output
-          emptyDir:
-            medium: Memory
-            sizeLimit: 96Mi
-        - name: cchia-shm
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi

@@ -24,3 +24,6 @@ resources:
   - granter.yaml
   - actuator.yaml
   - networkpolicies.yaml
+# The one switch of CCHIA (ADR-017, amendment 2; docs/deployment.md). Off: no cchia container, no
+# rights for its account in any session, and each session records cchia_off. On: [cchia].
+components: []

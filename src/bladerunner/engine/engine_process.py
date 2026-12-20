@@ -11,9 +11,9 @@ session's signed extension), one ``RemoteActuator`` per
 action of the policy, ``K_act`` for the orders, the process's ``CancelSender`` and the remote
 resolver, which asks the controller on ``resolver_socket`` and accepts only a server whose uid
 is ``controller_uid`` (the engine mounts that folder read-only). It answers the operator's
-commands the controller relays (``engine.operator``). With a ``cchia`` section in its config it
+commands the controller relays (``engine.operator``). Turned on (``BLADERUNNER_CCHIA``), it
 has the CCHIA Security Compiler run in every session, in CCHIA's own container and never here
-(``cchia_assessor``, ADR-017 item 8); without one no session is assessed, and ``status``
+(``cchia_assessor``, ADR-017 item 8); off, every session records ``cchia_off``, and ``status``
 says ``cchia: "off"``.
 Until TASK-016 brings the containment checker there is none (``NoContainmentChecker``): a
 containment is recorded as unverified, never as held or failed. It serves the engine socket, answered only to ``controller_uid``.
@@ -21,8 +21,9 @@ containment is recorded as unverified, never as held or failed. It serves the en
 
 from __future__ import annotations
 
+import os
 import socket
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,7 +35,12 @@ from bladerunner.config import SignerConfig, start_signer
 from bladerunner.controller.files import load_order_key
 from bladerunner.controller.processes import ENGINE_SOCKET_MODE, SocketService, _main
 from bladerunner.controller.server import checked_unix_client
-from bladerunner.controller.settings import CchiaSettings, EngineSettings
+from bladerunner.controller.settings import (
+    CchiaSettings,
+    ConfigError,
+    EngineSettings,
+    cchia_switch,
+)
 from bladerunner.controller.wire import Handler
 from bladerunner.engine.operator import Operations, operator_handlers
 from bladerunner.engine.resolver import RemoteTargetResolver
@@ -56,9 +62,9 @@ CONNECT_TIMEOUT_S = 2.0
 
 def cchia_assessor(section: CchiaSettings | None, token: TokenSource) -> Assessor | None:
     """The sessions' CCHIA assessor from the config's ``cchia`` section, which runs CCHIA in its own
-    container with the ``token`` of each run; None without one, or with it turned off. An unusable schema raises
+    container with the ``token`` of each run; None without one. An unusable schema raises
     ``ValueError``: the engine does not start (fail closed)."""
-    if section is None or not section.enabled:
+    if section is None:
         return None
     path, uid = Path(section.socket), section.container_uid
     return ContainerAssessor(
@@ -181,8 +187,13 @@ def build_engine(
     *,
     load_key: KeyLoader | None = None,
     connect_controller: Callable[[], socket.socket] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> EngineRuntime:
-    """The engine process: its signer first, then the policy, the keys and the sessions."""
+    """The engine process: its signer first, then the policy, the keys and the sessions. Its
+    sessions run CCHIA only if ``env`` says so (``settings.cchia_switch``)."""
+    cchia = cchia_switch(env or {})
+    if cchia and settings.cchia is None:
+        raise ConfigError("CCHIA is turned on without the cchia section that names its container")
     load_key = load_key or load_order_key
     signer = start_signer(Path(settings.signer_config))  # before any verifier: fail closed
     policy = load_policy(Path(settings.policy_dir))
@@ -207,7 +218,8 @@ def build_engine(
         extension_verifiers=production_extensions(policy, nonces, resolver),
         promotion_verifiers=production_promotions(policy, nonces, resolver),
         signer_config=str(signer.config_path),
-        assessor=cchia_assessor(settings.cchia, grants.ask_cchia_token),
+        assessor=cchia_assessor(settings.cchia if cchia else None, grants.ask_cchia_token),
+        cchia_off=not cchia,
     )
 
     def ping(args: object) -> object:
@@ -224,4 +236,9 @@ def build_engine(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    return _main(argv, "bladerunner-engine", EngineSettings.load, build_engine)
+    return _main(
+        argv,
+        "bladerunner-engine",
+        EngineSettings.load,
+        lambda settings: build_engine(settings, env=os.environ),
+    )

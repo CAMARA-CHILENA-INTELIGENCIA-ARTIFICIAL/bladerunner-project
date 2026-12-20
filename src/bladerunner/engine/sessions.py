@@ -334,6 +334,7 @@ class EngineSessions:
         signer_config: str | None = None,
         evidence_quota: int = EVIDENCE_QUOTA_BYTES,
         assessor: Assessor | None = None,
+        cchia_off: bool = False,
     ) -> None:
         """``extension_verifiers`` gives each session its extension verifier; without it every
         extension is denied. ``promotion_verifiers`` gives each its promotion verifier (ADR-015);
@@ -344,7 +345,10 @@ class EngineSessions:
         what is under ``evidence_root`` already counts.
         ``assessor`` runs CCHIA before and after each session (ADR-017); the before-pass runs once
         the session is registered and its grants asked for, outside the registry's lock. Without
-        it no session is assessed, and ``assessed`` says so."""
+        it no session is assessed, and ``assessed`` says so; with ``cchia_off`` each session
+        records that the configuration turned CCHIA off."""
+        if cchia_off and assessor is not None:
+            raise ValueError("CCHIA cannot be off and have an assessor")
         if type(cancel_sender) is not CancelSender:
             raise TypeError("cancel_sender must be a CancelSender")
         if type(grant_sender) is not GrantSender:
@@ -367,6 +371,7 @@ class EngineSessions:
         self._sensor_statuses: dict[str, dict[tuple[str, str, str], str]] = {}
         self._factory = engine_factory
         self._assessor = assessor
+        self._cchia_off = cchia_off
         self._clock = clock or SystemClock()
         self._max = max_sessions
         self._lock = threading.Lock()
@@ -462,6 +467,8 @@ class EngineSessions:
                 assess_before=False,  # below, without the registry's lock (ADR-017 item 4)
             )
             try:
+                if self._cchia_off:
+                    session.record_cchia_off()
                 engine = self._factory(
                     EngineParts(
                         self._policy, self._resolver, self._sender, self._clock, self._grants

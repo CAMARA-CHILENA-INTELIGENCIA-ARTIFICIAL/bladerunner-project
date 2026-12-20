@@ -50,6 +50,7 @@ AFTER_PASS_MIN_S = 10.0
 CCHIA_TYPES = ("cchia_assessment", "cchia_unavailable")
 # How CCHIA's own rights went with a grant order, as the granter answered (ADR-017 item 2).
 CCHIA_RIGHTS = "cchia_rights"
+CCHIA_OFF = "cchia_off"  # the configuration turned CCHIA off: it was not run, nothing was looked at
 _RIGHTS_ORDERS = ("grant_observe", "regrant")
 _RIGHTS_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 OBSERVATION_GAP = "observation_gap"
@@ -357,6 +358,18 @@ class _Assessment:
             return self._write(_session._SESSION, CCHIA_RIGHTS, payload)
 
         return self._run(write, _session.EvidenceError, wait=True)
+
+    def record_cchia_off(self) -> str:
+        """Write that the configuration turned CCHIA off (``cchia_off``): neither an assessment nor a
+        pass that failed (``cchia_unavailable``). ``EvidenceError`` once the session is closed."""
+
+        def write() -> str:
+            if self._position is State.CLOSED:
+                raise _session.EvidenceError("the session is closed")
+            payload = {"status": "not_run", "reason": "disabled_by_configuration"}
+            return self._write(_session._SESSION, CCHIA_OFF, payload)
+
+        return self._run(write, _session.EvidenceError)
 
     def assess_before(self) -> None:
         """Run the before-pass of a session built with ``assess_before=False``: once, with the
