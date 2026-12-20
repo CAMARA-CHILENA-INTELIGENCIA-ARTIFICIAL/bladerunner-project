@@ -222,6 +222,16 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   Where the record of a pin was deleted the evidence's value is restored all the same, with
   `*_record_missing`: that may remove a pause the owner put there since on purpose. A pin whose
   answer was lost, on an object still held, is never taken for absent: the release is partial.
+  On a Deployment or an HPA that a Flux Kustomization applies, the suspension also sets
+  `kustomize.toolkit.fluxcd.io/reconcile: disabled`, which freezes the whole object: no new image and
+  no deletion reach it, and its Kustomization still reports Ready. `contain_grant` says it before
+  any action (`gitops_object_held`; `no_sign_of_flux` means only that the labels are not there), and
+  `gitops_reverify_s` of `policies/policy.json` (120 s; set it above Flux's interval) after a pin the
+  evidence says whether the pins held (`gitops` in `containment_rechecked`). The release removes the
+  annotation first, unless it was there before, and does not wait for Flux: Bladerunner may stay
+  the owner of a field it restored (`gitops_fields_may_stay_owned`), and removing that field from
+  Git then has no effect. An object dropped from Git meanwhile stays with nothing managing it.
+  For Helm, Argo CD or another controller nothing is set: pause it yourself before the suspension.
   A containment in `verifying` gives no bytes to sign (`not_releasable`). It stays there with no
   verdict while an earlier Calico policy lives in the namespace (`earlier_policy_present`), or after
   a single reading that failed: the verification is not repeated in M1. Its way out is the abort and

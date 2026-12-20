@@ -352,7 +352,17 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     isolation: declared and detectable, not prevented. A pin retried after that answers
     `*_pin_reverted`, never `*_pin_present` (a pin is said in place only while the object holds the
     pinned value, read back from the API's answer), and the session's repeated verification
-    (ADR-016 item 7) reports `pin_reverted`. The ReplicaSet is never pinned: the
+    (ADR-016 item 7) reports `pin_reverted`. On a Deployment or an HPA that carries both labels of
+    a Flux Kustomization, the pin's own patch adds `kustomize.toolkit.fluxcd.io/reconcile: disabled`
+    (ADR-016 item 8, `k8s/gitops.py`), measured to hold the pins 40 of 40 times. It freezes the
+    whole object: while it is there Flux applies no security fix and no deletion to it, and still
+    reports Ready. The grant says so before any action (`gitops_object_held`; without the labels,
+    `no_sign_of_flux`, which is not "not managed": they can be removed or copied, and whoever can
+    write them can have an object of theirs frozen by a suspension). The admission takes that one
+    key and value only with a pin, but it cannot tell the session's from the owner's: a compromised
+    actuator could remove an owner's `disabled` from an object its contain Role names. Helm, Argo CD
+    and other controllers were not measured (`not_achievable`): their objects are not annotated and
+    may undo a pin, which the repeated verification reports. The ReplicaSet is never pinned: the
     pod deletion cost is not admitted, and on a pod that is not Ready it would not protect it
     anyway (`pin_replicaset_not_admitted`, `pin_replicaset_ineffective_notready`);
   - each pin records the prior value in the annotation `bladerunner.io/pin-<session>` of the

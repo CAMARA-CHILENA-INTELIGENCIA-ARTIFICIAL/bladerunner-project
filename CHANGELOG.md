@@ -6,6 +6,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Flux does not undo a containment (TASK-016, ADR-016 item 8). On a Deployment or an HPA with both
+  labels of a Flux Kustomization, the patch that pins it also sets
+  `kustomize.toolkit.fluxcd.io/reconcile: disabled`; the grant declares it before any action
+  (`gitops_object_held`, or `no_sign_of_flux`). One that was there is kept and never removed. The
+  signed release gains the step `gitops`, before the pins, and removes only what the evidence says
+  is the session's. `bladerunner-actuator-writes` admits that key and value with a pin only, and
+  its removal. `gitops_reverify_s` (120) in `policies/policy.json`, a new required field, is when
+  the evidence says whether those pins held. Helm, Argo CD and others: `not_achievable`, a person's
+  step. Kind tests `tests/integration/test_gitops_kind.py`, without Flux.
+- An action that hangs cannot keep a session open (K16, `tests/integration/test_hung_action_kind.py`).
 - Before hostile agents run (TASK-026, D25 and D26). The controller refuses a pod that runs with uid,
   gid or group 61000, as the kubelet reports it (`target_runs_as_sensor_uid`), or whose identity is not
   known (`target_identity_unknown`, a pod that has yet to run included), and looks again once the

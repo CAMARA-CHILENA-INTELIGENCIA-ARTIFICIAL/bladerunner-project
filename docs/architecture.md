@@ -62,7 +62,8 @@ may create or delete (its name, session label and Deny shape; no update),
 `bladerunner-isolation-policy` checks the selector of every Calico policy labelled with a session
 against that session's contain Role, its parameter (the narrow form, or the wide one with the hash
 the Role holds; no Role, or two, refuses), and `bladerunner-actuator-writes` pins the fields it may
-change (never the pod deletion cost or an HPA's bounds). `bladerunner-hpa-pin` has the contain Role as
+change (never the pod deletion cost or an HPA's bounds; of other annotations than
+`bladerunner.io/`'s, only Flux's `reconcile: disabled`, with a pin, and its removal). `bladerunner-hpa-pin` has the contain Role as
 parameter too: the HPA is pinned only from the values the granter wrote there, and returns only to
 them. `deploy/kind/up.sh` checks each binding
 and the parameter reference of the isolation policy's, and compares the whole spec of every
@@ -72,7 +73,10 @@ with its prior value recorded on the object in the same patch and answered for t
 evidence; a pin is reported in place only while the object holds it, a release takes the prior
 value from its caller, and every answer of the API is a code (`not_applicable` only for a 404 of
 the verb's own object: the Deployment's release works after its pod was replaced, ADR-016 item
-9); the ReplicaSet is not pinned. Two more, scoped to the huntable
+9); the ReplicaSet is not pinned. On an object with both labels of a Flux Kustomization the same
+patch adds the annotation that keeps Flux from undoing the pin (`k8s/gitops.py`, ADR-016 item 8);
+the grant says before any action which objects that would freeze (`scope.gitops` in
+`contain_grant`). Two more, scoped to the huntable
 namespaces, keep namespace users from undoing an isolation: `bladerunner-quarantine-label` (only
 the actuator changes a quarantined pod's quarantine label, nobody its `pod-template-hash`) and
 `bladerunner-calico-precedence` (no other Calico policy in another tier or at order 10 or below).
@@ -894,7 +898,9 @@ decision outside `enforce`, a second line behind `evaluate`.
    adds them to `action_finished` after its own. They say what was applied, never that it held:
    checking the isolation again is a later step. The same actuator (`ContainActuator`) runs
    `suspend`, rung 1 (D10, ADR-016 item 5): the pins of the Deployment and the HPA with their
-   prior values as notes (`scale_not_pinned`, never rung 1, for an HPA it could not pin), the
+   prior values as notes (`scale_not_pinned`, never rung 1, for an HPA it could not pin; on an
+   object of Flux's, `*_gitops_held`, or `*_gitops_already_held` or `*_gitops_not_held` for an
+   annotation that was there), the
    same isolation, its read back
    (`ScopedCluster.isolation_held` and the pod's label), and only then the stopper
    (`k8s/suspend.py`), with the stopper image and the nodes' `ptrace_scope` from its config. It
@@ -909,8 +915,9 @@ decision outside `enforce`, a second line behind `evaluate`.
 5. For `suspend`, `action_finished` also carries `signal_sent` (`policy/suspension.py`): true
    whenever a stopper may have run, for the release (`policy/release_turn.py`,
    `k8s/release.py`): a signed `release_containment` becomes an order of its own, with the prior
-   values of the session's first pins, whose steps run in order (resume, policy, label, pins) and
-   stop at the first whose effect is not seen. Complete, it takes the verified rung to 0 and
+   values of the session's first pins, whose steps run in order (resume, policy, label, gitops,
+   pins) and stop at the first whose effect is not seen. `gitops` removes Flux's annotation where
+   the evidence says it is the session's. Complete, it takes the verified rung to 0 and
    disarms the watch; partial, it keeps what is in place in sight. `verify` records the rung reached: rung 1
    only for `suspended_and_isolated` and a check that held, rung 2 (the isolation) for any other
    answer that held, with `suspension` and `suspension_reason`, and rung 1 failed when the check

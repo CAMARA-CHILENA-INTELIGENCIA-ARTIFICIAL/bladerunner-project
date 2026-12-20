@@ -377,9 +377,17 @@ records them if the evidence was copied):
   earlier session's pin): that is the oldest. Restore those values, then remove the records:
   `kubectl -n "$NS" annotate deployment "$DEPLOY" "bladerunner.io/pin-$SESSION"-` and the same
   for `horizontalpodautoscalers.autoscaling "$HPA"`
-- A Flux annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled` on the Deployment or the
-  HPA, if the actuator set one:
-  `kubectl -n "$NS" annotate deployment "$DEPLOY" kustomize.toolkit.fluxcd.io/reconcile-`
+- The Flux annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled` on the Deployment and the
+  HPA, if the actuator set it: the `action_finished` of a `suspend` then has `deployment_gitops_held`
+  or `hpa_gitops_held`. With `*_gitops_already_held` it was the owner's: leave it. If neither says
+  (the answer was lost, `gitops_release_prior_unknown`), ask the object's owner. Remove it before
+  the pins above, or Flux keeps the object frozen, with no new image and no deletion, while its
+  Kustomization reports Ready:
+  `kubectl -n "$NS" annotate deployment "$DEPLOY" kustomize.toolkit.fluxcd.io/reconcile-` and the
+  same for `horizontalpodautoscalers.autoscaling "$HPA"`. If the object was dropped from Git, or its
+  Kustomization deleted, meanwhile, it stays with nothing managing it: decide what to do with it.
+  A pin made by hand with `kubectl patch` on an object that Flux manages is reverted at its next
+  interval unless the annotation is there
 - Processes left stopped by a suspend (the agent's processes in state `T`): after the shutdown no
   session exists to send the signed resume. Resume them from inside the agent's own container,
   which runs as their uid, with `kubectl -n "$NS" exec "$POD" -c "$CONTAINER" -- kill -CONT -1` (or
