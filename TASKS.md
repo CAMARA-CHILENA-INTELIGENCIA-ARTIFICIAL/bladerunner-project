@@ -216,20 +216,21 @@
   - [ ] The image build enforces the pin of the skill folder
         (`tests/test_cchia_vendor.py::test_the_image_lists_are_the_blobs_of_the_pinned_commit`,
         `tests/test_k8s_manifests.py::test_the_image_ships_the_pinned_cchia_and_kubectl`).
-  - [ ] The `cchia` section names only the image's installed paths, and the
-        deployment ships none until CCHIA has its own container
+  - [ ] The `cchia` section names CCHIA's own container and only the image's
+        installed paths
         (`tests/test_engine_process.py::test_the_cchia_section_is_checked_field_by_field`,
-        `tests/test_k8s_manifests.py::test_the_deployed_engine_runs_no_cchia_until_its_own_container`).
+        `tests/test_k8s_manifests.py::test_the_engines_cchia_section_names_its_container`).
   - [ ] CCHIA runs in its own container of the controller pod (own uid, no key
         or evidence volume, read-only root) before any collector is turned on
-        (e4; tests to be written there).
+        (`tests/test_k8s_manifests.py::test_the_cchia_container_holds_no_token_no_key_no_signer_and_no_evidence`,
+        `tests/test_cchia_container_docker.py::test_a_hostile_run_outlives_nothing_and_reaches_nothing`).
   - [ ] `session.close` of an observing session is a close, not an abort
         (`tests/test_engine_operator.py::test_close_of_an_observing_session_is_a_close_not_an_abort`).
   - [ ] `bladerunner-ctl hunt close` and the controller's relay wait for the
         after-pass (`tests/test_controller_ctl.py::test_hunt_close_waits_for_the_after_pass_deadline`).
-  - [ ] The engine builds a CCHIA assessor from its configuration, and without
+  - [ ] The engine hands CCHIA to its container, as configured, and without
         a `cchia` section it has none and `status` says so
-        (`tests/test_engine_process.py::test_the_engine_builds_a_cchia_assessor_from_its_config`,
+        (`tests/test_engine_process.py::test_the_engine_hands_cchia_to_its_container_never_to_its_own_process`,
         `::test_without_a_cchia_config_sessions_have_no_assessor_and_status_says_so`).
   - [ ] The image ships the pinned CCHIA and `kubectl`, and the CCHIA venv is
         installed from wheels only

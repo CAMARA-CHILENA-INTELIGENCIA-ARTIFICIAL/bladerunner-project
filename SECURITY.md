@@ -645,16 +645,24 @@ proposer's claim.
   opens, outside the registry's lock, and the after-pass on `hunt close` of an observing session,
   bounded by the remaining TTL. Its output is hostile data and never reaches the policy engine or
   an actuator. An abort kills a run in progress; abort and TTL expiry record no after-pass.
-- No deployment turns CCHIA on until it runs in a container of its own, without the engine's keys
-  (ADR-017 item 8): run in the engine it could read `K_act` and `K_grant`. The shipped ConfigMap
-  has no `cchia` section and the engine refuses to load one until then (`status` says
-  `cchia: "off"`).
+- CCHIA runs in a container of its own in the controller pod (`cchia`, uid 10003, ADR-017 item 8):
+  read-only root, no capability, no ServiceAccount token, no key, no signer, no evidence. It gets
+  each run's token from the engine and keeps it in a 0600 kubeconfig, in a memory volume of its own,
+  for that run only. Between runs every process but the container's own is killed; if one survives
+  the container ends and is started afresh. The engine treats it as hostile: it copies its output
+  under limits, following no link, checks it and seals only the redacted copy.
+- What that container can still do if CCHIA is compromised: read what the run's token reads (the
+  session's namespace, `get` and `list`), send it anywhere, since the pod's egress is not
+  restricted in M1, and say false things in its assessment, which feeds no decision. It shares the
+  pod's network, so it can reach the granter and the actuator, which refuse it: it has no key.
 - CCHIA's account reads the namespace only while a session lasts, through the session's own Role
   `br-<session>-cchia` (`get` and `list`, no Secrets, ConfigMaps or logs). The admission policies
   bound that Role, not who asks for it: a compromised granter can give `bladerunner-cchia` those
   reads in any huntable namespace for up to 8 h, and ask for tokens of that account.
-- Until TASK-034 e4 the collectors are off, so a deployed assessment covers no cluster check
-  (`NOT_ASSESSED`), and says so.
+- The sealed files are not CCHIA's own: a file that is not JSON, or that the redactor does not take
+  (256 KiB as compact JSON), is withheld, and `engine-record.json` lists every original with its
+  sha256. If that is the assessment, as in a namespace with many pods, the pass records
+  `redaction_failed`: no evidence, never "no findings".
 - A run's output and working folder are bounded (64 MiB and 10 000 entries, measured while it
   runs, soft between two measures) and charged to the evidence quota; past that the output is
   removed within 5 s and never sealed, and what is left is declared (`output_removed: false`) or

@@ -513,9 +513,8 @@ and it never makes a session "clean".
   both on kind. In a deployed session (TASK-034, ADR-017) the image carries the pinned skill
   folder at `/opt/cchia`, its venv (wheels only) at `/opt/cchia-venv` and a pinned `kubectl` at
   `/opt/cchia-bin/kubectl`, and an optional `cchia` section of the engine's configuration names
-  only those paths. CCHIA stays off in the deployment until it runs in a container of its own,
-  without the engine's keys (ADR-017 item 8, TASK-034 e4): the shipped ConfigMap has no `cchia`
-  section, the engine refuses to load one until then, and its `status` says `cchia: "off"`.
+  only those paths. The shipped section names CCHIA's own
+  container, and without the section `status` says `cchia: "off"`.
 - **When.** `HuntSession(assessor=CchiaAssessor(config))` records a `cchia_assessment` or
   `cchia_unavailable` session event for `before` (after `session.json`) and for `after` (just
   before the closing transition and the seal). The after-pass runs only on a normal close (the
@@ -559,8 +558,10 @@ and it never makes a session "clean".
   carries it apart, as a code, and the engine records it (`cchia_rights`: the order, the outcome
   and the expiry) without sending the grant again. Without CCHIA's binding the granter issues no
   token (`no_cchia_binding`) and the pass has no credential.
-- **Not yet.** CCHIA's own container, before any collector runs in a deployment (TASK-034 e4,
-  ADR-017): the granter's token order (`cchia_token`) exists and nothing calls it.
+- **In a deployment** CCHIA runs in its own container, `cchia` of the controller pod (ADR-017 item 8;
+  `cchia.container`), and `cchia.remote` is the engine's assessor: token, turn (one run at a time),
+  run, copy, redaction, record. Reasons of its own: `no_credential`, `busy`, `container_unavailable`,
+  `container_lost`, `leftover_process`, `manifest_mismatch`, `redaction_failed`.
 
 ## Signed approval
 

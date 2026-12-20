@@ -223,7 +223,7 @@ done
 # each prefix (the prefix alone or with one suffix, never a longer name) are deleted.
 configmaps="$(k -n bladerunner-system get configmap -o name | tr -d '\r')"
 for prefix in bladerunner-signer bladerunner-controller-config bladerunner-engine-config \
-    bladerunner-granter-config bladerunner-actuator-config; do
+    bladerunner-cchia-config bladerunner-granter-config bladerunner-actuator-config; do
   current="$(grep -oE "name: $prefix-[0-9a-f]{10}\b" "$work/bladerunner-system.yaml" \
     | sed 's/^name: //' | sort -u)"
   [ -n "$current" ] && [ "$(printf '%s\n' "$current" | wc -l)" -eq 1 ] \
