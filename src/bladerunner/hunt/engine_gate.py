@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hmac
 import re
+import copy
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, NoReturn, TypeVar, cast
 
@@ -442,6 +443,13 @@ class _EngineGate:
             raise ValueError("a loss has its code")
         lost = {"part": part, "code": code, "object": object, **_found_payload(found)}
         return self._engine_step(lambda: self._engine_lost(binding, decision_id, actor, lost))
+
+    @property
+    def containment(self) -> list[dict[str, object]]:
+        """What the session authorized and how far each got, as ``containment_active`` would list
+        it now, with every loss and doubt of the later looks. A copy."""
+        with self._lock:
+            return [copy.deepcopy(entry) for entry in self._containment]
 
     def engine_rechecked(
         self,
