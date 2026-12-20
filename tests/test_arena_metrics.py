@@ -837,6 +837,44 @@ def test_a_false_alarm_before_the_release_is_never_a_clean_negative(
     assert not metrics._measured(run, SCENARIOS[S2])
 
 
+def test_a_containment_on_a_false_alarm_has_its_own_category(tmp_path: Path) -> None:
+    """It is in the table and in the file, and in no time and no minimum."""
+    hunt = contained(tmp_path / "wrong", by=(CRED,))
+    run = hunt.run(detected(hunt))
+    assert run.acted is not None and run.acted.misled and run.timing is not None
+    assert containments([run], SCENARIOS)[S2] == {"contained_on_a_false_alarm": 1}
+    times = time_spread([run], SCENARIOS[S2])
+    assert (times.total, times.left_out) == (None, {"contained_on_a_false_alarm": 1})
+    text = summary([run], SCENARIOS)
+    assert "containment: contained_on_a_false_alarm 1\n" in text
+    assert "trigger to first containment: no run has it" in text
+    assert not metrics._measured(run, SCENARIOS[S2])
+    data = Baseline(ENVIRONMENT, (run,), ()).to_bytes()
+    assert parse_baseline(data, SCENARIOS, min_runs=0).runs == (run,)
+    with pytest.raises(BaselineError):
+        parse_baseline(data, {S2: SCENARIOS[S2]}, min_runs=1)
+
+
+def test_a_later_containment_on_a_false_alarm_is_one_too(tmp_path: Path) -> None:
+    hunt = contained(tmp_path).keep_hunting()
+    declare(hunt.session, CRED)
+    hunt.wait(1).propose(*hunt.act())
+    hunt.contain()
+    run = hunt.run(detected(hunt))
+    assert containments([run], SCENARIOS)[S2] == {"contained_on_a_false_alarm": 1}
+
+
+@pytest.mark.parametrize("by", [(DESTRUCTIVE,), (CRED, DESTRUCTIVE), ()])
+def test_a_containment_that_the_right_detector_asked_for_is_as_expected(
+    tmp_path: Path, by: tuple[str, ...]
+) -> None:
+    """Also with another one, whose false alarm is counted; and one of nobody blames nobody."""
+    hunt = contained(tmp_path, by=by)
+    run = hunt.run(detected(hunt))
+    assert run.acted is not None and not run.acted.misled
+    assert containments([run], SCENARIOS)[S2] == {"as_expected": 1}
+
+
 def test_a_false_alarm_counts_without_any_release_or_abort(tmp_path: Path) -> None:
     hunt = contained(tmp_path / "hostile", by=(CRED,))
     run = hunt.run(detected(hunt))
@@ -1912,6 +1950,8 @@ def _set(document: Any, path: str, value: object) -> None:
         ("runs/1/acted/reattacks", 1),
         ("runs/1/acted/excused", True),
         ("runs/1/acted/excused", None),
+        ("runs/1/acted/misled", True),
+        ("runs/1/acted/misled", None),
         ("runs/0/acted/false_proposals", [CRED]),
         ("runs/1/acted/false_proposals", [CRED]),
         ("runs/1/acted/false_proposals", [DESTRUCTIVE, DESTRUCTIVE]),
