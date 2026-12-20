@@ -1679,9 +1679,9 @@ def test_links_are_not_a_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     open_store(tmp_path, events=2)
     folder = tmp_path / ID
     assert evidence.verify_prefix(folder, 2) is not None
-    real = evidence._is_link
+    real = evidence.is_link
     target = folder / name if name else folder
-    monkeypatch.setattr(evidence, "_is_link", lambda path: path == target or real(path))
+    monkeypatch.setattr(evidence, "is_link", lambda path: path == target or real(path))
     assert evidence.verify_prefix(folder, 2) is None
     if name == "events/000002.json":
         assert evidence.verify_prefix(folder, 1) is not None  # the link is after the checkpoint

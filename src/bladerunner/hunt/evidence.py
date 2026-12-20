@@ -33,6 +33,7 @@ event (sorted keys, ASCII escapes). Without a worker the observation is redacted
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -356,10 +357,15 @@ def declare_restart(
 
     It seals nothing: an interrupted session never looks like one that closed. None, and nothing
     written, if the session is sealed, its chain is not intact (the writer died in a write, or the
-    evidence was changed) or the disk fails. ``payload`` is the caller's fixed codes, stored as
-    given: nothing here redacts it.
+    evidence was changed), it is a link, or the disk fails. ``payload`` is the caller's fixed
+    codes, stored as given: nothing here redacts it.
+
+    The event is written whole beside the session's folder and then placed under its name at once,
+    never over a file: a disk that fills up, or a process that dies at any point, leaves the chain
+    as it was or with the whole event. A file left beside it is removed by the next call.
     """
     path = Path(os.path.abspath(path))
+    partial = path.with_name(f".{path.name}.{ENGINE_RESTARTED}.partial")
     last: dict[str, object] = {}
 
     def keep(_: int, event: dict[str, object]) -> None:
@@ -367,6 +373,9 @@ def declare_restart(
         last.update(event)
 
     try:
+        _discard(partial)
+        if any(is_link(folder) for folder in (path, path / _EVENTS)):
+            return None
         if os.path.lexists(path / _MANIFEST):
             return None
         seq, _ = chain_head(path)
@@ -388,7 +397,14 @@ def declare_restart(
                 "payload": dict(payload),
             }
         )
-        _write_new(path / f"{citation}.json", data)
+        try:
+            _write_new(partial, data)
+            _sync(partial)
+            os.link(partial, path / f"{citation}.json")  # at once, and it never replaces a file
+        except OSError:
+            _discard(partial)
+            return None
+        _discard(partial)
     except (EvidenceError, OSError):
         return None
     return citation, len(data)
@@ -440,7 +456,7 @@ def timeline(path: Path, *, source: str | None = None) -> list[dict[str, Any]]:
 
 def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> None:
     for folder in (path, path / _EVENTS):
-        if _is_link(folder) or not folder.is_dir():
+        if is_link(folder) or not folder.is_dir():
             problems.append(f"{folder.name!r}: missing, or not a directory")
             return
 
@@ -450,9 +466,9 @@ def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> N
     for entry in sorted([*path.iterdir(), *(path / _EVENTS).iterdir()]):
         name = entry.relative_to(path).as_posix()
         is_known = name in (_SESSION, _MANIFEST) or _EVENT_FILE.fullmatch(name)
-        if is_known and entry.is_file() and not _is_link(entry):
+        if is_known and entry.is_file() and not is_link(entry):
             found.add(name)
-        elif name == _CCHIA and entry.is_dir() and not _is_link(entry):
+        elif name == _CCHIA and entry.is_dir() and not is_link(entry):
             cchia = _cchia_files(path, problems)
         elif name != _EVENTS:
             problems.append(f"{name!r}: unexpected")
@@ -503,7 +519,7 @@ def _cchia_files(path: Path, problems: list[str]) -> dict[str, str]:
     unexpected."""
     hashes: dict[str, str] = {}
     for entry in sorted((path / _CCHIA).iterdir()):
-        if entry.name in CCHIA_PHASES and entry.is_dir() and not _is_link(entry):
+        if entry.name in CCHIA_PHASES and entry.is_dir() and not is_link(entry):
             hashes.update(_cchia_phase(path, entry, problems))
         else:
             problems.append(f"{entry.relative_to(path).as_posix()!r}: unexpected")
@@ -519,7 +535,7 @@ def _cchia_phase(path: Path, folder: Path, problems: list[str]) -> dict[str, str
         current, depth = pending.pop()
         for entry in sorted(current.iterdir()):
             name = entry.relative_to(path).as_posix()
-            if _is_link(entry):
+            if is_link(entry):
                 problems.append(f"{name!r}: unexpected")
             elif entry.is_dir() and depth < _MAX_CCHIA_DEPTH:
                 pending.append((entry, depth + 1))
@@ -589,13 +605,13 @@ def _verify_prefix(
     path: Path, upto: int, visit: Callable[[int, dict[str, object]], None] | None = None
 ) -> str | None:
     for folder in (path, path / _EVENTS):
-        if _is_link(folder) or not folder.is_dir():
+        if is_link(folder) or not folder.is_dir():
             return None
     digest, session_id = "", path.name
     # Lazily, so that a huge ``upto`` stops at the first file that is missing.
     for seq in range(upto + 1):
         entry = path / (_SESSION if seq == 0 else f"{_EVENTS}/{seq:06d}.json")
-        if _is_link(entry) or not entry.is_file():
+        if is_link(entry) or not entry.is_file():
             return None
         previous = digest
         digest, event = _read(entry)
@@ -636,6 +652,17 @@ def _write_new(path: Path, data: bytes) -> None:
         file.write(data)
 
 
+def _sync(path: Path) -> None:
+    with open(path, "rb+") as file:
+        os.fsync(file.fileno())
+
+
+def _discard(path: Path) -> None:
+    """Remove a file that may be there. One that stays is beside the evidence, never part of it."""
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
 def _read(path: Path) -> tuple[str, dict[str, object]]:
     """The SHA-256 of a file and its content, which is empty if it is not valid."""
     data = _read_up_to(_MAX_SIZE, path)
@@ -653,7 +680,7 @@ def _read_up_to(size: int, path: Path) -> bytes:
         return file.read(min(size, path.stat().st_size) + 1)
 
 
-def _is_link(path: Path) -> bool:
+def is_link(path: Path) -> bool:
     """Whether it is a symbolic link or, on Windows, a junction."""
     try:
         os.readlink(path)

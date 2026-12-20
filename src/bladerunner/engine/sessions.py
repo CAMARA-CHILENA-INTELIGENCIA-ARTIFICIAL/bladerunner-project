@@ -57,7 +57,8 @@ container, which sends the engine each observation already normalized and redact
   the process answers anything, by the namespace in its ``session.json``, asking no resolver: its
   pod may be gone. ``declare_orphans`` then chains an ``engine_restarted`` event to each one's
   evidence (``hunt.evidence.declare_restart``), never a seal. ``status`` lists them
-  (``orphans``, at most ``MAX_ORPHANS_SHOWN``, and ``orphans_total``) with what was done: a
+  (``orphans``, the newest ``MAX_ORPHANS_SHOWN``, and ``orphans_total``) with what was done: its
+  revoke is ``asked`` until it ends as ``revoked``, ``nothing_granted`` or ``binding_expired``. A
   session whose scope cannot be read (``scope_unreadable``: the granter's reaper ends its rights)
   or whose evidence is not intact (``not_recorded``) says so. No containment is released: a
   person must look at it. A pod made again loses the evidence volume, and with it this list.
@@ -71,6 +72,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -89,6 +91,7 @@ from bladerunner.hunt.evidence import (
     CchiaOutputTooLarge,
     EvidenceStore,
     declare_restart,
+    is_link,
     read_event,
 )
 from bladerunner.hunt.lifecycle import Event, State
@@ -338,19 +341,20 @@ class _Orphan:
 
     session_id: str
     target: OrderTarget | None  # None: its ``session.json`` does not say it
+    ended: int | None = None  # when its rights end at the latest, if its opening time is known
     event: str = "pending"  # its ``engine_restarted``'s citation, or ``not_recorded``
 
     @property
     def revoke(self) -> str:
         return "scope_unreadable" if self.target is None else "asked"
 
-    def shown(self) -> dict[str, str | None]:
+    def shown(self, revoke: str) -> dict[str, str | None]:
         target = self.target
         return {
             "session_id": self.session_id,
             "namespace": None if target is None else target.namespace,
             "name": None if target is None else target.name,
-            "revoke": self.revoke,
+            "revoke": revoke,
             "event": self.event,
         }
 
@@ -867,8 +871,11 @@ class EngineSessions:
                     entry.name
                     for entry in entries
                     if SESSION_ID.fullmatch(entry.name)
-                    and entry.is_dir()
-                    and not os.path.lexists(os.path.join(entry.path, "manifest.json"))
+                    and (
+                        is_link(Path(entry.path))  # never followed: it is an orphan nobody can read
+                        or entry.is_dir(follow_symlinks=False)
+                        and not os.path.lexists(os.path.join(entry.path, "manifest.json"))
+                    )
                 )
         except FileNotFoundError:
             found = []  # no session ever wrote here
@@ -877,7 +884,7 @@ class EngineSessions:
         orphans = []
         for session_id in found:
             target, ended = self._orphan_scope(session_id)
-            orphans.append(_Orphan(session_id, target))
+            orphans.append(_Orphan(session_id, target, ended))
             logger.error(
                 "%s: left open by an engine that died: its revoke is %s, and nobody watches what"
                 " it contained",
@@ -886,6 +893,9 @@ class EngineSessions:
             )
             if target is not None:
                 self._grants.revoke_orphan(session_id, target, ended)
+        # The newest first, so that old ones never hide them in ``status``; an unknown time may be
+        # the newest.
+        orphans.sort(key=lambda o: math.inf if o.ended is None else o.ended, reverse=True)
         with self._lock:
             self._orphans = orphans
         return found
@@ -893,6 +903,8 @@ class EngineSessions:
     def _orphan_scope(self, session_id: str) -> tuple[OrderTarget | None, int | None]:
         """What the ``session.json`` of an orphan says to revoke, and when its rights end at the
         latest; None for what it does not say."""
+        if is_link(self._root / session_id):
+            return None, None
         try:
             _, info = read_event(self._root / session_id, 0)
             scope = info["scope"]
@@ -917,7 +929,12 @@ class EngineSessions:
             orphans = list(self._orphans)
         for orphan in orphans:
             payload = {"revoke": orphan.revoke, "containment": "not_watched"}
-            written = declare_restart(self._root / orphan.session_id, payload, clock=self._clock)
+            written = None
+            try:
+                path = self._root / orphan.session_id
+                written = declare_restart(path, payload, clock=self._clock)
+            except Exception as exc:  # noqa: BLE001 - said below, and the others are still made
+                logger.error("%s: %s", orphan.session_id, type(exc).__name__)
             if written is None:
                 logger.error("%s: its evidence could not say so", orphan.session_id)
                 orphan.event = "not_recorded"
@@ -927,10 +944,12 @@ class EngineSessions:
                 self._quota.charge(size)  # never refused, as what ends a session
 
     def orphans(self) -> tuple[list[dict[str, str | None]], int]:
-        """The first ``MAX_ORPHANS_SHOWN`` orphans found at the start, and how many there are."""
+        """The newest ``MAX_ORPHANS_SHOWN`` orphans found at the start, and how many there are."""
         with self._lock:
             orphans = self._orphans
-            return [orphan.shown() for orphan in orphans[:MAX_ORPHANS_SHOWN]], len(orphans)
+        shown = orphans[:MAX_ORPHANS_SHOWN]
+        ended = self._grants.orphans_ended()
+        return [o.shown(ended.get(o.session_id, o.revoke)) for o in shown], len(orphans)
 
     def recheck(self) -> None:
         """Look again at the containment of each open session that has one, each on its own
