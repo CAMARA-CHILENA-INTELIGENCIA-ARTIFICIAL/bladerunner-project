@@ -13,13 +13,18 @@ wrong through ``status`` (``SensorIngest.status``: ``session.sensor_status``, a 
 A line of the pod sensor (``podsensor.sensor``) is one ASCII JSON object with exactly ``seq``,
 ``ts``, ``source``, ``kind`` and ``data``. What the reader does with it:
 
-* ``(pod, exec)`` and ``(pod, net)`` are recorded as events of source ``pod`` (``net`` is a
-  registered pair since E4), with ``ts`` kept as the untrusted ``observed_at``;
+* ``(pod, exec)``, ``(pod, net)`` and ``(pod, inventory)`` (the live processes and current
+  connections, every ``INVENTORY_S`` of the sensor) are recorded as events of source ``pod``, with ``ts`` kept as the untrusted ``observed_at``;
 * ``(sensors, heartbeat)`` proves the sensor alive, and its ``poll_s`` (a finite duration, when
   given) is the longest time between the starts of two of its scans since the last one: past
   ``SCAN_SLOW_S`` processes may have come and gone unseen for that long, DEGRADED ``scan_slow``
   (V1, security I1: large-argv sleepers stretched the 2 s poll to about 70 s, under the heartbeat
-  timeout); ``(sensors, sensor_status)`` is recorded
+  timeout). It must have exactly the fields the sensor writes and not contradict itself
+  (``beat_problem``); one the engine does not store (its limits) is declared DEGRADED
+  ``heartbeat_dropped``, once, and an inventory ``inventory_dropped``: it came, so the sensor is
+  not silent. It is recorded as ``(pod, heartbeat)``: its count of processes not
+  stopped, for the scan that began at ``scan_start``, is the second source of a suspension
+  (ADR-016 item 7). ``(sensors, sensor_status)`` is recorded
   as the hostile ``(pod, sensor_report)`` text, and a DEGRADED or UNAVAILABLE one is also
   declared with the reader's own code. Nothing in the stream is ever recorded under the source
   ``sensors``, which only the session writes;
@@ -124,11 +129,26 @@ DECLARED: Final = frozenset(
         (DEGRADED, "event_too_large"),
         (DEGRADED, "record_failed"),
         (DEGRADED, "scan_slow"),
+        (DEGRADED, "heartbeat_dropped"),
+        (DEGRADED, "inventory_dropped"),
     }
 )
 
 _KEYS: Final = frozenset({"seq", "ts", "source", "kind", "data"})
-_RECORDED: Final = frozenset({(POD, "exec"), (POD, "net")})
+_RECORDED: Final = frozenset({(POD, "exec"), (POD, "net"), (POD, "inventory")})
+# The sensor's heartbeat (``podsensor.sensor``): its fields, and its codes for a scan that gave no
+# count and for what ended the stillness (tests keep both equal to the sensor's).
+_BEAT_KEYS: Final = frozenset(
+    {"sensor", "poll_s", "scan_start", "complete", "partial", "not_stopped", "stopped"}
+    | {"pid1_start", "sensor_pid", "sensor_start"}
+    | {"still_since", "still_breaks", "still_break", "still_break_at", "still_problem"}
+)
+PARTIAL_CODES: Final = frozenset({"process_cap", "slow", "thread_cap", "unreadable"})
+BREAK_CODES: Final = frozenset(
+    {"context_switches", "cpu_time", "no_process", "not_stopped", "pid1_state"}
+    | {"thread_appeared", "thread_gone", "traced"}
+)
+_SECONDS_MAX: Final = 10**11  # the normalizer's bound of a time
 _SESSION_ID: Final = re.compile(r"^hs-[0-9a-f]{16}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
@@ -163,6 +183,66 @@ def _no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return found
 
 
+def _seconds(value: object) -> bool:
+    if type(value) not in (int, float):
+        return False
+    return 0 <= value <= _SECONDS_MAX  # type: ignore[operator]  # false for NaN
+
+
+def _whole(value: object) -> bool:
+    return type(value) is int and 0 <= value <= _SEQ_MAX
+
+
+def _problem_fits(data: Mapping[str, object]) -> bool:
+    """Whether ``still_problem`` is what the rest of the heartbeat calls for: a known code if a
+    whole scan did not find the pod still, the one of the count where the count tells it."""
+    problem = data["still_problem"]
+    if data["complete"] is not True or data["still_since"] is not None:
+        return problem is None
+    if type(problem) is not str or problem not in BREAK_CODES:
+        return False
+    if data["not_stopped"] != 0:
+        return problem == "not_stopped"
+    return (problem == "no_process") == (data["stopped"] == 0)
+
+
+def beat_problem(data: Mapping[str, object]) -> str | None:
+    """The first thing in a heartbeat's ``data`` the pod sensor does not write, or None: a field
+    missing, added or of another shape, or fields that contradict each other."""
+    if set(data) != _BEAT_KEYS or data["sensor"] != POD:
+        return "fields"
+    if not (_seconds(data["poll_s"]) and _seconds(data["scan_start"])):
+        return "times"
+    if any(data[k] is not None and not _whole(data[k]) for k in
+           ("pid1_start", "sensor_pid", "sensor_start")):  # fmt: skip
+        return "left_out"
+    partial, since = data["partial"], data["still_since"]
+    if data["complete"] is True:  # a whole scan has its count
+        if partial is not None or not (_whole(data["not_stopped"]) and _whole(data["stopped"])):
+            return "count"
+    elif (
+        data["complete"] is not False
+        or type(partial) is not str
+        or partial not in PARTIAL_CODES
+        or any(data[k] is not None for k in ("not_stopped", "stopped", "still_since"))
+    ):
+        return "partial"
+    if since is not None and (
+        not _seconds(since)
+        or since > data["scan_start"]  # type: ignore[operator]
+        or data["not_stopped"] != 0
+        or data["stopped"] == 0
+    ):
+        return "still_since"
+    if not _problem_fits(data):
+        return "still_problem"
+    breaks, code, at = (data[k] for k in ("still_breaks", "still_break", "still_break_at"))
+    if breaks == 0 and type(breaks) is int:
+        return None if code is None and at is None else "still_break"
+    known = type(code) is str and code in BREAK_CODES
+    return None if _whole(breaks) and known and _seconds(at) else "still_break"
+
+
 class _Rejected(Exception):
     """A line that is not one the pod sensor writes."""
 
@@ -192,6 +272,7 @@ class SensorStream:
             raise ValueError("after_seq must be a seq")
         self.session_id = self._session_id = session_id
         self.generation = generation
+        self.pod_uid: str | None = None  # of the pod the sensor was attached to, by the attach
         self._retrying = False
         self._record = record
         self._status = status
@@ -334,10 +415,15 @@ class SensorStream:
                 self.counts["gaps"] += 1
                 self._declare(DEGRADED, "sequence_gap")
             if (source, kind) == (SENSORS, "heartbeat"):
-                if data.get("poll_s", 0) > SCAN_SLOW_S:  # type: ignore[operator]
+                if data["poll_s"] > SCAN_SLOW_S:  # type: ignore[operator]
                     self._declare(DEGRADED, "scan_slow")
+                beat = {key: value for key, value in data.items() if key != "sensor"}
+                done = self._send(POD, "heartbeat", beat, stamp)
+                if done in (RETRY, "closed"):
+                    return done
                 self._last_seq = seq
-                return "heartbeat"
+                self._say_dropped("heartbeat", done)
+                return "heartbeat" if done == "recorded" else done
             if source == SENSORS:  # the sensor's own status: hostile text, plus our code
                 state = data["status"]
                 if state in (DEGRADED, UNAVAILABLE):
@@ -345,6 +431,12 @@ class SensorStream:
                 done = self._send(
                     POD, "sensor_report", {"status": state, "reason": data["reason"]}, stamp
                 )
+            elif kind == "inventory":  # it names its pod by the controller's word, never its own
+                named = {key: value for key, value in data.items() if key != "pod_uid"}
+                if self.pod_uid is not None:
+                    named["pod_uid"] = self.pod_uid
+                done = self._send(source, kind, named, stamp)
+                self._say_dropped(kind, done)
             else:
                 done = self._send(source, kind, data, stamp)
             if done != RETRY:  # a line the engine socket lost is not taken: read again (W6)
@@ -379,8 +471,7 @@ class SensorStream:
             ):
                 raise _Rejected("status")
         elif (source, kind) == (SENSORS, "heartbeat"):
-            poll = data.get("poll_s", 0)
-            if type(poll) not in (int, float) or not (math.isfinite(poll) and poll >= 0):
+            if beat_problem(data) is not None:
                 raise _Rejected("heartbeat")
         elif (source, kind) not in _RECORDED:
             raise _Rejected("source")
@@ -406,6 +497,12 @@ class SensorStream:
             return RETRY
         self.counts["recorded"] += 1
         return "recorded"
+
+    def _say_dropped(self, kind: str, done: str) -> None:
+        """Declare that a heartbeat or an inventory came and was not stored, which is not that
+        none came. A spent quota is already declared, and drops everything from then on."""
+        if done.startswith("dropped_") and done != "dropped_evidence_quota":
+            self._declare(DEGRADED, f"{kind}_dropped")
 
     def _refused(self, code: str) -> str:
         if code == "no_session":

@@ -267,6 +267,9 @@ def make_order_server(
             sealed = getattr(outcome, "sealed", None)  # CCHIA's token, encrypted (ADR-017 item 1)
             if sealed is not None:
                 answer["sealed"] = sealed
+            containment = getattr(outcome, "containment", None)  # a reading (ADR-016 item 7)
+            if containment is not None:
+                answer["containment"] = dict(containment)
             notes = getattr(outcome, "notes", ())  # an action's (k8s.actuator.Outcome)
             if notes:
                 answer["notes"] = list(notes)

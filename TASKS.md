@@ -686,7 +686,8 @@
   - Split the engine gate out of `hunt/session.py`, which is about 2,100
     lines.
 - **Known limits (carried forward):**
-  - The containment checker does not exist until TASK-016: the engine uses a
+  - (Superseded by TASK-016, b11: `policy.checker`.) The containment checker does not exist until
+    TASK-016: the engine uses a
     `NoContainmentChecker`, so a containment is recorded
     `containment_unverified` and closes with `unverified_action`.
   - (Superseded by TASK-014.) No sensor stream reader exists yet (TASK-014, block e);

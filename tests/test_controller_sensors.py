@@ -255,7 +255,12 @@ def test_the_timer_period_is_the_readers() -> None:
 
 LATER = datetime(2099, 1, 1, 11, 0, tzinfo=UTC).isoformat()  # far ahead: no expiry in a test
 PAST = datetime(2000, 1, 1, tzinfo=UTC).isoformat()
-HEARTBEAT = b'{"seq":1,"ts":1.0,"source":"sensors","kind":"heartbeat","data":{}}'
+HEARTBEAT = (
+    b'{"seq":1,"ts":1.0,"source":"sensors","kind":"heartbeat","data":{"sensor":"pod",'
+    b'"poll_s":2.0,"scan_start":1.0,"complete":true,"partial":null,"not_stopped":1,"stopped":0,'
+    b'"pid1_start":10,"sensor_pid":50,"sensor_start":900,"still_since":null,"still_breaks":0,'
+    b'"still_break":null,"still_break_at":null,"still_problem":"not_stopped"}}'
+)
 
 
 def _run(spawned: Spawned, name: str) -> None:
@@ -347,6 +352,23 @@ def test_a_signed_extension_moves_the_expiry_and_attaches_nothing() -> None:
     assert first._expires_at == datetime.fromisoformat(LATER).timestamp()
     assert sensors.stream(SID) is first and not first.closed
     assert ingest.statuses == []
+
+
+def test_each_sensors_stream_knows_the_pod_it_was_attached_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TASK-016 b10: the uid the attach patch tested. A pod made again under the same name, which
+    a later sensor joins, never changes what the earlier stream says."""
+    sensors, api, _, spawned, readers = _extended(monkeypatch)
+    first, uid = sensors.stream(SID), POD["metadata"]["uid"]
+    assert first.pod_uid == uid
+    again = _ended(0)
+    again["metadata"] = {**again["metadata"], "uid": "1f2e3d4c-0000-4000-8000-000000000002"}
+    api.pod = again
+    assert readers.asked[0]() is True
+    _run(spawned, f"sensor-extend-{SID}-1")
+    assert sensors.stream(SID).pod_uid == "1f2e3d4c-0000-4000-8000-000000000002"
+    assert first.pod_uid == uid
 
 
 def test_the_next_sensor_follows_the_current_ones_end_in_an_extended_live_session(

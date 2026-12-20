@@ -90,9 +90,10 @@ def _granter(spy: SpyClient, now: float = NOW) -> Granter:
     return Granter(spy, K_GRANT, namespaces=frozenset({"agents"}), clock=lambda: now)
 
 
-def test_the_granter_executes_the_six_grant_actions() -> None:
-    expected = {"grant_observe", "grant_contain", "revoke", "regrant", "check_isolation"}
-    assert frozenset(expected | {"cchia_token"}) == GRANT_ACTIONS
+def test_the_granter_executes_the_seven_grant_actions() -> None:
+    expected = {"grant_observe", "grant_contain", "revoke", "regrant"}
+    expected |= {"check_isolation", "check_containment", "cchia_token"}
+    assert frozenset(expected) == GRANT_ACTIONS
 
 
 def test_with_cchia_off_the_granter_gives_its_account_nothing() -> None:

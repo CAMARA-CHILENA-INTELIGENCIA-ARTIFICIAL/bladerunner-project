@@ -7,8 +7,9 @@ It runs in its own Deployment (``bladerunner-granter``) with its own ServiceAcco
 ``create``, ``delete``, ``get``, ``list``, ``escalate`` and ``bind`` roles there (the session's
 observe, contain and cchia Roles, whose shape the ``bladerunner-session-role`` admission policy pins),
 and read what a contain grant names: ``get`` pods, ReplicaSets and Deployments and ``list`` HPAs,
-and, to decide the isolation form, ``list`` pods and ReplicaSets, filtered by label and bounded;
-never ``update`` or ``patch`` (``deploy/k8s/bladerunner-system``). It holds ``K_grant`` and acts on nothing but an order signed
+to decide the isolation form, ``list`` pods and ReplicaSets, filtered by label and bounded, and,
+to read a containment again, ``get`` and ``list`` Calico network policies; never ``update`` or
+``patch`` (``deploy/k8s/bladerunner-system``). It holds ``K_grant`` and acts on nothing but an order signed
 with it. ``Granter.perform`` checks, for every envelope:
 
 1. the MAC, the shape, the kind (``grant``), the action (``GRANT_ACTIONS``), the expiry and the
@@ -72,6 +73,10 @@ What it executes (C16 and C17; the binding's shape is ``k8s.session_rbac``):
   once the binding is gone. A token whose ``expirationTimestamp`` is past what it asked for plus
   ``TOKEN_MARGIN_S`` is refused (``token_expiry``). The answer carries it sealed for that order
   (``policy.cchia_token``); it is never logged nor kept;
+* ``check_containment`` (read-only, after an action and while the session lives, ADR-016 item 7):
+  the granter's second reading of the containment in the form the order carries
+  (``k8s.containment_read``), for the contain Role's scope and pod. It answers ``read`` with the
+  facts, or a code and no facts for anything it cannot read whole;
 * ``revoke``: lists the rolebindings of the namespace with the session's label and deletes each
   one whose ``roleRef`` is a session role, then the session's Roles (observe, contain and cchia), each
   with its uid as a precondition. It never touches a containment object: the isolation policy,
@@ -126,6 +131,7 @@ from typing import Any, Final, Protocol
 
 from bladerunner.k8s.client import ApiError, Conflict, KubeError, NotFound
 from bladerunner.k8s.contain_scope import ScopeRefused, resolve_scope
+from bladerunner.k8s.containment_read import read_containment
 from bladerunner.k8s.isolation_form import decide_form
 from bladerunner.k8s.reaper import MAX_LIFETIME
 from bladerunner.k8s.receiver import (
@@ -167,6 +173,7 @@ from bladerunner.k8s.session_rbac import (
     session_role,
 )
 from bladerunner.policy.capability import (
+    CHECK_CONTAINMENT,
     KIND_GRANT,
     MAX_ORDER_TTL_S,
     Order,
@@ -193,7 +200,7 @@ CHECK_ISOLATION: Final = "check_isolation"
 CCHIA_TOKEN: Final = "cchia_token"
 CCHIA_OFF: Final = "cchia_off"
 GRANT_ACTIONS: Final = frozenset(
-    {GRANT_OBSERVE, GRANT_CONTAIN, REVOKE, REGRANT, CHECK_ISOLATION, CCHIA_TOKEN}
+    {GRANT_OBSERVE, GRANT_CONTAIN, REVOKE, REGRANT, CHECK_ISOLATION, CHECK_CONTAINMENT, CCHIA_TOKEN}
 )
 GRANT_MODES: Final = {GRANT_OBSERVE: OBSERVE, GRANT_CONTAIN: CONTAIN}
 NOTHING_TO_REGRANT: Final = "nothing_to_regrant"
@@ -222,8 +229,14 @@ MAX_MARKS: Final = 4096  # revoked sessions remembered at once
 CCHIA_ANSWER_S: Final = 1.5
 UNANSWERED: Final = "unanswered"  # CCHIA's part had not ended by then; it goes on
 MAX_CCHIA_PARTS: Final = 16
+READ: Final = "read"
+# ``check_containment`` orders served at once. The engine waits 5 s for each and asks again, while an
+# API that hangs keeps the thread: past these, one is refused and the other handlers stay free for
+# the grants (Lb11 review M-5).
+MAX_READINGS: Final = 4
+READINGS_BUSY: Final = "readings_busy"
 # Orders that grant nothing and carry no binding expiry.
-_NO_EXPIRY: Final = frozenset({REVOKE, CHECK_ISOLATION, CCHIA_TOKEN})
+_NO_EXPIRY: Final = frozenset({REVOKE, CHECK_ISOLATION, CHECK_CONTAINMENT, CCHIA_TOKEN})
 
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _LABEL: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
@@ -243,6 +256,7 @@ class GrantOutcome:
     isolation: Mapping[str, object] | None = None
     sealed: str | None = None
     cchia: str | None = None
+    containment: Mapping[str, object] | None = None  # a check_containment's reading
 
     def __post_init__(self) -> None:
         for code in (self.detail, "none" if self.cchia is None else self.cchia):
@@ -293,6 +307,7 @@ class Granter:
         self._verifier = OrderVerifier(
             key, kind=KIND_GRANT, actions=GRANT_ACTIONS, clock=clock, not_before=clock()
         )
+        self._readings = threading.BoundedSemaphore(MAX_READINGS)
         self._cchia = cchia
         self._cchia_wait_s = cchia_wait_s
         self._max_marks = max_marks
@@ -329,6 +344,13 @@ class Granter:
             return self._revoke(order)
         if order.action == CHECK_ISOLATION:
             return _outcome(lambda: self._check_isolation(order))
+        if order.action == CHECK_CONTAINMENT:
+            if not self._readings.acquire(blocking=False):
+                return GrantOutcome(False, READINGS_BUSY)
+            try:
+                return _outcome(lambda: self._check_containment(order))
+            finally:
+                self._readings.release()
         if order.action == CCHIA_TOKEN:
             if not self._cchia:
                 return GrantOutcome(False, CCHIA_OFF)
@@ -625,6 +647,29 @@ class Granter:
         else:
             choice = _allowed(held, decide_form(self._client, namespace, granted))
         return GrantOutcome(True, CHECKED, None, choice.answer())
+
+    def _check_containment(self, order: Order) -> GrantOutcome:
+        """The session's containment read again, in the order's form. See the module. Writes
+        nothing."""
+        namespace, isolation = order.target.namespace, order.isolation
+        if isolation is None:  # the order's own shape refuses it
+            raise _Malformed
+        path = f"{roles_path(namespace)}/{role_name(order.session_id, CONTAIN)}"
+        try:
+            granted = granted_scope(self._client.get(path))
+        except NotFound:
+            return GrantOutcome(False, NO_CONTAIN_ROLE)
+        except ValueError:
+            return GrantOutcome(False, SCOPE_CHANGED)
+        if granted.pod != Owner(order.target.name, order.target.uid):
+            return GrantOutcome(False, SCOPE_CHANGED)
+        try:
+            reading = read_containment(
+                self._client, namespace, order.session_id, granted, isolation
+            )
+        except (ValueError, TypeError, AttributeError):  # an answer of another shape
+            raise _Malformed from None
+        return GrantOutcome(True, READ, containment=reading.answer())
 
     def _cchia_token(self, order: Order) -> GrantOutcome:
         """One token of ``bladerunner-cchia``, sealed for ``order``. See the module."""

@@ -93,7 +93,7 @@ from bladerunner.hunt.assessment import ASSESSMENT_TYPES, Assessor, SessionLock,
 from bladerunner.hunt.canonical import canonical
 from bladerunner.hunt.clock import Clock, SystemClock
 from bladerunner.hunt.corroborations import DECLARED_BY, PROPOSER, corroborations_sha256
-from bladerunner.hunt.engine_gate import _EngineGate
+from bladerunner.hunt.engine_gate import ENGINE_TYPES, _EngineGate
 from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
 from bladerunner.hunt.gate import CancelToken, EngineBinding
@@ -129,10 +129,7 @@ _SESSION_TYPES = (
     "approval_accepted",
     "approval_rejected",
     "approval_rejections_suppressed",
-    "policy_decision",
-    "containment_verified",
-    "containment_unverified",
-    "containment_active",
+    *ENGINE_TYPES,
     *ASSESSMENT_TYPES,
     *PROMOTION_TYPES,
 )
@@ -1014,7 +1011,7 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
             raise ValueError(f"type must match {_NAME.pattern} and not be one of the session's")
         if sensor is not None and not _is_name(sensor):
             raise ValueError(f"sensor must match {_NAME.pattern}")
-        return self._observe(source, type, payload, sensor=sensor)
+        return self._observe_noting_drops(source, type, payload, sensor)
 
     def limit_counts(self, source: str) -> dict[str, int]:
         """Observations of ``source`` dropped by each limit, and the signals left out of its events."""
@@ -1365,6 +1362,7 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Asses
         }
         citation = self._write(source, type, redacted, observed=observed)
         self._citations.add(citation)
+        self._note_inventory((source, type), citation, redacted, accepted)
         self._observing.pop(ticket)  # after it, so that an interruption leaves a trace
         return citation
 

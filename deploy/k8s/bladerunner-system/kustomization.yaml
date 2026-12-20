@@ -19,6 +19,7 @@ resources:
   - vap-actuator-writes.yaml
   - vap-quarantine-label.yaml
   - vap-calico-precedence.yaml
+  - vap-reserved-exec.yaml
   - configmaps.yaml
   - controller.yaml
   - granter.yaml

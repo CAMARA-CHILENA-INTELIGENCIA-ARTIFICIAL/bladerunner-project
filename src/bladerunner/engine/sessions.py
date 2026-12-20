@@ -46,6 +46,11 @@ container, which sends the engine each observation already normalized and redact
   is bounded by the normalizer's limit (``Limits().event``, 256 KiB: ``EventTooLarge``), and
   the checkpoints written by an unsigned relayed command by ``MAX_RELAYED_CHECKPOINTS`` per
   session (``CheckpointLimit``).
+* ``recheck``, every ``RECHECK_PERIOD_S`` while the process runs, looks again at the containment
+  of each open session that has one (``PolicyEngine.recheck``, ADR-016 item 7). Each session has
+  its own thread for it, one at a time, and nothing waits for it: a granter that does not answer
+  delays neither an abort, the sweep nor another session. Once a session closes nobody looks any
+  more: what was contained stays in place, unwatched (SECURITY.md).
 * ``engine_handlers`` answers the controller on the engine socket: ``session.record``,
   ``session.sensor_status`` (a sensor's DEGRADED or UNAVAILABLE, named by its generation, with a
   fixed code of the controller's stream reader, TASK-014 E4) and ``session.abort``, each argument checked as
@@ -103,6 +108,10 @@ logger = logging.getLogger(__name__)
 
 MAX_SESSIONS: Final = 8  # open at once: bounds what a compromised controller holds (ADR-014)
 SWEEP_PERIOD_S: Final = 1.0
+# Half of the time between two heartbeats of the pod sensor, which says at once that something
+# woke: a loss is in the evidence within a period and a reading of the granter (at most 5 s for
+# each wait) of being seen. Each look is a dozen small reads of the API by the granter.
+RECHECK_PERIOD_S: Final = 15.0
 _ANY_UID: Final = "0"  # the resolver ignores a target's uid
 NOT_NORMALIZED: Final = "not_normalized_by_the_controller"
 _EVENT_KEYS: Final = frozenset({"v", "source", "type", "fields", "signals", "limits_hit"})
@@ -383,6 +392,8 @@ class EngineSessions:
         self._late: dict[str, deque[tuple[str, str, int]]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._recheck_thread: threading.Thread | None = None
+        self._looks: dict[str, threading.Thread] = {}  # the last look at each session
 
     @property
     def resolver(self) -> TargetResolver:
@@ -808,29 +819,56 @@ class EngineSessions:
         with self._lock:
             self._open_ones()
 
-    def start(self, period_s: float = SWEEP_PERIOD_S) -> None:
-        """Sweep every ``period_s`` in a daemon thread until ``close``."""
-        if not period_s > 0:
-            raise ValueError("period_s must be positive")
+    def recheck(self) -> None:
+        """Look again at the containment of each open session that has one, each on its own
+        thread; one whose last look did not end is left for the next time. Waits for none."""
+        with self._lock:
+            self._looks = {i: look for i, look in self._looks.items() if look.is_alive()}
+            for session_id, (_, engine) in self._open_ones().items():
+                if not engine.watching or session_id in self._looks:
+                    continue
+                look = threading.Thread(
+                    target=engine.recheck, name=f"recheck-{session_id}", daemon=True
+                )
+                self._looks[session_id] = look
+                look.start()
+
+    def _looking(self) -> bool:
+        with self._lock:
+            return any(look.is_alive() for look in self._looks.values())
+
+    def start(
+        self, period_s: float = SWEEP_PERIOD_S, *, recheck_s: float = RECHECK_PERIOD_S
+    ) -> None:
+        """Sweep every ``period_s`` and look at the containments again every ``recheck_s``, each in
+        a daemon thread, until ``close``."""
+        if not (period_s > 0 and recheck_s > 0):
+            raise ValueError("period_s and recheck_s must be positive")
         if self._thread is not None:
             raise RuntimeError("the sweep is started once")
         self._thread = threading.Thread(
-            target=self._loop, args=(period_s,), name="session-sweep", daemon=True
+            target=self._loop, args=(period_s, self.sweep), name="session-sweep", daemon=True
+        )
+        self._recheck_thread = threading.Thread(
+            target=self._loop, args=(recheck_s, self.recheck), name="session-recheck", daemon=True
         )
         self._thread.start()
+        self._recheck_thread.start()
 
-    def _loop(self, period_s: float) -> None:
+    def _loop(self, period_s: float, turn: Callable[[], None]) -> None:
         while not self._stop.wait(period_s):
             try:
-                self.sweep()
-            except Exception as exc:  # noqa: BLE001 - the sweep must go on
-                logger.error("the session sweep failed: %s", type(exc).__name__)
+                turn()
+            except Exception as exc:  # noqa: BLE001 - the sweep and the watch must go on
+                name = getattr(turn, "__name__", "turn")
+                logger.error("the session %s failed: %s", name, type(exc).__name__)
 
     def close(self) -> None:
-        """Stop the sweep thread."""
+        """Stop the sweep and the watch."""
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(5)
+        for thread in (self._thread, self._recheck_thread):
+            if thread is not None:
+                thread.join(5)
 
     def pending_revokes(self) -> list[str]:
         """The sessions whose revoke the granter has not acknowledged yet."""

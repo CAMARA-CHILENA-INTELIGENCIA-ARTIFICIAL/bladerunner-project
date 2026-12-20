@@ -716,8 +716,8 @@ def evidence_unpack(
     manifest_sha256: Annotated[str, _MANIFEST_OPTION],
 ) -> None:
     """Unpack an exported evidence for reading and verify what was written, as ``verify`` does.
-    Success only when it is INTACT; otherwise TAMPERED, the folder made is removed and the exit
-    is 1, so what stays on disk is what was verified."""
+    Success only when it is INTACT. Otherwise (TAMPERED, or an error for an archive that is refused)
+    the folder made is removed and the exit is 1, so what stays on disk is what was verified."""
     if not _SHA256.fullmatch(manifest_sha256):
         raise _fail("--manifest-sha256 must be 64 lowercase hexadecimal digits")
     try:

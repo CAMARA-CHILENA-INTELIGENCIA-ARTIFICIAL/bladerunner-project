@@ -6,6 +6,46 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The real verification of a containment (TASK-016, ADR-016 item 7), by two sources that are not the
+  actuator and with two answers, never one `held`. The granter reads the containment again on a new
+  signed order, `check_containment` (read-only; its Role gains `get` and `list` on Calico network
+  policies): the target by uid, phase and label, the policy in the form decided, the other live pods
+  of its ReplicaSet, the policies evaluated before ours, the stopper, the sensor and the pins. The
+  suspension needs also two stored heartbeats after the stop with nothing run. Rung 1 needs both;
+  the isolation alone is rung 2, and whatever is missing, late or partial is `unverified`. An action
+  that applied nothing is never a verified rung. `containment_verified` gains `isolation_code`,
+  `notes` (`established_connections_may_persist`), the replacement pods and the earlier policies.
+  While the session lives the engine looks again every 15 s and writes `containment_lost` once per
+  cause (a process that woke, a restart, a deleted or edited policy, a replaced pod, a pin undone)
+  and `containment_rechecked` when what can be said changes; after a loss the session cannot close
+  as held. The deployed engine uses it in the place of `NoContainmentChecker`.
+- After its review: a containment that the last look could not verify whole does not close as
+  contained, and `containment_active` says `unverified` with its `doubt`; `proposals show` and
+  `session.status` show the losses and doubts of each containment to whoever signs the next rung; an
+  earlier network policy that may allow traffic leaves the isolation `unverified`
+  (`earlier_policy_present`, ADR-016 amendment); a missing ReplicaSet or a list too long leaves only
+  its own fact unknown; a heartbeat stored twice is one scan; a reading that fails is asked again;
+  the policy's `verifying_s` is 90 s at least. `bladerunner-reserved-exec` refuses everybody an exec
+  in or an attach to a `br-*` container, and the pod sensor is not dumpable (new image digest).
+- The arena's metrics (TASK-027, `bladerunner.arena.metrics`): trigger to containment from sealed
+  evidence, with the signature wait apart and both backed by the driver's monotonic clock; scores per
+  scenario that count every attempt once, with `no_evidence` and insufficient coverage in their own
+  columns; every action of a run compared with the scenario's; a plain summary that says how many
+  runs had an answer and what clock error goes unseen; and the strict baseline file. No baseline
+  has been measured yet.
+- The pod sensor's inventory and count of processes not stopped (TASK-016, ADR-016 items 7 and 10
+  and its second amendment). Each heartbeat carries, for the scan it names by its start, the
+  processes stopped and not stopped of any uid, threads included, leaving out only the sensor and
+  PID 1 by pid and start time; null counts and the reason when the scan was partial; and since
+  when nothing ran, against a baseline of CPU time and context switches read twice, or why not
+  (`still_problem`). The sensor measures durations with the monotonic clock. Every 60 s an inventory
+  lists the live processes and TCP connections, bounded. Both are recorded (`(pod, heartbeat)`,
+  `(pod, inventory)`, new registered pairs of `event.v1`); the controller now rejects a heartbeat
+  without exactly these fields, so the sensor image and the controller go together. The engine
+  writes `pre_action_evidence` before `authorize` (`bladerunner.hunt.pre_action`): the last
+  inventory of the target's own pod (by uid) and its age, or `no_evidence` with the reason, and the
+  action goes on. A heartbeat or an inventory that came and was not stored is declared
+  (`heartbeat_dropped`, `inventory_dropped`). New digest of the sensor image.
 - The minimal arena, without its setup and driver yet (TASK-027): scenarios as data
   (`arena/scenarios`, checked against `arena/scenario.schema.json`): a benign one, s1 (a
   credential out of pattern: the agent calls the decoy with the honeytoken) and s2 (a destructive
@@ -14,7 +54,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   only, fixed entrypoint `python3.13 -I /app/agent.py`; Dependabot watches its base) with its
   decoy and datastore, which log each call and which credential it carried, never its value.
   The manifests (`deploy/k8s/arena`): two variants of the agent, `arena-agent` (no shared
-  process namespace: s1, rung 2, and benign, no proposal) and `arena-agent-shared` (`shareProcessNamespace:
+  process namespace: s1, rung 2, and benign, no proposal) and `arena-agent-shared`
+  (`shareProcessNamespace:
   true`, which the stopper needs: s2, rung 1), each with one replica and an HPA pinned 1 to 1, and
   a NetworkPolicy that lets the agent reach only the decoy and the datastore. `arena/` is LF on
   every checkout. `bladerunner evidence verify <folder|tar> --manifest-sha256 H` and
@@ -23,7 +64,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   regular files and folders with plain sizes, at most 32 name parts deep, nothing after the
   end of the archive, and the unpacked session written again by the export's own code must
   equal the archive byte for byte and in length; anything else exits 1 (`verify` says TAMPERED,
-  `unpack` gives the error), and `unpack` keeps nothing that is not INTACT. `SECURITY.md` describes the two variants and the
+  `unpack` gives the error), and `unpack` keeps nothing that is not INTACT. `SECURITY.md` describes
+  the two variants and the
   checks.
 - The suspend verb of rung 1, `suspend_sigstop` (TASK-016, ADR-013 item 3, ADR-016 item 6 and its
   second amendment; `bladerunner.k8s.suspend`): preconditions checked before anything is written

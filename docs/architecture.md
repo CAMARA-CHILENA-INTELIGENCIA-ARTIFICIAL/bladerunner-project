@@ -72,7 +72,9 @@ the verb's own object: the Deployment's release works after its pod was replaced
 namespaces, keep namespace users from undoing an isolation: `bladerunner-quarantine-label` (only
 the actuator changes a quarantined pod's quarantine label, nobody its `pod-template-hash`) and
 `bladerunner-calico-precedence` (no other Calico policy in another tier or at order 10 or below).
-Members of `system:masters` are exempt from both, to release by hand. The
+Members of `system:masters` are exempt from both, to release by hand. A third,
+`bladerunner-reserved-exec`, refuses everybody, with no exemption, an exec in or an attach to a
+container whose name starts with `br-`: the product needs none. The
 kind test signer is described in [deployment.md](deployment.md#local-cluster-kind-bladerunner).
 
 Known limits:
@@ -255,6 +257,8 @@ A few pairs of source and type are registered, each with a closed `fields` schem
 | | `net` | `dst`, `port`, `proto`, `state`, `namespace` (a TCP socket the pod sensor read in `/proc/net/tcp*`: the peer, or the local address of a listening socket, and the kernel's state name) |
 | | `file` | `path`, `op`, `namespace` |
 | | `text` | `text`, `stream` |
+| | `heartbeat` | `poll_s`, `scan_start`, `complete`, `partial`, `not_stopped`, `stopped`, `pid1_start`, `sensor_pid`, `sensor_start`, `still_since`, `still_breaks`, `still_break`, `still_break_at`, `still_problem` (what one scan of the pod sensor counted, ADR-016 item 7: the counts are null when the scan was partial) |
+| | `inventory` | `processes` (at most 256 of `pid`, `uid`, `state`, `start`, `threads`), `processes_total`, `connections` (at most 128 of `dst`, `port`, `proto`, `state`; null if unreadable), `connections_total`, `truncated`, `pod_uid` (the controller's: the pod it attached the sensor to) |
 | `node` (the node agent) | `net` | `dst`, `port`, `proto`, `namespace` |
 | `sensors` (the session, about its sensors) | `sensor_status` | `sensor`, `status`, `reason` |
 | | `limit_exceeded` | `sensor`, `dropped_rate`, `dropped_sensor_bytes`, `dropped_session_bytes`, `dropped_sources`, `dropped_total`, `window_seconds` |
@@ -779,8 +783,9 @@ verifier is refused with `ValueError`.
 | `propose(proposal)` | runs steps 1, 3 and 4, resolves the target's UID, and opens the proposal in the session. A refusal is written to the evidence as a `policy_decision` and raises `ProposalRejected`. The session opens a proposal only if the evidence stores it exactly as it is: one that redaction refuses, that is too large or that redaction would change (a secret in the skip justification, whose stored text must still hash to the signed hash) is refused (`invalid_proposal`). A proposal cites 64 evidence references at most, and so does each verdict |
 | `decide(proposal_id, approvals)` | checks each approval without spending it, runs `evaluate` on what the session recorded and records the decision. A `reject` also closes the proposal |
 | `execute(decision, approvals)` | the only place that calls an actuator |
-| `verify(decision)` | asks the `ContainmentChecker` whether the containment held, and records it. The caller never passes the result. Only after `action_finished` is recorded, and once: a `verify` while the actuator runs is refused and spends nothing. With a `NoContainmentChecker` (the deployment until TASK-016) it records `containment_unverified`: no rung is reached or failed, and the session stays in `verifying` until its deadline closes it with `unverified_action` |
-| `conclude(decision)` | closes the session with the containment in place (`containment_held`) |
+| `verify(decision)` | asks the `ContainmentChecker` whether the containment held, and records it. The caller never passes the result. Only after `action_finished` is recorded, and answered once: a `verify` while the actuator runs is refused and spends nothing. An isolation nobody could verify (or a `NoContainmentChecker`) is `containment_unverified`: no rung is reached or failed, and the session stays in `verifying` until its deadline closes it with `unverified_action`. Until then `verify` may be called again, but with a `NoContainmentChecker` |
+| `recheck()` | looks again, once, at what held, and writes what changed. `EngineSessions` calls it every 15 s |
+| `conclude(decision)` | closes the session with the containment in place (`containment_held`). Refused (`not_held`) after a loss, or while the last look could not verify everything the rung claims |
 | `continue_hunt(decision)` | goes back to `observing` after a containment that held (enforce only) |
 
 The session knows nothing of the policy package. It accepts `propose`, `authorize`,
@@ -801,7 +806,9 @@ decision outside `enforce`, a second line behind `evaluate`.
    deadlines, that no transition happened since the decision, and that the approval is still valid
    on both clocks (a signed one until its `expires_at` and `issued_mono` plus the policy's validity;
    an unsigned one for 60 seconds from both issue times). It then spends each nonce, writes
-   `approval_accepted` and takes `authorize`. Settling the approvals and authorizing are one atomic
+   `approval_accepted`, writes `pre_action_evidence` (the pod sensor's last inventory and its age,
+   or `no_evidence` when there is none or it is older than two intervals, and the action goes on:
+   ADR-016 item 10) and takes `authorize`. Settling the approvals and authorizing are one atomic
    step: the action is bound to the session's `approval_accepted` record, never to an approval
    object alone. An evidence failure here closes the session and is refused as `session_closed`.
 3. Outside the lock, the actuator of the action gets an `ActionOrder` with a one-use `Capability`
@@ -883,6 +890,36 @@ decision outside `enforce`, a second line behind `evaluate`.
    `isolate_network`, idempotent and with the same authority; the engine returns it in
    `VerificationResult.next_step` and its caller proposes it after `continue_hunt`.
 
+### The containment checker
+
+`GranterChecker` (`policy/checker.py`, ADR-016 item 7) answers `verify` from two sources that are not
+the actuator, with two answers, each `held`, `not_held` or `unverified`:
+
+- **the isolation**, from `check_containment`: an order signed with `K_grant` that carries the form
+  decided, which the granter answers with facts of its own reads (`k8s/containment_read.py`,
+  `policy/containment.py`) and no judgement. It is posted from the caller's thread, not through the
+  grant sender's queue, so no revoke or promotion waits for it;
+- **the suspension**, asked only for `suspended_and_isolated`, from that reading and the pod
+  sensor's heartbeats as the session stored them (`hunt/heartbeats.py`).
+
+A fact that is missing is `unverified`; a fact that says otherwise is `not_held`. Rung 1 needs both
+held; the isolation alone is rung 2, with the suspension's code. `check` waits up to 80 s for two
+heartbeats after the stop, reading again every 2 s, with no lock held: a reading that fails is
+asked again within that time, and only `earlier_policy_present` is answered at once. So the policy's
+`verifying_s` is 90 s at least (loader and schema). What ran since a baseline is judged on the
+heartbeats alone, also without a reading. A fact the granter could not know (`others_known`,
+`earlier_known`, a pin `unread`) does not take the others away.
+
+From a `verify` that held on, `recheck` asks again with the baseline that held
+(`policy/watch.py`). What was lost is `containment_lost`, once per cause; a change of what can be
+said is `containment_rechecked`, 200 at most per session. Neither is a second
+`containment_verified`: a decision is verified once. One look may write both. What it could not
+verify reaches the session, written or not, as a doubt: the entries that rest on that part are
+`unverified`, with `doubt`, until a look verifies them again, and a loss is for good (`lost` lists
+its codes). `HuntSession.containment` gives them, and `proposals show` with them. Each session has its own thread for it, and a
+look that another action, a `verify` or the close overtakes is dropped. `PolicyEngine(on_lost=...)`
+is told of each loss after it is written; nothing is wired to it yet.
+
 Nothing calls an actuator's `revert` in M1-B: it is part of the interface only, and a test fails if
 anything under `src/` calls it. A containment stays in place until a person undoes it.
 
@@ -913,7 +950,9 @@ neither concluded nor continued the hunt) also aborts at its deadline: the deadl
 Rungs accumulate. Just before the transition that closes the session, whichever way it closes, the
 session writes a `containment_active` event that lists every action it authorized, with its
 decision, rung, action, target UID and a status: `authorized`, `applied`, `apply_failed`,
-`verified` or `failed`. `authorized` means the action may have been applied: an abort or a deadline
+`verified`, `unverified` (never verified or, with a `doubt`, not at the last look), `canceled`,
+`failed` or `lost` (verified, and `containment_lost` since).
+`authorized` means the action may have been applied: an abort or a deadline
 that lands while an actuator runs does not stop it.
 
 ### The legacy path
@@ -936,7 +975,7 @@ process that needs it.
 |---|---|---|
 | `controller` (container) | the target resolver, the sensor ingest (normalizer and one redaction worker per session) and the operator socket | the ServiceAccount token (read-only at rest); no key |
 | `engine` (container, same pod) | the sessions, one policy engine each, the signature verifier, the nonce store, the evidence and the cancel sender | `K_act`, `K_grant`, the signer ConfigMap and the evidence volume; no token |
-| `granter` | creates and deletes the per-session RoleBindings, and reaps the ones past their expiry | its own ServiceAccount and `K_grant` |
+| `granter` | creates and deletes the per-session RoleBindings, reaps the ones past their expiry, and reads a containment again for the engine | its own ServiceAccount and `K_grant` |
 | `actuator` | applies a rung 1-2 change with the target UID as a precondition | `K_act`; nothing at rest |
 
 The `controller` and the `engine` talk over two Unix sockets in memory-backed volumes. Both use

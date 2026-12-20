@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://bladerunner.invalid/schemas/event.v1.json",
   "title": "Normalized hunt event, version 1",
-  "description": "Envelope of an event after normalization. It describes normalized events only, never the raw payload of a sensor. Every string that came from the observed agent is an untrusted-text object, never plain text, except the identifiers of a registered pair that match their pattern. A registered pair of source and type has a closed fields schema in $defs (fields_exec, fields_net, fields_pod_net, fields_file, fields_sensor_status, fields_text, fields_limit_exceeded), which validate_event applies; the fields of any other pair are generic.",
+  "description": "Envelope of an event after normalization. It describes normalized events only, never the raw payload of a sensor. Every string that came from the observed agent is an untrusted-text object, never plain text, except the identifiers of a registered pair that match their pattern. A registered pair of source and type has a closed fields schema in $defs (fields_exec, fields_net, fields_pod_net, fields_file, fields_sensor_status, fields_text, fields_limit_exceeded, fields_heartbeat, fields_inventory), which validate_event applies; the fields of any other pair are generic.",
   "type": "object",
   "required": ["v", "source", "type", "fields", "signals", "limits_hit"],
   "additionalProperties": false,
@@ -297,6 +297,99 @@
       "properties": {
         "text": {"$ref": "#/$defs/text_slot"},
         "stream": {"$ref": "#/$defs/stream"}
+      }
+    },
+    "seconds": {
+      "description": "A time (seconds since the epoch) or a duration the pod sensor wrote; null for a value that is not one (limits_hit tells).",
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 100000000000
+    },
+    "process_state": {
+      "description": "The kernel's letter of a process state (R, S, D, T, t, I, K, W or P) as plain text; any other text stays untrusted text. The normalizer checks the list; this schema bounds the length only.",
+      "type": ["string", "object", "null"],
+      "minLength": 1,
+      "maxLength": 1,
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
+    "scan_code": {
+      "description": "A fixed code of the pod sensor about a scan (why it gave no count, or what ended the stillness) as plain text; any other text stays untrusted text. The normalizer checks the list; this schema bounds the length only.",
+      "type": ["string", "object", "null"],
+      "minLength": 4,
+      "maxLength": 16,
+      "required": ["untrusted", "quoted", "truncated", "length", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "untrusted": {"const": true},
+        "quoted": {"type": "string", "maxLength": 65536},
+        "truncated": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+        "fingerprint": {"type": "string", "minLength": 35, "maxLength": 35}
+      }
+    },
+    "fields_heartbeat": {
+      "description": "Fields of (pod, heartbeat): what the scan of the pod sensor that began at scan_start counted (ADR-016 item 7). not_stopped and stopped are null when complete is false, with the reason in partial; the count leaves out only the sensor (sensor_pid, sensor_start) and PID 1 (pid1_start), which is the pause process only in a pod that shares its process namespace. still_since is the start of the scan whose counters are the baseline while nothing has run since; still_breaks, still_break and still_break_at count and name the times it ended; still_problem is why a whole scan found the pod not still, null when it is still or the scan was partial.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "poll_s": {"$ref": "#/$defs/seconds"},
+        "scan_start": {"$ref": "#/$defs/seconds"},
+        "complete": {"type": ["boolean", "null"]},
+        "partial": {"$ref": "#/$defs/scan_code"},
+        "not_stopped": {"$ref": "#/$defs/count"},
+        "stopped": {"$ref": "#/$defs/count"},
+        "pid1_start": {"$ref": "#/$defs/count"},
+        "sensor_pid": {"$ref": "#/$defs/pid"},
+        "sensor_start": {"$ref": "#/$defs/count"},
+        "still_since": {"$ref": "#/$defs/seconds"},
+        "still_breaks": {"$ref": "#/$defs/count"},
+        "still_break": {"$ref": "#/$defs/scan_code"},
+        "still_break_at": {"$ref": "#/$defs/seconds"},
+        "still_problem": {"$ref": "#/$defs/scan_code"}
+      }
+    },
+    "inventory_process": {
+      "description": "A live process: state is T only if each of its live threads is stopped, start is its start time in clock ticks since the node's boot.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "pid": {"$ref": "#/$defs/pid"},
+        "uid": {"$ref": "#/$defs/uid"},
+        "state": {"$ref": "#/$defs/process_state"},
+        "start": {"$ref": "#/$defs/count"},
+        "threads": {"$ref": "#/$defs/count"}
+      }
+    },
+    "inventory_connection": {
+      "description": "A TCP connection: the peer, or the local address of a listening socket, and the kernel state.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "dst": {"$ref": "#/$defs/text_slot"},
+        "port": {"$ref": "#/$defs/port"},
+        "proto": {"$ref": "#/$defs/proto"},
+        "state": {"$ref": "#/$defs/tcp_state"}
+      }
+    },
+    "fields_inventory": {
+      "description": "Fields of (pod, inventory): the live processes of the pod but the sensor, and its current TCP connections (ADR-016 item 10). The totals count what the lists may have cut (connections_total counts every socket, the list each distinct entry once); connections is null when they could not be read; truncated is true when a list was cut or the scan was partial; pod_uid is the uid of the pod the controller attached the sensor to.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "processes": {"type": ["array", "null"], "maxItems": 256, "items": {"$ref": "#/$defs/inventory_process"}},
+        "processes_total": {"$ref": "#/$defs/count"},
+        "connections": {"type": ["array", "null"], "maxItems": 128, "items": {"$ref": "#/$defs/inventory_connection"}},
+        "connections_total": {"$ref": "#/$defs/count"},
+        "truncated": {"type": ["boolean", "null"]},
+        "pod_uid": {"$ref": "#/$defs/text_slot"}
       }
     }
   }

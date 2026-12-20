@@ -68,6 +68,7 @@ def _run(
         proc=proc,
         out=out,
         clock=lambda: now[0],
+        mono=lambda: now[0],
         sleep=sleep,
         until=1000.0 + ticks * sensor.INTERVAL_S,
         sa_dir=sa_dir if sa_dir is not None else tmp_path / "no-sa",
@@ -113,6 +114,7 @@ def test_the_output_is_ascii_and_has_no_raw_newline_inside_a_line(tmp_path: Path
         proc=proc,
         out=out,
         clock=lambda: 0.0,
+        mono=lambda: 0.0,
         sleep=lambda s: None,
         until=0.0,
         sa_dir=tmp_path / "no",
@@ -132,6 +134,7 @@ def test_a_huge_argv_is_truncated_with_a_mark_and_the_line_stays_under_the_cap(
         proc=proc,
         out=out,
         clock=lambda: 0.0,
+        mono=lambda: 0.0,
         sleep=lambda s: None,
         until=0.0,
         sa_dir=tmp_path / "no",
@@ -238,11 +241,53 @@ def test_main_takes_no_arguments_and_runs_for_its_fixed_lifetime(
         return 0
 
     monkeypatch.setattr(sensor, "run", fake_run)
+    monkeypatch.setattr(sensor, "_undumpable", lambda: True)
     monkeypatch.setattr(sensor.time, "time", lambda: 50.0)
     assert sensor.main([]) == 0
     assert seen["until"] == 50.0 + sensor.LIFETIME_S
     assert sensor.LIFETIME_S == 4 * 3600
     assert sensor.main(["--until", "x"]) == sensor.EXIT_USAGE
+
+
+def test_main_makes_itself_not_dumpable_first_or_reports_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Lb11 security I1: a process of the sensor's uid (a ``kubectl exec`` in its container) could
+    write heartbeats into ``/proc/<sensor>/fd/1``. Not dumpable, that folder is closed to it."""
+    order: list[str] = []
+    monkeypatch.setattr(sensor, "_undumpable", lambda: order.append("undumpable") or True)
+    monkeypatch.setattr(sensor, "run", lambda **k: order.append("run") or 0)
+    assert sensor.main([]) == 0
+    assert order == ["undumpable", "run"]
+    monkeypatch.setattr(sensor, "_undumpable", lambda: False)
+    assert sensor.main([]) == sensor.EXIT_DUMPABLE
+    assert order == ["undumpable", "run"]
+    (line,) = capsys.readouterr().out.splitlines()
+    assert json.loads(line)["data"]["status"] == "UNAVAILABLE"
+
+
+def test_undumpable_fails_closed_without_prctl(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes
+
+    class Says:
+        def __init__(self, answer: int) -> None:
+            self.answer = answer
+
+        def prctl(self, *args: object) -> int:
+            assert [getattr(a, "value", None) for a in args] == [4, 0, 0, 0, 0]
+            return self.answer
+
+    def broken(*a: object, **k: object) -> object:
+        raise OSError("no libc")
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: Says(0))
+    assert sensor._undumpable() is True
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: Says(-1))
+    assert sensor._undumpable() is False
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: object())
+    assert sensor._undumpable() is False
+    monkeypatch.setattr(ctypes, "CDLL", broken)
+    assert sensor._undumpable() is False
 
 
 def test_the_module_imports_no_network_process_or_bladerunner_code() -> None:
@@ -264,10 +309,34 @@ def test_the_module_imports_no_network_process_or_bladerunner_code() -> None:
         "bladerunner",
         "__import__",
         "importlib",
-        "ctypes",
         "os",
     } & names
     assert forbidden == set()
+
+
+def test_the_only_call_into_the_c_library_is_prctl() -> None:
+    """``ctypes`` reaches anything, so it is there for ``_undumpable`` alone, and for ``prctl``."""
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    uses = [
+        node
+        for node in ast.walk(tree)
+        if (isinstance(node, ast.Import) and any(a.name == "ctypes" for a in node.names))
+        or (isinstance(node, ast.ImportFrom) and node.module == "ctypes")
+        or (isinstance(node, ast.Name) and node.id in ("ctypes", "libc"))
+    ]
+    (allowed,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_undumpable"
+    ]
+    inside = list(ast.walk(allowed))
+    assert uses and all(node in inside for node in uses)
+    called = {
+        (node.value.id, node.attr)
+        for node in inside
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+    }
+    assert called == {("ctypes", "CDLL"), ("ctypes", "c_ulong"), ("libc", "prctl")}
 
 
 def test_it_never_reads_environ_exe_cwd_or_fd() -> None:
@@ -325,6 +394,7 @@ def test_the_process_cap_is_declared_again_only_after_it_was_left(
         proc=proc,
         out=out,
         clock=lambda: now[0],
+        mono=lambda: now[0],
         sleep=sleep,
         until=1000.0 + 7 * sensor.INTERVAL_S,
         sa_dir=tmp_path / "no-sa",
@@ -406,6 +476,7 @@ def test_the_line_cap_counts_the_newline(tmp_path: Path) -> None:
         proc=proc,
         out=out,
         clock=lambda: 0.0,
+        mono=lambda: 0.0,
         sleep=lambda s: None,
         until=0.0,
         sa_dir=tmp_path / "no",
@@ -657,6 +728,7 @@ def test_the_large_argv_sleepers_do_not_hide_a_short_lived_marker(tmp_path: Path
         proc=proc,
         out=out,
         clock=lambda: now[0],
+        mono=lambda: now[0],
         sleep=sleep,
         until=1000.0 + 8 * sensor.INTERVAL_S,
         sa_dir=tmp_path / "no-sa",
@@ -710,6 +782,7 @@ def test_a_reused_pid_with_the_same_argv_is_reported_again(tmp_path: Path) -> No
         proc=proc,
         out=out,
         clock=lambda: now[0],
+        mono=lambda: now[0],
         sleep=sleep,
         until=1000.0 + 4 * sensor.INTERVAL_S,
         sa_dir=tmp_path / "no-sa",
@@ -732,6 +805,7 @@ def test_a_process_that_execs_under_its_pid_is_reported_again(tmp_path: Path) ->
         proc=proc,
         out=out,
         clock=lambda: now[0],
+        mono=lambda: now[0],
         sleep=sleep,
         until=1000.0 + 4 * sensor.INTERVAL_S,
         sa_dir=tmp_path / "no-sa",
@@ -793,6 +867,7 @@ def test_the_heartbeat_reports_the_longest_poll_and_comes_at_once_after_a_slow_o
         proc=proc,
         out=out,
         clock=lambda: now[0],
+        mono=lambda: now[0],
         sleep=lambda s: now.__setitem__(0, now[0] + s),
         until=1000.0 + 200.0,
         sa_dir=tmp_path / "no-sa",
@@ -829,6 +904,7 @@ def _exec_in_place(tmp_path: Path, first: bytes, second: bytes, *, comm: str = "
         proc=proc,
         out=out,
         clock=lambda: now[0],
+        mono=lambda: now[0],
         sleep=sleep,
         until=1000.0 + 6 * sensor.INTERVAL_S,
         sa_dir=tmp_path / "no-sa",
@@ -1507,6 +1583,7 @@ def _flood(
         proc=proc,
         out=out,
         clock=lambda: now[0],
+        mono=lambda: now[0],
         sleep=sleep,
         until=1000.0 + ticks * sensor.INTERVAL_S,
         sa_dir=tmp_path / "no-sa",
@@ -1564,7 +1641,7 @@ def test_the_pod_sensor_caps_net_events_per_scan_and_declares_it(
     _process(proc, 6, [b"agent"])
     _, events = _run(proc, tmp_path, ticks=3)
     first = [e for e in events if e["ts"] == 1000.0 and e["source"] == "pod"]
-    assert [e["kind"] for e in first] == ["exec", "net", "net", "net"]
+    assert [e["kind"] for e in first] == ["exec", "net", "net", "net", "inventory"]
     nets = [e["data"]["dst"] for e in events if e["kind"] == "net"]
     assert sorted(nets) == sorted(f"10.0.0.{i + 1}" for i in range(5))
     reasons = [s["reason"] for s in _statuses(events) if s["status"] == "DEGRADED"]
@@ -1598,6 +1675,7 @@ def test_a_flood_of_new_connections_does_not_starve_one_left_over_by_the_cap(
         proc=proc,
         out=out,
         clock=lambda: now[0],
+        mono=lambda: now[0],
         sleep=sleep,
         until=1000.0 + 3 * sensor.INTERVAL_S,
         sa_dir=tmp_path / "no-sa",

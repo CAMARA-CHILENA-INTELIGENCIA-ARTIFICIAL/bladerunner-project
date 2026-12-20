@@ -49,7 +49,8 @@ from bladerunner.policy.capability import (
     new_order,
     sign_order,
 )
-from bladerunner.policy.engine import CancelSender, NoContainmentChecker
+from bladerunner.policy.checker import GranterChecker
+from bladerunner.policy.engine import CancelSender
 from tests.k8s_fakes import ContainSpy, SpyClient, act_parts
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -589,7 +590,8 @@ def test_the_engine_builds_each_session_engine_from_the_policy_and_its_sender(
     policy_engine = engine.sessions.engine(session.info.session_id)
     assert policy_engine is not None
     assert policy_engine._cancel_sender is engine.cancel_sender
-    assert type(policy_engine._checker) is NoContainmentChecker
+    checker = policy_engine._checker
+    assert type(checker) is GranterChecker and checker._reader is engine.grant_sender
     assert engine.handlers["status"]({}) == {
         "sessions": [{"session_id": session.info.session_id, "state": session.state.value}],
         "pending_revokes": [],

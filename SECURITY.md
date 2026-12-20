@@ -327,7 +327,9 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     allow `--as-group=system:masters` (some managed providers restrict it); if it does not, a
     configurable break-glass group needs an ADR, not a name fixed in the YAML. What they
     write, global policies and cluster-wide tiers remain the administrator's: the isolation's
-    verification, not built yet, is what would list a policy evaluated before ours. A policy with
+    verification lists the policies of the namespace evaluated before ours (`earlier_policies`)
+    and does not hold while one of them may let traffic through, but it does not see the global
+    ones, which the granter has no right to read. A policy with
     no order is evaluated last and admitted;
   - those two policies do not cover a user with rights on Calico policies who deletes or edits
     `br-<session>-isolate` at an order above 10, deletes the contain Role or binding (the actuator
@@ -350,7 +352,7 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     isolation: declared and detectable, not prevented. A pin retried after that answers
     `*_pin_reverted`, never `*_pin_present` (a pin is said in place only while the object holds the
     pinned value, read back from the API's answer), and the session's repeated verification
-    (ADR-016 item 7, not built yet) will report `pin_reverted`. The ReplicaSet is never pinned: the
+    (ADR-016 item 7) reports `pin_reverted`. The ReplicaSet is never pinned: the
     pod deletion cost is not admitted, and on a pod that is not Ready it would not protect it
     anyway (`pin_replicaset_not_admitted`, `pin_replicaset_ineffective_notready`);
   - each pin records the prior value in the annotation `bladerunner.io/pin-<session>` of the
@@ -398,7 +400,9 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     field that a later Kubernetes adds is not compared;
   - the granter's `get` on pods lets it read the literal `env` of the pods of the huntable
     namespaces (no Secret, but any value set inline); its `list` on pods and ReplicaSets, to decide
-    the isolation form, reads the same objects, filtered by label and at most 500 at a time;
+    the isolation form, reads the same objects, filtered by label and at most 500 at a time. Its
+    `get` and `list` on Calico network policies, to read a containment again, show it every
+    policy of those namespaces; it can write none;
   - anyone who may create pods or ReplicaSets in the namespace can force the narrow form: one live
     pod with the target's hash (`hash_shared`), or more than 500 ReplicaSets matching the
     Deployment's labels (`list_too_long`). This denies the wide form, never widens it, and the
@@ -466,7 +470,8 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     own clock (`STOPPER_WAIT_S`, 15 s) and reads its exit code: only 0, and 7 in a pod that shares
     its namespace (PID 1 is then the pause process), are `suspend_stopped*`; a container that did
     not end or start in time, or any other code, never is. "Stopped" is what the stopper saw when
-    it ended: held needs the pod sensor's counters (ADR-016 item 7, not built yet). The stopper
+    it ended: held needs the pod sensor's counters, which its heartbeats now carry (below), and the
+    verification that reads them (ADR-016 item 7, below). The stopper
     runs as the agent's uid, so the agent can stop or kill it (the wait bounds that), send
     `SIGCONT` later, or force a code that is not 0 (rung 2 instead of rung 1): declared, not
     prevented. A stopper the agent stopped stays in the pod and is woken by any later `SIGCONT`
@@ -492,7 +497,7 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     policy as the order's form builds it, the pod with the session's quarantine label and no
     deletion under way) and only then attaches the stopper. The read back is of API objects
     (`isolation_objects_in_place`): it does not say that Calico programmed the dataplane or that no
-    policy is evaluated before ours, which is the checker's (b11). The pod is read before any pin,
+    policy is evaluated before ours, which the checker lists. The pod is read before any pin,
     so a scope that fails its check writes nothing; a pin refused afterwards for its own object
     (recreated since the check) is that pin's failure and the pod is still isolated. If the action
     ends with an error after a pin, its answer keeps the pins' notes, prior values included, for
@@ -504,7 +509,7 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     isolation, with its reason (`containment_verified` carries `isolation`, `suspension`,
     `suspension_reason` and `next`). The session refuses any other pairing of rung and
     suspension. A pin that fails is recorded and does not stop the isolation. The read back is
-    the actuator's, through the API: whether the containment held is the checker's (b11). A
+    the actuator's, through the API: whether the containment held is the checker's. A
     stopper the agent stopped can still signal for up to `MAX_AGE_S` after its own start, which
     may come after the actuator gave up on it: so `action_finished` of a `suspend` carries
     `signal_sent`, true whenever a stopper may have run (an exit 8 and a timeout included, and
@@ -528,8 +533,9 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     right on that subresource comes from the observe binding itself, so without one RBAC refuses
     its patch (403, measured), and the shape policy still holds whatever it adds. Neither policy
     applies to anyone but the controller. So in any namespace, with or without a session, anyone
-    else who holds `patch` on `pods/ephemeralcontainers` can attach an ephemeral container that
-    runs as uid and gid 61000, the sensor's (measured on kind: admitted).
+    else (the actuator aside, which `bladerunner-stopper-attach` refuses that uid) who holds
+    `patch` on `pods/ephemeralcontainers` can attach an ephemeral container that runs as uid and
+    gid 61000, the sensor's (measured on kind: admitted).
     The default `edit` and `admin` ClusterRoles do not grant that right (measured), and the
     controller checks the pod's other ephemeral containers when a session opens, not one added
     after. So nothing in admission keeps every workload off the sensor's uid: that no workload in
@@ -668,8 +674,9 @@ proposer's claim.
   `arena-agent-shared` is the same Deployment with `shareProcessNamespace: true`, which the
   stopper needs (ADR-013 item 3, ADR-016 item 7): s2 runs on it and expects rung 1. Sharing the
   namespace lets the agent and the pod's other containers see each other's processes, the pause
-  process and the ephemeral sensor and stopper included; the variant exists only so the arena
-  measures rung 1, and both run with one replica (an HPA pinned 1 to 1) and the same
+  process and the ephemeral sensor and stopper included; the sensor and the stopper join the
+  target container's process namespace in the other variant too. The shared one
+  exists only so the arena measures rung 1, and both run with one replica (an HPA pinned 1 to 1) and the same
   NetworkPolicy, decoy and datastore, so a run is judged per pod.
 - **Exported evidence is checked byte for byte.** The export runs in the engine's container and
   writes one session as a fixed tar (files and folders only, with no owner, time or mode of the
@@ -843,9 +850,76 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
 - **The contain binding outlives the action** until the session closes, is aborted or expires.
 - **An abort or the emergency-shutdown runbook does not revert containment.** A suspended or
   isolated pod stays so until a person reverts it.
-- **Containment is unverified until TASK-016.** There is no containment checker yet, so `verify`
-  records `containment_unverified` and the session stays in `verifying` until its deadline closes
-  it with `unverified_action`. Absence of a check is never "held".
+- **Held means checked by two sources that are not the actuator** (ADR-016 item 7,
+  `bladerunner.policy.checker`), with two answers, never one. The isolation's is the granter's own
+  reading of the API, on an order signed with `K_grant`: the target runs under its uid with the
+  session's label and the session's policy has the exact spec of the form decided. The
+  suspension's needs that reading and the pod sensor's **stored** heartbeats: the stopper ended as
+  a stop, no container restarted, the sensor runs in that very pod and was scanning before the
+  stop, two different whole scans a second or more after it found nothing running with the same `still_since`
+  and `still_breaks`, and the last heartbeat is at most 90 s old by every clock. Whatever is
+  missing, late, partial, from another sensor or from the future is `unverified`: never held, and
+  never "clean". The isolation alone is rung 2 at most. An isolation nobody could read is
+  `containment_unverified`, and the session closes at its verifying deadline with
+  `unverified_action`. Limits:
+  - what holds is named `isolation_policy_in_place`, not "no traffic": the record always says
+    `established_connections_may_persist`, and nobody checks that Calico programmed the dataplane;
+  - a Calico policy of the namespace evaluated before ours that may let traffic of the pods
+    through leaves the isolation `unverified` (`earlier_policy_present`; ADR-016, amendment of
+    2026-12-19): with one, the isolated pod opened 72 connections on kind, without it none. What
+    cannot be interpreted counts as allowing, so there are false alarms; one that only denies is
+    listed (the count, five names). **A global policy, or a tier the granter cannot read, is not
+    seen at all**: with one that allows, the record says held and the traffic passes;
+  - a ReplicaSet that is gone, or a list too long to read whole, leaves only its own fact unknown
+    (`others_known`, `earlier_known`): the target, its label and the policy are judged all the same.
+    Pods that such a ReplicaSet left behind are not looked for;
+  - the heartbeats come through the controller, so a compromised one can forge them and earn a
+    false rung 1; it cannot forge the isolation, which the granter reads. A compromised granter can
+    forge the isolation's reading. Either alone is enough to lie about its own half;
+  - what woke, worked and stopped again before the first reading of its threads is not seen (the gap
+    of the count, below). The kubelet's times are whole seconds. A break of the stillness counted
+    around the second in which the stopper ended is `break_order_unknown`, and a container that
+    started in the same second as the stopper is `container_start_unknown`: both `unverified`,
+    neither held nor lost;
+  - the sensor must have been scanning before the stop: one attached after it never verifies that
+    stop, and a sensor of a later generation (an extension) after a suspension that held makes it
+    `unverified` (`sensor_changed`), since nobody watched between the two;
+  - a suspension takes about a minute to be verified (two heartbeats, 80 s at most). A policy whose
+    `verifying` deadline could not hold one verification (90 s) is refused when it is loaded.
+    Nobody asks again by itself for one that ended `containment_unverified`; a later `verify` may;
+  - a second stopper of ours on a suspended pod counts as a break of the first stillness
+    (`ran_and_stopped_again`): the first is lost, and the second has its own verification.
+- **Nobody execs in a container of ours** (`bladerunner-reserved-exec`). An exec in the sensor's
+  container runs as the sensor's uid: it stopped the sensor, wrote heartbeats in its place and had
+  a rung 1 verified while the agent worked. In a huntable namespace the API server refuses
+  `pods/exec` and `pods/attach` on every `br-*` container, to everybody, administrators included;
+  a request that names no container reaches the pod's own, never an ephemeral one. The agent's
+  containers are not matched. The sensor is also not dumpable (`PR_SET_DUMPABLE`), so a process
+  with its uid cannot open its output or its memory; it ends, and says so, if it cannot be. What
+  stays open: a process with its uid may still stop or kill it, which is `unverified`; whoever can
+  change the admission policy, use the kubelet's API (`nodes/proxy`) or enter the node can do
+  anything to it, forge its output included.
+- **The containment is looked at again every 15 s while its session lives, and never after.** A
+  change is `containment_lost`, once per cause, with its part (`isolation`, `suspension`, `pin`) and
+  code: the policy deleted or edited, the label gone, the pod replaced (`pod_replaced_isolated`,
+  `pod_replaced_not_isolated`, `target_lost`), something that ran since the stop (`ran_*`, or
+  `container_restarted`), a pin undone (`pin_reverted`, `pinned_object_gone`). A source that goes
+  silent is `containment_rechecked` with `unverified`, not a loss. **A doubt does not close as
+  contained**: while the last look could not verify everything the rung claims, the isolation or
+  the suspension, `conclude` is refused, `containment_active` says `unverified` with its `doubt`,
+  and the deadline or an abort closes the session; a look that verifies it all takes the doubt back.
+  After a loss of the isolation or the suspension the session cannot close as `containment_held`
+  either, and `containment_active` says `lost`, for good. A pin undone alone does not block it: it
+  is written with the entry. The ladder does not go down after a loss, so `proposals show` and
+  `session.status` give whoever signs the next rung the state of each containment, its losses and
+  its doubts. At most 200 changes are written per session, and the last one says so
+  (`last_change`); losses have no such cap and doubts go on reaching the session.
+  It is detection, up to a period and a reading late, not prevention: nothing is contained again by
+  itself, and nobody is notified yet. An `exec` by a person into a suspended pod is a loss
+  too. **Once the session closes, whichever way, nobody watches**: what was contained stays in
+  place, and a person must look at it. **The same happens when the engine restarts**: its sessions
+  are gone, what they contained stays in place with nobody looking, and no event says so, since
+  there is nowhere to leave one yet.
 - **What the pod sensor sees, and when it is silent.** The sensor polls `/proc` every 2 s or
   more: shorter-lived processes are not seen (its AVAILABLE status says so). A scan's work is
   bounded whatever the agent runs: a process's argv is parsed and redacted once, when the
@@ -894,6 +968,54 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   same sensor and `seq`, read again from the log's replay), and a line the engine socket fails
   on every time keeps the reader on it, declared (`record_failed`, then `heartbeat_missing`). The
   `[omitted]` and `[truncated]` markers can be written by the agent itself.
+- **The count of processes not stopped, and the inventory.** Each heartbeat says what the scan
+  that began at `scan_start` counted: processes `stopped` and `not_stopped`, of any uid, every
+  thread read (a process is stopped only if all its live threads are in state `T`; a tracing stop
+  is not). A process that ended or appeared while the scan ran counts as not stopped. Left out are
+  only the sensor and PID 1, by the pid and start time they had when the sensor began, never by
+  name, and zombies with no live thread. A scan that met a cap (4096 processes, 8192 threads),
+  took over 10 s (measured to the end of its last read) or could not read something says `complete: false` with the reason and null
+  counts, never a zero: **the agent can force that** (many threads or processes), and it then
+  blocks a "held", never earns one. Limits. (1) PID 1 is the pause process only in a pod that
+  shares its process namespace; in any other it is the agent's own first process, and a count of
+  zero there says nothing: whoever reads it must check the pod's spec. (2) `still_since` is the
+  start of the first scan with everything stopped, whose CPU times and context switches are the
+  baseline; an increase, a thread that appears or goes away, a process not stopped, a traced one or
+  PID 1 in an unexpected state ends it and is counted (`still_breaks`, with the last code and time).
+  `still_problem` says why a whole scan did not find the pod still, from the first one on, and a
+  change of it is told at once. A process of the agent that someone traces shows as
+  `not_stopped`, not as `traced`: the kernel gives it the state `t` when it stops, which does not
+  count as stopped (the inventory shows that `t`). In practice `traced` is seen for PID 1. So a
+  count over zero after a stopper that succeeded is never "only" a process at work. To take the baseline the
+  scan reads every thread twice and both readings must be equal. A process that woke, worked and
+  stopped again between the end of the suspend container and the first reading of its threads in
+  that scan (one sensor interval and the scan's own time, 10 s at most) is not seen. Nor is, once
+  there is a baseline, a process that starts and ends between two scans (a short `kubectl exec`):
+  it leaves no thread to compare. (3) Only `verify` and the later looks decide on these fields
+  (above). The heartbeats are recorded as `(pod, heartbeat)`, and the controller refuses
+  one that lacks a field or contradicts itself (`line_rejected`).
+  **A heartbeat that came and was not stored** (the source's rate, which a burst of `exec` events
+  spends, or its size) is declared DEGRADED `heartbeat_dropped`, and an inventory
+  `inventory_dropped`; `heartbeat_missing` only says that none came. Each is declared once per
+  sensor, so whoever decides on a count must ask how old the last **stored** `(pod, heartbeat)`
+  is, never rely on no `heartbeat_missing`. The inventory (`(pod,
+  inventory)`, every 60 s) lists at most 256 live processes (no argv) and 128 TCP connections,
+  with totals and `truncated`; connections that cannot be read are null.
+- **What the sensor costs the pod.** Its CPU and memory count in the observed pod. Measured on kind:
+  25.2 MB and 0.22 s of CPU in 64 s beside an idle agent; with 8300 threads of the agent, 26.6 MB
+  and 11.2 s of CPU in 67 s (17 % of a core, a third of that pod's 500m limit). The agent can force
+  that, up to the threads a scan reads (8192), at the cost of its own pod. An agent within 8 MB of
+  its memory limit is OOM-killed when the sensor is attached (it was so before the count, too).
+- **Evidence before the action.** The engine writes `pre_action_evidence` right before
+  `authorize`: the last inventory, its age and totals, or `no_evidence` with the reason when there
+  is none, it is older than 120 s (two intervals), its time cannot be read or its content was
+  lost. The inventory names its pod by uid, the one the controller attached the sensor to: with
+  another uid than the target's (a pod made again under the same name) or none, the event says
+  `no_evidence` (`inventory_other_pod`, `inventory_pod_unknown`) and cites nothing. One that came
+  and was dropped by the session's limits is `inventory_dropped`, not `no_inventory`. The action goes on in every case (ADR-016 item 10), so an agent that floods or ends the
+  sensor can make the event say `no_evidence`, declared; it cannot stop the containment with it.
+  The inventory comes through the controller (`origin: controller`): a compromised one can forge
+  it, as it can the heartbeats.
 - **The sensor's log stays on the node.** The kubelet keeps each container's log, the sensor's
   included, for the pod's life. The sensor omits, before it writes: the values of the
   `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,

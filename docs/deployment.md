@@ -39,7 +39,7 @@ What runs, all from one image, `bladerunner` (`deploy/images/bladerunner/Dockerf
 | Deployment | Containers | ServiceAccount and token | Keys |
 |---|---|---|---|
 | `bladerunner-controller` (1 replica, `Recreate`) | `controller` (target resolver, sensor ingest: normalizer and one redaction worker per session, operator socket) and `engine` (sessions, policy engines, signature verifier, nonce store, evidence, cancel sender) | `bladerunner-controller`; the token is projected into the `controller` container only | the `engine` mounts `K_act`, `K_grant` and the immutable `bladerunner-signer-<10 hex>` ConfigMap; the `controller` mounts none |
-| `bladerunner-granter` | `granter` | `bladerunner-granter`: creates and deletes session RoleBindings and the session Roles `br-<session>-observe` and `br-<session>-contain` (`escalate` and `bind` on roles, bounded by the `bladerunner-session-role` and `bladerunner-session-rolebinding` admission policies), and reads what a contain grant names (`get` pods, ReplicaSets and Deployments, `list` HPAs); it binds no cluster role | `K_grant` |
+| `bladerunner-granter` | `granter` | `bladerunner-granter`: reads a containment again (pods, owners, and `get` and `list` on Calico network policies); creates and deletes session RoleBindings and the session Roles `br-<session>-observe` and `br-<session>-contain` (`escalate` and `bind` on roles, bounded by the `bladerunner-session-role` and `bladerunner-session-rolebinding` admission policies), and reads what a contain grant names (`get` pods, ReplicaSets and Deployments, `list` HPAs); it binds no cluster role | `K_grant` |
 | `bladerunner-actuator` | `actuator` | `bladerunner-actuator`: nothing at rest | `K_act` |
 
 The actuator asks the API about its own rights before it acts, so its ServiceAccount must be able to
@@ -79,7 +79,10 @@ and allowing a namespace that has none, so neither blocks the actuator's stopper
 administrator's `kubectl debug` there), the only Calico policy the actuator may create or delete
 (`bladerunner-isolation-policy`: the session's deny-all on its quarantine label) and the fields
 the actuator may change on the pod, the Deployment and the HPA (`bladerunner-actuator-writes`; the actuator may not write the pod deletion cost or an HPA's
-`minReplicas` and `maxReplicas`, and an HPA is pinned through its `behavior` only). The contain
+`minReplicas` and `maxReplicas`, and an HPA is pinned through its `behavior` only).
+`bladerunner-reserved-exec` refuses everybody an exec in or an attach to a `br-*` container of a
+huntable namespace: `kubectl exec` into the sensor or the stopper is denied, administrators
+included, and the agent's own containers are not affected. The contain
 Role also grants `patch` on the target's `pods/ephemeralcontainers`, for the suspend container
 of rung 1 only: `bladerunner-stopper-attach` pins it to `br-stop-<session>-<n>` or
 `br-cont-<session>-<n>` running the stopper image by digest (`scripts/build_images.py --stopper
@@ -184,7 +187,8 @@ heartbeats or terminates, or whose pod is gone (`target_gone`), is declared UNAV
 evidence; a heartbeat that reports a poll longer than 10 s (`poll_s`: processes may have come and
 gone unseen) is declared DEGRADED `scan_slow`; a poll between 2 s and 10 s is not declared, and
 a scan that leaves cmdlines for a later one (its 8 MiB read budget) is declared DEGRADED by the
-sensor; half of each scan's reads go to the processes checked longest ago, so a flood of new
+sensor; each heartbeat also counts the processes not stopped (null when the scan was partial) and
+every 60 s an inventory of processes and connections is recorded; half of each scan's reads go to the processes checked longest ago, so a flood of new
 processes delays a re-check by a bounded number of scans. Each process's config
 (`bladerunner-signer`, `bladerunner-controller-config`, `bladerunner-engine-config`,
 `bladerunner-granter-config` and `bladerunner-actuator-config`) is an immutable ConfigMap named by

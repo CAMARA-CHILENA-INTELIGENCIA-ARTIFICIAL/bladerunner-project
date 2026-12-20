@@ -50,6 +50,7 @@ from bladerunner.policy.capability import (
     SUSPEND_ACTION,
     SUSPEND_DEADLINE_S,
 )
+from bladerunner.policy.containment import Reading
 from bladerunner.policy.isolation import IsolationChoice
 from bladerunner.policy.models import ActionName, Rung
 
@@ -154,6 +155,28 @@ def read_token_answer(answer: object) -> tuple[bool, str, str | None]:
     ):
         raise ValueError("the receiver's answer is malformed")
     return answer["ok"], answer["detail"], answer.get("sealed")
+
+
+def post_containment_envelope(
+    host: str, port: int, envelope: bytes, timeout_s: float
+) -> tuple[bool, str, Reading | None]:
+    """``post_envelope`` for the granter's ``check_containment`` (``read_containment_answer``)."""
+    return read_containment_answer(_post(host, port, envelope, timeout_s))
+
+
+def read_containment_answer(answer: object) -> tuple[bool, str, Reading | None]:
+    """``(ok, detail, reading)`` of the granter's answer to ``check_containment``, or
+    ``ValueError``: an ok carries a whole reading, and anything else carries none."""
+    if (
+        type(answer) is not dict
+        or type(answer.get("ok")) is not bool
+        or set(answer) != {"ok", "detail"} | ({"containment"} if answer["ok"] else set())
+        or type(answer["detail"]) is not str
+        or not _DETAIL.fullmatch(answer["detail"])
+    ):
+        raise ValueError("the granter's answer is malformed")
+    reading = Reading.read(answer["containment"]) if answer["ok"] else None
+    return answer["ok"], answer["detail"], reading
 
 
 _SCOPE_KEYS: Final = frozenset({"pod", "replicaset", "deployment", "hpa", "isolation_policy"})

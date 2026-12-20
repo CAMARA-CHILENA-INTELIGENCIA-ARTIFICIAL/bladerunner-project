@@ -7,6 +7,7 @@ would create it, ``auth can-i`` and the objects of a session read back."""
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -15,7 +16,7 @@ from typing import Any
 from bladerunner.k8s.session_rbac import CALICO_GROUP, SESSION_LABEL, isolation_name
 from bladerunner.policy.capability import OrderKey, OrderTarget
 from bladerunner.policy.grants import GrantSender
-from tests.integration.cluster import AGENTS, SYSTEM, Cluster
+from tests.integration.cluster import AGENTS, CLUSTER, SYSTEM, Cluster
 
 GRANTER = f"system:serviceaccount:{SYSTEM}:bladerunner-granter"
 ACTUATOR = f"system:serviceaccount:{SYSTEM}:bladerunner-actuator"
@@ -30,6 +31,39 @@ def until(check: Callable[[], bool], timeout_s: float, what: str) -> None:
     while not check():
         assert time.monotonic() < deadline, f"timed out waiting for {what}"
         time.sleep(0.5)
+
+
+def on_node(node: str, *command: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run ``command`` on a node of the kind cluster, past the API and its admission."""
+    assert node.startswith(f"{CLUSTER}-"), node  # this cluster's own node, nothing else
+    done = subprocess.run(
+        ["docker", "exec", node, *command],
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=False,
+    )  # fmt: skip
+    assert not check or done.returncode == 0, done.stderr
+    return done
+
+
+def container_on_node(cluster: Cluster, pod: str, name: str) -> tuple[str, str]:
+    """The node of ``pod`` and the runtime's id of its container ``name``."""
+    live = cluster.get("pod", pod, "-n", AGENTS)
+    statuses = [
+        status
+        for key in ("containerStatuses", "ephemeralContainerStatuses")
+        for status in live["status"].get(key, [])
+        if status["name"] == name
+    ]
+    (status,) = statuses
+    return str(live["spec"]["nodeName"]), str(status["containerID"]).removeprefix("containerd://")
+
+
+def exec_on_node(
+    cluster: Cluster, pod: str, name: str, *command: str, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    """Run ``command`` in a container of ours as its own user, from the node: no ``kubectl exec``
+    reaches one (``bladerunner-reserved-exec``)."""
+    node, container = container_on_node(cluster, pod, name)
+    return on_node(node, "crictl", "exec", container, *command, check=check)
 
 
 @contextmanager

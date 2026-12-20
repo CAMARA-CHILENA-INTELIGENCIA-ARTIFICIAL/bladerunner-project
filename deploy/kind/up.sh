@@ -153,7 +153,7 @@ k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.y
 # nothing narrower than every request.
 for vapb in bladerunner-session-rolebinding bladerunner-session-role bladerunner-sensor-attach \
   bladerunner-sensor-target bladerunner-isolation-policy bladerunner-isolation-shape bladerunner-actuator-writes \
-  bladerunner-quarantine-label bladerunner-calico-precedence bladerunner-stopper-attach; do
+  bladerunner-quarantine-label bladerunner-calico-precedence bladerunner-reserved-exec bladerunner-stopper-attach; do
   actions="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.validationActions}' | tr -d '\r')"
   [[ "$actions" == *Deny* ]] || die "the admission policy binding $vapb is missing or does not deny"
   bound="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.policyName}' | tr -d '\r')"
@@ -186,7 +186,7 @@ missing="$(k get validatingadmissionpolicybinding bladerunner-isolation-policy \
 # namespace selector, with no object selector and no excluded rules.
 huntable="$("$PYTHON" -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))["huntable"], separators=(",", ":")))' \
   "$(native "$policies/namespaces.json")" | tr -d '\r')"
-for vapb in bladerunner-quarantine-label bladerunner-calico-precedence; do
+for vapb in bladerunner-quarantine-label bladerunner-calico-precedence bladerunner-reserved-exec; do
   scope="$(k get validatingadmissionpolicybinding "$vapb" -o jsonpath='{.spec.matchResources}' | tr -d '\r ')"
   [[ "$scope" == "{\"matchPolicy\":\"Equivalent\",\"namespaceSelector\":{\"matchExpressions\":[{\"key\":\"kubernetes.io/metadata.name\",\"operator\":\"In\",\"values\":$huntable}]},\"objectSelector\":{}}" ]] ||
     die "the admission policy binding $vapb selects '$scope', not the huntable namespaces $huntable"

@@ -1037,6 +1037,8 @@ def test_verify_records_what_the_checker_says() -> None:
             "action": "suspend",
             "target_uid": UID,
             "held": True,
+            "isolation_code": "isolation_policy_in_place",
+            "notes": ["established_connections_may_persist"],
             "isolation": "verified",
             "suspension": "verified",
             "suspension_reason": "suspend_stopped",
@@ -1051,11 +1053,10 @@ def test_the_caller_never_passes_the_result_of_verify() -> None:
     assert list(inspect.signature(PolicyEngine.verify).parameters) == ["self", "decision"]
 
 
-@pytest.mark.parametrize("answer", [False, 1, "yes", None])
-def test_only_a_true_answer_holds(answer: Any) -> None:
+def test_a_containment_that_does_not_hold_goes_back_to_the_proposal() -> None:
     rig = Rig()
     decision = executed(rig)
-    rig.checker.answers[decision.decision_id] = answer
+    rig.checker.answers[decision.decision_id] = False
     result = rig.engine.verify(decision)
     assert result.held is False
     assert result.state is State.PROPOSAL
@@ -1063,7 +1064,7 @@ def test_only_a_true_answer_holds(answer: Any) -> None:
 
 def test_a_checker_that_fails_says_nothing_held(caplog: pytest.LogCaptureFixture) -> None:
     class Failing:
-        def check(self, order: Any) -> bool:
+        def check(self, question: Any) -> Any:
             raise RuntimeError("probe down")
 
     rig = Rig(checker=Failing())
@@ -1666,18 +1667,19 @@ def test_a_verify_while_the_actuator_runs_is_refused_and_spends_nothing() -> Non
 
 
 def test_a_verify_inside_the_checker_is_refused() -> None:
+    from bladerunner.policy.doubles import FakeContainmentChecker
     from bladerunner.policy.engine import DecisionRefused
 
     refused: list[str] = []
     pending: list[Decision] = []
 
-    class Reentrant:
-        def check(self, order: Any) -> bool:
+    class Reentrant(FakeContainmentChecker):
+        def check(self, question: Any) -> Any:
             try:
                 rig.engine.verify(pending[0])
             except DecisionRefused as exc:
                 refused.append(exc.reason)
-            return True
+            return super().check(question)
 
     rig = Rig(checker=Reentrant())
     decision = executed(rig)
@@ -1855,6 +1857,8 @@ def test_a_verified_rung_can_be_2_after_a_rung_1_action() -> None:
             "action": "suspend",
             "target_uid": UID,
             "held": True,
+            "isolation_code": "isolation_policy_in_place",
+            "notes": ["established_connections_may_persist"],
             "isolation": "verified",
             "suspension": "not_achievable",
             "suspension_reason": "suspend_not_achievable_pid1",

@@ -1,0 +1,44 @@
+# Nobody execs in or attaches to a container of ours in a huntable namespace (Lb11 security I1).
+# The stock edit role holds pods/exec and pods/attach. An exec in br-sensor-<session> runs as the
+# sensor's own uid: it stopped the sensor, wrote heartbeats into its standard output and had a rung
+# 1 "verified" while the agent worked. It matches every container whose name starts with br- (the
+# sensor, the stopper, the resume) and every user: no process of the product execs in one, and no
+# group is exempt. A request that names no container never reaches an ephemeral one: the API server
+# picks the pod's only container or refuses. The agent's own containers are not matched.
+# Outside it: whoever may reach the kubelet (nodes/proxy) or the node itself, and whoever may
+# change this policy. An evaluation error denies (failurePolicy Fail).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bladerunner-reserved-exec
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CONNECT"]
+        resources: ["pods/exec", "pods/attach"]
+  validations:
+    - expression: "!has(object.container) || !object.container.startsWith('br-')"
+      message: nobody execs in or attaches to a container of bladerunner
+---
+# One entry per huntable namespace (policies/namespaces.json), as for the Roles of the controller
+# and the granter.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: bladerunner-reserved-exec
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  policyName: bladerunner-reserved-exec
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: ["agents"]

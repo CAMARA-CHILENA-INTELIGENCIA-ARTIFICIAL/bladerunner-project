@@ -22,7 +22,14 @@ from bladerunner.k8s import granter as module
 from bladerunner.k8s.client import Conflict, Forbidden, NotFound, TransportError
 from bladerunner.k8s.granter import Granter, GrantOutcome, make_server
 from bladerunner.k8s.session_rbac import stamp
-from bladerunner.policy.capability import KIND_GRANT, OrderKey, OrderTarget, new_order, sign_order
+from bladerunner.policy.capability import (
+    KIND_GRANT,
+    OrderIsolation,
+    OrderKey,
+    OrderTarget,
+    new_order,
+    sign_order,
+)
 from bladerunner.policy.grants import GrantSender
 
 KEY = OrderKey(b"g" * 32)
@@ -141,6 +148,7 @@ def _envelope(
         now=now,
         expires_at=(expires_at or UNTIL) if granting else None,
         promoted=True if action in ("grant_contain", "regrant") else None,
+        isolation=OrderIsolation("narrow") if action == "check_containment" else None,
     )
     return sign_order(KEY, order)
 
