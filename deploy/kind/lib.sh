@@ -113,18 +113,25 @@ scratch() { mktemp -d "${TMPDIR:-/tmp}/br-kind-XXXXXX"; }
 # The addresses of the nodes (IPv6 and Calico's tunnel included) where the API server answers on
 # <port>. Its endpoint is one of them; a pod can reach it by any.
 apiserver_addresses() {  # apiserver_addresses <port>: one address a line
-  local port=$1 node nodes all address host code
+  local port=$1 node nodes all address host code try
   nodes="$("$KIND" get nodes --name "$CLUSTER" | tr -d '\r')" || return 1
   for node in $nodes; do
     all="$(docker exec "$node" ip -o addr show scope global)" || return 1
     for address in $(printf '%s\n' "$all" | tr -d '\r' | awk '{sub("/.*", "", $4); print $4}'); do
       host="$address"
       [[ "$host" != *:* ]] || host="[$host]"
-      code=0
-      docker exec "$node" curl -sk --max-time 5 "https://$host:$port/livez" >/dev/null || code=$?
+      for try in 1 2 3; do
+        code=0
+        docker exec "$node" curl -sk --max-time 5 "https://$host:$port/livez" >/dev/null || code=$?
+        [ "$code" = 28 ] || break  # 28: no answer within its time, which is not a no
+      done
       case "$code" in
         0) echo "$address" ;;
-        7 | 28) ;;  # refused, or no answer: it does not listen there
+        7) ;;  # refused: it does not listen there
+        28)
+          echo "$node: no answer at $host:$port, asked 3 times: cannot say if the API server is there" >&2
+          return 1
+          ;;
         *) echo "$node: curl to $host:$port ended with $code" >&2; return 1 ;;
       esac
     done
