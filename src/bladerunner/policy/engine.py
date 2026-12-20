@@ -1859,9 +1859,13 @@ class PolicyEngine(_ReleaseTurn, _Notices):
                 says=says,
                 suspension_of=None if watch.suspension is None else watch.suspension.decision_id,
             )
-            came, watch.doubted = doubts - (watch.doubted or frozenset()), doubts
-            if changed and came and not losses:  # a loss was just told, and says more
-                self._notify_doubt(watch.isolation.decision_id, came, check)
+            watch.doubted = doubts
+            if changed:
+                codes, told = watch.doubt_codes(check), watch.doubts_told
+                came = {part: code for part, code in codes.items() if told.get(part) != code}
+                watch.doubts_told = codes
+                if came:
+                    self._notify_doubt(watch.isolation.decision_id, came, check)
             if silent:
                 self._notify_silence(watch.isolation.decision_id, doubts)
         if flux is not None:

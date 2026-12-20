@@ -8,8 +8,8 @@ engine says of it. It repeats what other events of the evidence hold already, so
 is no proof and never closes the session on its own: the TTL is not looked at here. (A disk that
 takes no event closes the session, as at any other write.) The session keeps the last one
 (``notice``), also past ``MAX_NOTICES``, when no more are written: the last written one says so
-(``last_written``). A loss that still stands is shown with whatever notice came after it
-(``still_lost``). One that failed leaves an
+(``last_written``). A loss and a doubt that still stand are shown with whatever notice came after
+them (``still_lost``, ``still_in_doubt``): none hides another. One that failed leaves an
 ``operator_notice_failed`` with its fixed code.
 
 Whatever was named by somebody else than the engine goes as data (``as_data``), never as text of
@@ -70,6 +70,7 @@ ABORT_OR_WAIT: Final = "abort_or_wait_for_the_deadline"
 CLOSE: Final = "close"
 RELEASE_LATER: Final = "release_when_the_incident_is_over"
 HUNT_AGAIN: Final = "hunt_again"
+RUNBOOK: Final = "undo_by_the_runbook"
 TODO: Final = (
     LOOK,
     EARLIER_POLICIES,
@@ -79,6 +80,7 @@ TODO: Final = (
     CLOSE,
     RELEASE_LATER,
     HUNT_AGAIN,
+    RUNBOOK,
 )
 
 
@@ -98,14 +100,16 @@ class _Notices:
 
     _notice: Mapping[str, object] | None = None
     _loss: Mapping[str, object] | None = None  # the last one told
+    _doubt: Mapping[str, object] | None = None  # the last one told
+    _in_doubt: frozenset[str] = frozenset()  # the parts that the last look could not verify
     _notices = 0
     _notices_failed = 0
 
     if TYPE_CHECKING:  # what the session defines
         _lock: threading.RLock
-        _containment: list[dict[str, object]]
 
         def _current(self) -> State: ...
+        def _in_place(self) -> list[dict[str, object]]: ...
         def _run(
             self, operation: Callable[[], Any], rejection: type[Exception], *, wait: bool = False
         ) -> Any: ...
@@ -114,15 +118,20 @@ class _Notices:
 
     @property
     def notice(self) -> dict[str, object] | None:
-        """The last notice, with the loss that it would hide, if one still stands
-        (``still_lost``). A copy."""
+        """The last notice, with the loss and the doubt that it would hide, if they still stand
+        (``still_lost``, ``still_in_doubt``). A copy."""
         with self._lock:
             if self._notice is None:
                 return None
             shown = copy.deepcopy(dict(self._notice))
-            lost = any(entry.get("status") == "lost" for entry in self._containment)
-            if lost and self._loss is not None and self._loss is not self._notice:
-                shown["still_lost"] = copy.deepcopy(dict(self._loss))
+            in_place = self._in_place()
+            lost = any(entry.get("lost") for entry in in_place)
+            for key, told, stands in (
+                ("still_lost", self._loss, lost),
+                ("still_in_doubt", self._doubt, in_place and self._in_doubt),
+            ):
+                if stands and told is not None and told is not self._notice:
+                    shown[key] = copy.deepcopy(dict(told))
             return shown
 
     def engine_notice(
@@ -153,6 +162,8 @@ class _Notices:
             self._notice = payload
             if about == LOST:
                 self._loss = payload
+            elif about == IN_DOUBT:
+                self._doubt = payload
             if self._notices < MAX_NOTICES:
                 self._notices += 1
                 last = {"last_written": True} if self._notices == MAX_NOTICES else {}

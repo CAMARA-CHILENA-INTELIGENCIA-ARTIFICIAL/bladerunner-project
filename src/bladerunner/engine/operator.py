@@ -116,6 +116,7 @@ from bladerunner.policy.engine import (
     NoOpenProposal,
     PolicyEngine,
 )
+from bladerunner.policy.log_lines import LINES
 from bladerunner.policy.models import Decision, Outcome, Rung
 from bladerunner.policy.notices import CHANNEL_FAILED
 from bladerunner.policy.release_turn import NOT_STARTED
@@ -855,7 +856,7 @@ class Operations:
         try:
             self._notice(session_id, moment, decision, action)
         except Exception as exc:  # noqa: BLE001 - whoever is told never stops an action
-            logger.error("%s: the notice failed: %s", session_id, type(exc).__name__)
+            LINES.put(logging.ERROR, f"{session_id}: the notice failed: {type(exc).__name__}")
             engine.notice_failed(moment, CHANNEL_FAILED)
 
     def _act(

@@ -127,6 +127,7 @@ class Watch:
         self._said = _said(check, suspended)
         self._changes = 0
         self.doubted: frozenset[str] | None = None  # what the session was last told; None: nothing
+        self.doubts_told: dict[str, str] = {}  # why, by part, as the operator was last told
 
     def follow(self, earlier: Watch) -> None:
         """Go on from the watch of an earlier action of the session: what this one did not
@@ -187,10 +188,14 @@ class Watch:
 
     def doubts(self, check: ContainmentCheck) -> frozenset[str]:
         """The parts watched that ``check`` could not verify."""
+        return frozenset(self.doubt_codes(check))
+
+    def doubt_codes(self, check: ContainmentCheck) -> dict[str, str]:
+        """Why ``check`` could not verify each of those parts."""
         parts = {ISOLATION: check.isolation} if self.isolated else {}
         if self.suspension is not None and check.suspension is not None:
             parts[SUSPENSION] = check.suspension
-        return frozenset(part for part, answer in parts.items() if answer.state == UNVERIFIED)
+        return {part: answer.code for part, answer in parts.items() if answer.state == UNVERIFIED}
 
     def changed(self, check: ContainmentCheck, losses: Sequence[Loss] = ()) -> bool:
         """Whether ``check`` says something else than what was last written, with room to write
