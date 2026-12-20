@@ -126,7 +126,8 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   to be verified. `containment_verified` says the rung reached, with `suspension_reason` when
   only the isolation held; one that nobody could read is `containment_unverified`, and the session
   closes at its verifying deadline.
-- While the session lives its containment is looked at again every 15 s: look for
+- While the session lives its containment is looked at again every 15 s (up to about 30 s with five
+  or more containments and a slow API): look for
   `containment_lost` (something does not hold any more) and `containment_rechecked` (a source went
   silent, or came back) in the evidence. Once the session closes, or the engine restarts, nobody
   watches it.

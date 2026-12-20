@@ -973,7 +973,9 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   `session.status` give whoever signs the next rung the state of each containment, its losses and
   its doubts. At most 200 changes are written per session, and the last one says so
   (`last_change`); losses have no such cap and doubts go on reaching the session.
-  It is detection, up to a period and a reading late, not prevention: nothing is contained again by
+  With five or more containments and a slow API a look that waits its turn to read can outlast the
+  period; that session then skips a round, and about 30 s pass between two of its looks.
+  It is detection, up to that and a reading late, not prevention: nothing is contained again by
   itself, and nobody is notified yet. An `exec` by a person into a suspended pod is a loss
   too. **Once the session closes, whichever way, nobody watches**: what was contained stays in
   place, and a person must look at it. **The same happens when the engine restarts**: its sessions

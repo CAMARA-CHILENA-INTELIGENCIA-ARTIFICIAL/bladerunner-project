@@ -42,7 +42,7 @@ heartbeats, 30 s apart, after the stop, and the slack of a scan and a log read),
 thread and with no lock: an abort, the TTL and the other sessions go on. Each turn reads again, so
 what it answers is never older than its last turn, and one reading that fails is asked again. Not
 every unknown is worth all that time: a container whose start is not known gets
-``REPLACEMENT_WAIT_S``, as the pod that replaces a target.
+``REPLACEMENT_WAIT_S``, as the pod that replaces a target, each from when its own wait began.
 
 ``look`` judges one reading, with no wait for a better one. The granter reads for few sessions at
 once (``READINGS_BUSY``), so that readings never take the handlers of a contain or a revoke: a look
@@ -372,13 +372,15 @@ def _unusable(last: Beat, after: float, now_wall: datetime, now_mono: float) -> 
     return None if last.complete else SCAN_PARTIAL
 
 
-def _short_wait(found: ContainmentCheck) -> bool:
-    """Whether what ``found`` waits for comes soon or never: the pod that replaces the target, or a
-    container whose start is not known (the same second as the stopper's never changes)."""
+def _short_wait(found: ContainmentCheck) -> str | None:
+    """What ``found`` waits for, if it comes soon or never: the pod that replaces the target
+    (``NOT_HELD``), or a container whose start is not known (``RESTART_UNKNOWN``; the same second as
+    the stopper's never changes). None for any other wait."""
     if found.isolation.state == NOT_HELD:
-        return True
+        return NOT_HELD
     suspension = found.suspension
-    return suspension is not None and suspension.code == RESTART_UNKNOWN
+    unknown = suspension is not None and suspension.code == RESTART_UNKNOWN
+    return RESTART_UNKNOWN if unknown else None
 
 
 class GranterChecker:
@@ -409,18 +411,15 @@ class GranterChecker:
         """Ask until both answers are final or the time is over; what is unknown then is
         ``unverified``."""
         began = self._clock.monotonic()
-        short_at: float | None = None  # since when the wait is a short one
+        waiting: str | None = None  # for which short wait, and since when: each has its own time
+        since = began
         while True:
             found = self._read(question, None)
             now = self._clock.monotonic()
-            if not _short_wait(found):
-                short_at = None
-            elif short_at is None:
-                short_at = now
+            if _short_wait(found) != waiting:
+                waiting, since = _short_wait(found), now
             over = now - began >= self._suspension_wait_s or question.stopped()
-            if over or not self._worth_waiting(
-                found, now - (now if short_at is None else short_at)
-            ):
+            if over or not self._worth_waiting(found, now - since):
                 return found
             self._sleep(self._poll_s)
 
@@ -433,7 +432,7 @@ class GranterChecker:
         if isolation.state == NOT_HELD:
             coming = isolation.code in (TARGET_LOST, POD_REPLACED_NOT_ISOLATED)
             return coming and short_for < self._replacement_wait_s
-        if _short_wait(found):
+        if _short_wait(found) is not None:
             return short_for < self._replacement_wait_s
         return (
             suspension is not None
