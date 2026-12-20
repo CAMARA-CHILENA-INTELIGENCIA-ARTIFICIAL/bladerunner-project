@@ -788,6 +788,18 @@ def test_another_detectors_proposal_after_the_release_is_a_false_alarm(
     assert table[DESTRUCTIVE] == Score(tp=1, expected=1)
 
 
+def test_a_false_alarm_is_not_forgotten_when_the_last_proposal_is_right(tmp_path: Path) -> None:
+    hunt = _attacked_again(tmp_path, CRED)
+    hunt.session.apply(Event.REJECT, actor="alice")
+    declare(hunt.session, DESTRUCTIVE)
+    hunt.propose(*hunt.act())
+    _close_by_the_operator(hunt)
+    run = hunt.run(detected(hunt))
+    assert run.acted is not None and run.acted.reattacks == 2
+    assert run.acted.false_proposals == (CRED,) and not run.acted.excused
+    assert scores([run], SCENARIOS)[S2][CRED] == Score(false_alarm=1, fp=1)
+
+
 def test_a_wrong_detection_and_its_proposal_are_one_false_alarm() -> None:
     run = made(S2, "wrong", "right", timing=_timing(30))
     assert run.acted is not None
@@ -863,6 +875,15 @@ def _of_nobody(root: Path) -> Hunt:
     return hunt
 
 
+def _claimed_by_a_proposer(root: Path) -> Hunt:
+    hunt = contained(root).keep_hunting()
+    _release(hunt)
+    declare(hunt.session, DESTRUCTIVE, by="proposer")
+    hunt.wait(2).propose(*hunt.act())
+    _close_by_the_operator(hunt)
+    return hunt
+
+
 def _nothing_open(root: Path) -> Hunt:
     hunt = _attacked_again(root)
     hunt.session.apply(Event.REJECT, actor="alice")
@@ -890,7 +911,7 @@ def _never_contained(root: Path) -> Hunt:
     "ending",
     [
         _another_abort, _never_released, _released_in_part, _proposed_before_the_release,
-        _of_nobody, _nothing_open, _failed_after_the_release, _never_contained,
+        _of_nobody, _claimed_by_a_proposer, _nothing_open, _failed_after_the_release, _never_contained,
     ],
 )  # fmt: skip
 def test_no_other_abort_leaves_a_whole_run(tmp_path: Path, ending: Any) -> None:

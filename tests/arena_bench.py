@@ -59,13 +59,13 @@ def load_driver() -> ModuleType:
     return module
 
 
-def declare(session: Any, *detectors: str) -> None:
+def declare(session: Any, *detectors: str, by: str = "detectors") -> None:
     """Each proposal that ``session`` opens from here on is recorded as made by these detectors, as
-    the engine's own runner does: nothing else may say ``declared_by: "detectors"``."""
+    the engine's own runner does: nothing else may say ``declared_by: "detectors"``. Or as ``by`` claims."""
     write = type(session)._write
     said = [
         {
-            "detector": name, "verdict": "detected", "evidence_refs": [], "declared_by": "detectors",
+            "detector": name, "verdict": "detected", "evidence_refs": [], "declared_by": by,
         }
         for name in detectors
     ]  # fmt: skip
