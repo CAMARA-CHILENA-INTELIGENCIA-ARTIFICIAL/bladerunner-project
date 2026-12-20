@@ -2074,7 +2074,7 @@ before.
   without an after-pass.
 - The channel's deadlines do not fit a CCHIA run: `bladerunner-ctl hunt close`
   waits 5 s, the controller relays every plain command to the engine with 5 s,
-  and `hunt start` already spends up to 125 s of its 150 s.
+  and `hunt start` already spends up to 140 s of its 150 s.
 
 ### Decision
 
@@ -2380,6 +2380,60 @@ same request without it is accepted.
    so.
 6. **The relay's budget.** The cleanup and the discard (`CLEANUP_S + DISCARD_S`)
    come out of the run's deadline; `CLOSE_DEADLINE_S` does not change.
+
+### Amendment 2 (2026-12-19): CCHIA is off by default in M1
+
+- **Status:** accepted (2026-12-19, by the lead maintainer, on the coordinator's
+  recommendation)
+- **Task:** TASK-034
+- **Changes:** what was asked on 2026-12-13 (CCHIA in the deployed sessions).
+  The code stays integrated and tested; the default changes.
+
+**Context.** Containment must always work. CCHIA reads objects the suspect
+wrote, and in M1 its container shares the network of the controller pod, so it
+reaches the granter and the actuator from the one address they admit. If a
+hostile object ran code in it:
+
+| It can | It cannot |
+|---|---|
+| Make about half of the orders to the granter and the actuator fail during its run (up to 120 s), a containment or a cancel included, which are sent once | Sign an order |
+| Read the metadata of the session's namespace and send it out | Read a key |
+| Falsify or prevent its own assessment | Touch the evidence |
+
+Orders served in the reviewer's simulator, with 40 clients that connect again as
+soon as they are cut, on both ports:
+
+| | Granter | Actuator |
+|---|---|---|
+| Before the receivers' fix | 4 of 48 | 2 of 48 |
+| After it | 25 of 46 | 25 of 46 |
+
+This is a simulation on a development machine, not a measurement in the cluster.
+
+**Options.**
+
+- **A. Off by default; a pod of its own in M2.** Integrated and tested; whoever
+  turns it on accepts the written risk.
+- **B. On, with the risk declared.** A containment could fail during a run.
+- **C. A pod of its own already in M1.** The safest, with more work and another
+  round of review.
+
+**Decision: A.** One line of the deployment turns CCHIA on (the `cchia` component
+of the kustomization, `docs/deployment.md`). Off means that its container does not
+run, that the granter makes no Role or RoleBinding for its account and issues it no
+token, and that the engine runs no pass. Three states stay apart in the evidence:
+
+| State | Event |
+|---|---|
+| Off | `cchia_off`, `status: not_run`, `reason: disabled_by_configuration` |
+| Unavailable | `cchia_unavailable`, `status: no_evidence`, with its reason |
+| Run | `cchia_assessment` |
+
+**What is lost.** By default an M1 session brings no CCHIA assessment. It must be
+shown as "CCHIA: not run", never as "no findings".
+
+**When it is reviewed.** In M2, when CCHIA has a pod of its own, or when the
+receivers tell the engine apart before they give a connection a handler.
 
 ## How to add an ADR
 

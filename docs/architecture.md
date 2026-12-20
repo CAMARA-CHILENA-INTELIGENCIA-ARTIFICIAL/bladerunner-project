@@ -514,7 +514,8 @@ and it never makes a session "clean".
   folder at `/opt/cchia`, its venv (wheels only) at `/opt/cchia-venv` and a pinned `kubectl` at
   `/opt/cchia-bin/kubectl`, and an optional `cchia` section of the engine's configuration names
   only those paths. The shipped section names CCHIA's own
-  container, and without the section `status` says `cchia: "off"`.
+  container, but CCHIA is off unless the kustomization names its component (ADR-017, amendment 2):
+  the engine's `status` then says `cchia: "off"` and each session records `cchia_off`.
 - **When.** `HuntSession(assessor=CchiaAssessor(config))` records a `cchia_assessment` or
   `cchia_unavailable` session event for `before` (after `session.json`) and for `after` (just
   before the closing transition and the seal). The after-pass runs only on a normal close (the
@@ -552,13 +553,13 @@ and it never makes a session "clean".
   separate row scans the submodule's files with `gitleaks dir`; its only accepted finding is a
   reviewed false positive pinned by line hash. `pip-audit (cchia)` audits `requirements-cchia.txt`.
   `src/bladerunner/cchia` is gated at 90 %.
-- **CCHIA's rights.** The granter makes the session's `br-<session>-cchia` Role and binding after
+- **CCHIA's rights.** With CCHIA turned on, the granter makes the session's `br-<session>-cchia` Role and binding after
   observe's, extends them after the session's own, and deletes them with the session. They are
   secondary: a failure or a delay there never fails or holds the session's grant. The answer
   carries it apart, as a code, and the engine records it (`cchia_rights`: the order, the outcome
   and the expiry) without sending the grant again. Without CCHIA's binding the granter issues no
   token (`no_cchia_binding`) and the pass has no credential.
-- **In a deployment** CCHIA runs in its own container, `cchia` of the controller pod (ADR-017 item 8;
+- **In a deployment**, if it is turned on, CCHIA runs in its own container, `cchia` of the controller pod (ADR-017 item 8;
   `cchia.container`), and `cchia.remote` is the engine's assessor: token, turn (one run at a time),
   run, copy, redaction, record. Reasons of its own: `no_credential`, `busy`, `container_unavailable`,
   `container_lost`, `leftover_process`, `manifest_mismatch`, `redaction_failed`.
@@ -1001,8 +1002,8 @@ socket keeps two connections free for `session.abort`.
 
 Rights are just in time. At rest the controller only reads. When a session opens the engine
 orders the granter (signed with `K_grant`) to create the session's Role `br-<session>-observe`
-(its rules name the target pod only) and a RoleBinding to it in the target's namespace, and then
-CCHIA's read-only `br-<session>-cchia` pair. A `revoke` marks its session in the granter first: a
+(its rules name the target pod only) and a RoleBinding to it in the target's namespace, and then,
+if CCHIA is turned on, its read-only `br-<session>-cchia` pair. A `revoke` marks its session in the granter first: a
 grant still in progress then deletes what it made (`session_revoked`), so nothing is left behind a
 revoke; if that deletion fails (`undo_failed`), the reaper does it at the expiry.
 Those marks end with the process, so a granter refuses any order signed before it started

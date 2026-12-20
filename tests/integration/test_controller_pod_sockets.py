@@ -11,7 +11,7 @@ import secrets
 
 import pytest
 
-from tests.integration.cluster import AGENTS, Cluster
+from tests.integration.cluster import AGENTS, Cluster, cchia_is_on
 from tests.integration.conftest import Pods
 
 pytestmark = pytest.mark.integration
@@ -110,5 +110,5 @@ def test_another_uid_is_not_answered_on_either_socket(cluster: Cluster) -> None:
     assert _ask(cluster, "controller", ENGINE_SOCKET, "status", {})["result"] == {
         "sessions": [],
         "pending_revokes": [],
-        "cchia": "on",  # in its own container (ADR-017 item 8)
+        "cchia": "on" if cchia_is_on(cluster) else "off",
     }

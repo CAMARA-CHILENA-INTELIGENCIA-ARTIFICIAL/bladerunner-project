@@ -173,8 +173,8 @@
 - **Priority:** medium
 - **Effort:** L
 - **Depends on:** TASK-013, TASK-024, TASK-016
-- **Description:** run the CCHIA Security Compiler in every deployed session
-  (ADR-017): a short before-pass when the session opens, outside the
+- **Description:** run the CCHIA Security Compiler in the deployed sessions
+  (ADR-017; off by default in M1, amendment 2): a short before-pass when the session opens, outside the
   registry's lock; an after-pass on `hunt close`, bounded by the remaining TTL;
   a lifecycle event `close` from `observing`; an abort that kills the run;
   CCHIA, its venv and a pinned `kubectl` in the image; and a per-session Role
@@ -236,11 +236,19 @@
         installed from wheels only
         (`tests/test_k8s_manifests.py::test_the_image_ships_the_pinned_cchia_and_kubectl`,
         `tests/test_cchia_env.py::test_install_uses_only_binary`).
+  - [ ] CCHIA is off as shipped and one line of the kustomization turns it on;
+        off, its container does not run, its account gets nothing and each
+        session records `cchia_off` (ADR-017, amendment 2)
+        (`tests/test_k8s_manifests.py::test_cchia_is_off_as_shipped_its_container_does_not_run_and_nothing_is_granted`,
+        `::test_one_line_of_the_kustomization_turns_cchia_on`,
+        `tests/test_k8s_granter.py::test_with_cchia_off_the_granter_gives_its_account_nothing`,
+        `tests/test_engine_process.py::test_a_session_with_cchia_off_says_so_in_its_evidence`,
+        `tests/integration/test_cchia_off_kind.py`).
   - [ ] The granter creates and revokes the session's CCHIA Role, the
         `cchia_token` order needs `K_grant`, no static CCHIA Role remains and
         the role policy admits only the CCHIA shape (e4; its tests are written
         there, in `tests/test_k8s_granter.py` and `tests/test_k8s_manifests.py`).
-  - [ ] On kind: a deployed session records a before assessment; `hunt close`
+  - [ ] On kind, with CCHIA turned on: a deployed session records a before assessment; `hunt close`
         runs the after-pass with the session's rights and leaves no CCHIA Role
         or binding; an abort records no after-pass; the CCHIA account has no
         rights outside an open session and cannot read secrets

@@ -38,7 +38,7 @@ What runs, all from one image, `bladerunner` (`deploy/images/bladerunner/Dockerf
 
 | Deployment | Containers | ServiceAccount and token | Keys |
 |---|---|---|---|
-| `bladerunner-controller` (1 replica, `Recreate`) | `controller` (target resolver, sensor ingest: normalizer and one redaction worker per session, operator socket) and `engine` (sessions, policy engines, signature verifier, nonce store, evidence, cancel sender) | `bladerunner-controller`; the token is projected into the `controller` container only | the `engine` mounts `K_act`, `K_grant` and the immutable `bladerunner-signer-<10 hex>` ConfigMap; the `controller` mounts none |
+| `bladerunner-controller` (1 replica, `Recreate`) | `controller` (target resolver, sensor ingest: normalizer and one redaction worker per session, operator socket) and `engine` (sessions, policy engines, signature verifier, nonce store, evidence, cancel sender); only when [CCHIA is turned on](#turning-cchia-on-or-off), also `cchia` (the CCHIA Security Compiler, third-party code; ADR-017 item 8) | `bladerunner-controller`; the token is projected into the `controller` container only | the `engine` mounts `K_act`, `K_grant` and the immutable `bladerunner-signer-<10 hex>` ConfigMap; the `controller` mounts none, nor does `cchia` |
 | `bladerunner-granter` | `granter` | `bladerunner-granter`: reads a containment again (pods, owners, and `get` and `list` on Calico network policies); creates and deletes session RoleBindings and the session Roles `br-<session>-observe`, `br-<session>-contain` and `br-<session>-cchia` (`escalate` and `bind` on roles, bounded by the `bladerunner-session-role` and `bladerunner-session-rolebinding` admission policies), and reads what a contain grant names (`get` pods, ReplicaSets and Deployments, `list` HPAs); it binds no cluster role | `K_grant` |
 | `bladerunner-actuator` | `actuator` | `bladerunner-actuator`: nothing at rest | `K_act` |
 
@@ -52,16 +52,16 @@ applied; grant that one verb to `bladerunner-actuator` there. Check it with
 
 A fourth ServiceAccount, `bladerunner-cchia` (`rbac-cchia.yaml`, TASK-014 E7b), runs no pod: it is
 the account of CCHIA's cluster collectors (`kubectl-rbac`, `kubectl-workloads`). It holds nothing
-at rest: while a session lasts, the session's own Role `br-<session>-cchia` lets it `get` and
+at rest: while a session lasts, and only with CCHIA turned on, the session's own Role `br-<session>-cchia` lets it `get` and
 `list` pods, apps workloads, jobs, cronjobs, roles and rolebindings in the session's namespace (no
 secrets, configmaps, logs or exec, nothing cluster-wide: the cluster part of `kubectl-rbac` is
 refused and CCHIA reports that collector as not available). CCHIA's rights are secondary: if they
 cannot be made, the session opens or extends all the same and its evidence says so
 (`cchia_rights`). A deployment made before TASK-034 also has a static Role and RoleBinding
 `bladerunner-cchia-read` in each huntable namespace, which applying these manifests does not
-prune: delete them (`kubectl -n <namespace> delete role,rolebinding bladerunner-cchia-read`). Until
-CCHIA is turned on, the collectors run from the workstation or CI, with a session open in that
-namespace, with a short-lived token (`kubectl create token bladerunner-cchia`) and
+prune: delete them (`kubectl -n <namespace> delete role,rolebinding bladerunner-cchia-read`). In
+a deployment they run in the `cchia` container; they can also run from the workstation or CI, with
+a session open in that namespace and CCHIA turned on, with a short-lived token (`kubectl create token bladerunner-cchia`) and
 the `kubectl` whose sha256 is this OS's pin in `spikes/containment/pins.json`: the CCHIA runner
 reads that pin as data from `bladerunner/cchia/k8s_pins.json`, shipped with the package and
 written from the lock by `python scripts/k8s_pins.py spikes/containment/pins.json
@@ -76,7 +76,7 @@ for contain (only after a signed promotion, ADR-015), to the session's own Role
 `br-<session>-contain`, whose rules name the target pod, the ReplicaSet, Deployment and HPA that
 own and scale it (read by the granter itself, never taken from the order) and the session's
 isolation policy `br-<session>-isolate`, plus `create` on `crd.projectcalico.org` network
-policies; and, at each open, for CCHIA's account, to the read-only Role `br-<session>-cchia`. `ValidatingAdmissionPolicy` objects, all `failurePolicy: Fail` and each binding
+policies; and, at each open with CCHIA turned on, for CCHIA's account, to the read-only Role `br-<session>-cchia`. `ValidatingAdmissionPolicy` objects, all `failurePolicy: Fail` and each binding
 checked by `deploy/kind/up.sh`, limit the shape of those Roles and bindings
 (`bladerunner-session-role`, `bladerunner-session-rolebinding`), what the sensor attach may add
 to a pod (`bladerunner-sensor-attach`, the sensor's shape, with no parameter, and
@@ -119,7 +119,7 @@ reaper deletes each session binding past that time, or 8 hours after its creatio
 even when the controller is down. A `NetworkPolicy` admits only the controller pod to the granter and the
 actuator. Each process reads one JSON file (`--config`) and fails closed on anything missing.
 
-Inside the controller pod (ADR-014 as amended on 2026-12-10) the two containers talk over two
+Inside the controller pod (ADR-014 as amended on 2026-12-10) the `controller` and the `engine` talk over two
 Unix sockets in memory-backed `emptyDir` volumes, with a versioned, length-prefixed JSON protocol
 (1 MiB cap, a deadline per request) and `SO_PEERCRED` checks: the `engine` serves
 `engine.sock` to the controller's uid (normalized and redacted sensor events, operator
@@ -232,10 +232,40 @@ The image (about 309 MB) also carries CCHIA for TASK-034 (ADR-017): the submodul
 the pinned commit in `/opt/cchia`, its venv from wheels only in `/opt/cchia-venv` and a `kubectl`
 pinned by sha256 in `/opt/cchia-bin/kubectl`. The build checks every file of `/opt/cchia` against
 `deploy/images/bladerunner/cchia.sha256`; after moving the submodule's pin, rerun
-`python scripts/cchia_image_pin.py` to rewrite that list and `cchia.text`. The engine's
-configuration accepts an optional `cchia` section that may name only those installed paths, but
-the shipped ConfigMap has none and the engine refuses one until CCHIA runs in a container of its
-own (TASK-034 e4): CCHIA is off in the deployment, and the engine's `status` says `cchia: "off"`.
+`python scripts/cchia_image_pin.py` to rewrite that list and `cchia.text`. When it is turned
+on, CCHIA runs in the pod's `cchia` container (uid 10003), configured by the immutable ConfigMap
+`bladerunner-cchia-config-<10 hex>`, and the engine's `cchia` section names that container's socket,
+uid and output. All that `cchia` can write must stay in volumes with `medium: Memory`: a disk volume
+over its size gets the whole pod evicted.
+
+### Turning CCHIA on or off
+
+CCHIA is **off** as shipped (ADR-017, amendment 2). One line decides it, `components` in
+`deploy/k8s/bladerunner-system/kustomization.yaml`:
+
+| | `components: []` (as shipped) | `components: [cchia]` |
+|---|---|---|
+| The `cchia` container and its volumes | not in the pod | run |
+| CCHIA's Role, RoleBinding and token | the granter makes and issues none | one pair per session, a token per run |
+| A session's evidence | one `cchia_off` event: `not_run`, `disabled_by_configuration` | `cchia_assessment`, or `cchia_unavailable` with a reason |
+| `status` of the engine | `cchia: "off"` | `cchia: "on"` |
+
+The component (`deploy/k8s/bladerunner-system/cchia/`) adds the container and sets
+`BLADERUNNER_CCHIA=on` in the engine and in the granter. Do not set that variable by hand: an engine
+told to use a container that is not there records `container_unavailable`, and one whose granter
+was not told records `no_credential`. To change it, edit the line and apply the manifests with no
+session open: the controller pod is recreated and its evidence does not outlive it. On the local
+cluster, `CCHIA=on bash deploy/kind/up.sh` turns it on and `bash deploy/kind/up.sh` turns it off,
+without editing the repository. Either way CCHIA's ServiceAccount, its ConfigMap and the admission
+policies that bound its Role are applied; on their own they give it no right.
+
+**What you accept by turning it on.** In M1 CCHIA shares the network of the controller pod. If a
+hostile object compromises it, it can make about half of the orders to the granter and the actuator
+fail while it runs (up to 120 s), a containment or a cancel included, and those are sent once; it
+can read the metadata of the session's namespace and send it out; and it can falsify or prevent its
+own assessment. It cannot sign an order, read a key or touch the evidence. See "CCHIA in deployed
+sessions" in `SECURITY.md`.
+
 The policy files are mounted one by one with `subPath`: a ConfigMap volume serves each key as a
 symlink, and the policy loader refuses symlinks. A `subPath` mount never sees an update of the
 ConfigMap, so a policy change takes effect only after

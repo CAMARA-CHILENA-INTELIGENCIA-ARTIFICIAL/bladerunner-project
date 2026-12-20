@@ -4,6 +4,12 @@
 # Idempotent. Works in Git Bash on Windows and on Linux (CI). Every third-party pin is checked
 # first (scripts/k8s_pins.py); kind and kubectl are this OS's pinned binaries (lib.sh).
 source "$(dirname "$0")/lib.sh"
+# CCHIA is off in a deployment (ADR-017, amendment 2); CCHIA=on turns it on (docs/deployment.md).
+case "${CCHIA:-off}" in
+  on) components="[../base/cchia]" ;;
+  off) components="[]" ;;
+  *) die "CCHIA must be on or off" ;;
+esac
 resolve_tools
 "$PYTHON" -I "$REPO_DIR/scripts/k8s_pins.py" "$(native "$PINS")"
 "$PYTHON" -I "$REPO_DIR/scripts/k8s_pins.py" "$(native "$REPO_DIR/deploy/pins.json")"
@@ -133,6 +139,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../base
+components: $components
 images:
   - name: bladerunner
     newName: $IMAGE_NAME

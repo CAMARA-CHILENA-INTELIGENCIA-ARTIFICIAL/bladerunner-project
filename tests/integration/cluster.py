@@ -276,6 +276,12 @@ def agent_pod(
     }
 
 
+def cchia_is_on(cluster: Cluster) -> bool:
+    """Whether the deployment runs CCHIA's container (``CCHIA=on bash deploy/kind/up.sh``)."""
+    spec = cluster.get("deployment", "bladerunner-controller", "-n", SYSTEM)
+    return "cchia" in {c["name"] for c in spec["spec"]["template"]["spec"]["containers"]}
+
+
 def fresh_benign_agent(cluster: Cluster) -> None:
     """Recreate ``benign-agent`` from the manifest ``deploy/kind/up.sh`` rendered: a pod holds one
     sensor at a time (W1), so a test that hunts it starts from a pod with none (an admin act)."""

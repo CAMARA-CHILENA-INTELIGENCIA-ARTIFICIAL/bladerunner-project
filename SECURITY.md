@@ -641,7 +641,13 @@ proposer's claim.
 
 ## CCHIA in deployed sessions (TASK-034)
 
-- CCHIA runs inside deployed sessions when configured (ADR-017): the before-pass when a session
+- **CCHIA is off as shipped** (ADR-017, amendment 2): containment must always work, and a
+  compromised CCHIA could hinder it while it runs. Off, its container does not run, the granter
+  gives its account nothing in any session and issues no token, and every session records
+  `cchia_off` (`not_run`, `disabled_by_configuration`): not a pass that failed, and never "no
+  findings". What stays is inert: its ServiceAccount, its ConfigMap and the admission policies that
+  bound its Role. Everything below is what whoever turns it on accepts (`docs/deployment.md`).
+- Turned on, CCHIA runs inside deployed sessions (ADR-017): the before-pass when a session
   opens, outside the registry's lock, and the after-pass on `hunt close` of an observing session,
   bounded by the remaining TTL. Its output is hostile data and never reaches the policy engine or
   an actuator. An abort kills a run in progress; abort and TTL expiry record no after-pass.
@@ -654,14 +660,38 @@ proposer's claim.
 - What that container can still do if CCHIA is compromised: read what the run's token reads (the
   session's namespace, `get` and `list`), send it anywhere, since the pod's egress is not
   restricted in M1, and say false things in its assessment, which feeds no decision. It shares the
-  pod's network, so it can reach the granter and the actuator, which refuse it: it has no key.
+  pod's network, so it can connect to the granter and the actuator from the one address they admit.
+  It has no key, so they perform nothing for it, but it can take up their handlers. A new
+  connection takes the handler of the one that has been sending its request for longest, and a
+  request has 2 s to arrive. That does not stop a hostile run from losing orders: in the worst
+  pattern tried (40 clients that hold connections on both ports and connect again as soon as they
+  are cut; a simulation on a workstation, not a measurement in the cluster), **25 of 46 orders sent to each receiver were served**, about half, for
+  as long as the run lasts (up to 120 s). A native client could do worse; that was not measured.
+  What is sent again gets through: `revoke`, `grant_observe` and CCHIA's token. **What is sent once
+  can be lost, and nothing sends it again**: to the actuator, the `cancel` and every containment
+  order (isolation, suspension and release); to the granter, `grant_contain`, a signed extension's
+  regrant included, and `check_isolation`. A lost cancel leaves the action to end at its order's own
+  expiry, 60 s at most; a lost containment order leaves the target uncontained, and the engine
+  records that it has no answer, never a containment. Closing this takes a pod of its own for CCHIA,
+  or a receiver that knows the engine before it gives a handler: for M2, as is the pod's egress.
+- All that container can write is in memory volumes with a size, so filling them fails its own run:
+  the kubelet never evicts the pod, with the engine and its evidence, for what CCHIA writes. The
+  kubelet's file for a last message, on the node's disk, is mounted where its uid cannot reach it.
+  A run has at most 512 processes and threads, and 64 MiB in one file. It has the container's uid,
+  so it can end the container, which costs the runs until the kubelet starts it again
+  (`container_unavailable`; the kubelet waits longer after each end, up to 5 min).
+- If the engine loses the container in the middle of a run, it waits 2 s before another token
+  leaves: a process of that run could answer in the container's place for the instant the kernel
+  takes to kill it. That the container is dead is not confirmed, it is given time.
+- A session's plain `regrant` that the granter does not answer is not sent again either: the RBAC
+  then ends at its earlier expiry, sooner than the session, and the engine records why.
 - CCHIA's account reads the namespace only while a session lasts, through the session's own Role
   `br-<session>-cchia` (`get` and `list`, no Secrets, ConfigMaps or logs). The admission policies
-  bound that Role, not who asks for it: a compromised granter can give `bladerunner-cchia` those
+  bound that Role, not who asks for it: with CCHIA on or off, a compromised granter can give `bladerunner-cchia` those
   reads in any huntable namespace for up to 8 h, and ask for tokens of that account.
 - The sealed files are not CCHIA's own: a file that is not JSON, or that the redactor does not take
-  (256 KiB as compact JSON), is withheld, and `engine-record.json` lists every original with its
-  sha256. If that is the assessment, as in a namespace with many pods, the pass records
+  (2 MiB, its own limit: an event's is 256 KiB), is withheld, and `engine-record.json` lists every original with its
+  sha256. If that is the assessment, as in a namespace with very many pods, the pass records
   `redaction_failed`: no evidence, never "no findings".
 - A run's output and working folder are bounded (64 MiB and 10 000 entries, measured while it
   runs, soft between two measures) and charged to the evidence quota; past that the output is
@@ -836,11 +866,11 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   adversarial review; charging the sensor's limits in blocks is carried to TASK-027, before it runs hostile agents). Every
   container has CPU and memory requests and limits, so the pod is never `BestEffort`.
 - **The order receivers bound their peers.** The granter's and the actuator's HTTP receivers cut a
-  request not sent whole within 10 s, serve at most 16 at once and close any connection past
-  that; the actuator keeps 2 more handlers that answer only `cancel`, and the granter 2 more that
-  answer only `revoke`. A peer that keeps every
-  handler busy can still delay an order (the engine sends a cancel once; the actuator then stops
-  at the order's own expiry, 60 s at most).
+  request not sent whole within 2 s and serve at most 16 at once. With all of them busy, a new
+  connection takes the handler of the one that has been sending its request for longest; while all
+  are performing, the actuator keeps 2 more handlers that answer only `cancel`, and the granter 2
+  more that answer only `revoke`. A peer that keeps connecting can still lose about half of the
+  orders ("CCHIA in deployed sessions").
 - **Replay after a receiver restart.** The granter's and the actuator's nonces and the
   actuator's cancel table are in memory, as the granter's marks of its revokes are. Both refuse an
   order issued before they started

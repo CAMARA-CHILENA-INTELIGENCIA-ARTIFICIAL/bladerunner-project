@@ -118,11 +118,18 @@ Versioning: [Semantic Versioning](https://semver.org/).
   lock, bounded by the TTL; an after-pass bounded by the remaining TTL (`ttl_short`) and killed by
   an abort (`cancelled`); `session_busy` for calls during a pass and the `observation_gap` event
   for the observations refused meanwhile; a 64 MiB and 10 000-entry limit on CCHIA's output,
-  charged to the evidence quota (`output_too_large`); an optional `cchia` section of the engine
-  config, refused until CCHIA has its own container, and `cchia` in the engine's `status`; CCHIA's
+  charged to the evidence quota (`output_too_large`); `cchia` in the engine's `status`; CCHIA's
   skill folder, its venv (wheels only) and a pinned `kubectl` in the `bladerunner` image (+90 MB),
   with the build's check of the skill folder against the pinned blobs
-  (`scripts/cchia_image_pin.py`). ADR-017 accepted.
+  (`scripts/cchia_image_pin.py`). ADR-017 accepted. CCHIA runs in a container of its own in the
+  controller pod, with no key, token, signer or evidence; a Role per session for its account
+  (`br-<session>-cchia`), given and taken by the granter, and a token per run; the engine checks its
+  output, redacts it and seals only the redacted copy, with `engine-record.json`. **CCHIA is off by
+  default** (ADR-017, amendment 2): `components: [cchia]` in the kustomization, or `CCHIA=on` for
+  `deploy/kind/up.sh`, turns it on, with the risk stated in `SECURITY.md`. Off, its container does
+  not run, its account gets nothing and each session records `cchia_off`. Every order carries
+  `issued_at`, and the granter and the actuator refuse one issued before they started; their
+  receivers give a new connection the handler of the one that has been sending for longest.
 - `policies/detectors.json` and its schema (TASK-026, ADR-012 amendment): the pattern the
   deterministic detectors compare evidence with (honeytokens by file path and canary endpoint,
   credential paths, expected behavior per workload, destructive commands, the exact paths of
