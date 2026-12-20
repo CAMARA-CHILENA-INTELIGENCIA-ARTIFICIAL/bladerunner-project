@@ -384,6 +384,18 @@ def test_coverage_file_without_summary_is_not_run() -> None:
     assert all(r.status is Status.NOT_RUN for r in results)
 
 
+def test_the_suite_has_a_time_limit_of_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    timeouts: list[float] = []
+
+    def fake_pytest(module: str, *args: str, timeout: float = 0) -> object:
+        timeouts.append(timeout)
+        return proc(None, "", "did not run")
+
+    monkeypatch.setattr(v, "run_module", fake_pytest)
+    v._pytest_and_coverage()
+    assert timeouts == [v.SUITE_TIMEOUT_S] == [2700]
+
+
 def test_pytest_and_coverage_without_a_coverage_report_is_not_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
