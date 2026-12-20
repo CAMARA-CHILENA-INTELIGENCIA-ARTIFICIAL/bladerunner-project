@@ -109,6 +109,7 @@ def test_the_target_pod_is_read_then_the_uid_tested_patch_is_sent() -> None:
         ("GET", POD_PATH),
         ("GET", NS_PATH),
         ("PATCH", PATCH_PATH),
+        ("GET", POD_PATH),  # who runs, once it is attached
     ]
     ops = api.calls[2][2]
     assert ops == ephemeral.attach_patch(
@@ -130,7 +131,7 @@ def test_a_refusal_while_the_grant_is_on_its_way_is_tried_again() -> None:
     time = Time()
     api = Api(_pod(), Forbidden(403, "PATCH"), Forbidden(403, "PATCH"), {})
     assert _attach(api, time) == ("agent", UID)
-    assert [m for m, _, _ in api.calls] == ["GET", "GET", "PATCH", "PATCH", "PATCH"]
+    assert [m for m, _, _ in api.calls] == ["GET", "GET", "PATCH", "PATCH", "PATCH", "GET"]
     assert time.pauses and all(0 < p <= ephemeral.ATTACH_RETRY_S for p in time.pauses)
 
 
@@ -268,7 +269,7 @@ class LostAnswer(Api):
 def test_a_patch_whose_answer_was_lost_is_checked_on_the_pod() -> None:
     api = LostAnswer(_with_sensor(f"br-sensor-{SID}"))
     assert _attach(api) == ("agent", UID)  # it was applied: the sensor runs, so it is attached
-    assert [m for m, _, _ in api.calls] == ["GET", "GET", "PATCH", "GET"]
+    assert [m for m, _, _ in api.calls] == ["GET", "GET", "PATCH", "GET", "GET"]
 
 
 def test_a_lost_answer_with_no_sensor_on_the_pod_is_a_failure() -> None:

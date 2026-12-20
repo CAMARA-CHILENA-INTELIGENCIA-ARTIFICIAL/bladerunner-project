@@ -31,8 +31,13 @@ image's ``/etc/group`` can put the agent's user in group 61000, which no spec sh
 supplementary group 61000 is ``target_runs_as_sensor_uid``. A container whose identity is not
 reported, whole and well formed, is ``target_identity_unknown``, and so is one that has yet to run
 or can run again: it would join the sensor later, as nobody knows whom. Only an init or debug
-container that ended for good needs none. It is who the first process ran as when the pod was read;
-the uid and the restricted standard keep it from changing.
+container that ended for good needs none. Only an ephemeral sensor is exempt.
+
+It is who each first process ran as when the pod was read. The spec fixes the uid and the gid, not
+the groups: whoever can edit the pod can give a running container another image, whose
+``/etc/group`` may add 61000. So ``attach`` looks again after the patch: an image that changed
+meanwhile, or a container that does not say who it runs as within the wait, is refused, and the
+sensor already there is never read. A change made later is not seen (SECURITY.md, C-m2).
 
 **One sensor per pod** (W1): an ephemeral container takes no resources of its own, so every
 sensor draws on the target pod's memory, and sensors left running would get the agent
@@ -248,8 +253,8 @@ def _check_runtime_identity(pod: Mapping[str, Any], spec: Mapping[str, Any]) -> 
     ):
         by_name = {item.get("name"): item for item in _containers(reported, key)}
         for container in _containers(spec, kind):
-            if _is_sensor(container):
-                continue
+            if kind == "ephemeralContainers" and _is_sensor(container):
+                continue  # only these: a normal or init container with its name is the workload's
             found = by_name.get(container.get("name"), {})
             ids = _runtime_ids(found)
             if ids is not None:
@@ -412,10 +417,58 @@ def attach(
         except KubeError:
             # The answer may be lost and the patch applied: what does the pod say?
             name = sensor_name(session_id, generation)
-            if _was_applied(client, namespace, pod, name, attached.pod_uid):
-                return attached
-            raise AttachRefused(REFUSED_FAILED) from None
-        return attached
+            if not _was_applied(client, namespace, pod, name, attached.pod_uid):
+                raise AttachRefused(REFUSED_FAILED) from None
+        break
+    _confirm_identity(client, namespace, pod, found, deadline, pause=pause, clock=clock)
+    return attached
+
+
+def _images(pod: Mapping[str, Any]) -> list[tuple[object, object]]:
+    spec = pod.get("spec")
+    if not isinstance(spec, Mapping):
+        return []
+    every = _containers(spec, "containers") + _containers(spec, "initContainers")
+    return [(container.get("name"), container.get("image")) for container in every]
+
+
+def _confirm_identity(
+    client: _PodApi,
+    namespace: str,
+    pod: str,
+    before: Mapping[str, Any],
+    deadline: float,
+    *,
+    pause: Callable[[float], None],
+    clock: Callable[[], float],
+) -> None:
+    """Look again, once the sensor is attached, at who runs in the pod the patch was built from
+    (``before``); see the module. A container that is restarting is waited for until ``deadline``."""
+    while True:
+        try:
+            now = client.get(pod_path(namespace, pod))
+        except NotFound:
+            raise AttachRefused(REFUSED_NOT_FOUND) from None
+        except KubeError:
+            code = REFUSED_UNCONFIRMED
+        else:
+            if pod_uid(now) != pod_uid(before):
+                raise AttachRefused(REFUSED_NOT_FOUND)
+            if _images(now) != _images(before):
+                raise AttachRefused(REFUSED_IDENTITY_UNKNOWN)
+            spec = now.get("spec")
+            try:
+                _check_runtime_identity(now, spec if isinstance(spec, Mapping) else {})
+            except AttachRefused as refused:
+                if refused.code != REFUSED_IDENTITY_UNKNOWN:
+                    raise
+                code = refused.code
+            else:
+                return
+        left = deadline - clock()
+        if left <= 0:
+            raise AttachRefused(code)
+        pause(min(ATTACH_RETRY_S, left))
 
 
 def _was_applied(client: _PodApi, namespace: str, pod: str, name: str, uid: str) -> bool:

@@ -110,7 +110,11 @@ def _sensors(
 def test_the_sensor_is_attached_to_the_sessions_target_with_the_pinned_image() -> None:
     sensors, api, _, spawned = _sensors()
     assert sensors.attach(OPENED) == ("agent", POD["metadata"]["uid"])
-    assert api.calls == [("GET", POD_PATH), ("PATCH", POD_PATH + "/ephemeralcontainers")]
+    assert api.calls == [
+        ("GET", POD_PATH),
+        ("PATCH", POD_PATH + "/ephemeralcontainers"),
+        ("GET", POD_PATH),  # who runs, once it is attached
+    ]
     assert spawned.jobs == []  # nothing is read before the sensors are marked ready
     assert sensors.sessions() == [SID]
 
@@ -590,14 +594,18 @@ def test_a_pod_that_is_gone_is_target_gone(monkeypatch: pytest.MonkeyPatch) -> N
     """The reader stops at a deleted pod instead of reading it every 30 s."""
 
     class Gone(Patches):
+        gone = False
+
         def get(self, path: str, query: Any = None) -> dict[str, Any]:
-            if self.ops:
+            if self.gone:
                 raise NotFound(404, "GET")
             return super().get(path, query)
 
     readers = Readers(monkeypatch)
-    sensors, _, _, spawned = _sensors(Gone())
+    api = Gone()
+    sensors, _, _, spawned = _sensors(api)
     sensors.attach(OPENED)
+    api.gone = True
     sensors.start(SID)
     _run(spawned, f"sensor-read-{SID}")
     assert readers.asked[0]() == "target_gone"

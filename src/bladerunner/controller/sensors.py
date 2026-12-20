@@ -25,7 +25,8 @@ The lifecycle hooks of the operator's commands (``controller.operator``) drive i
   its target container (``session.sensor_attached``) and read by a fresh stream (its ``seq``
   starts at 1). The gap from the end to the new sensor's first line is declared DEGRADED
   (``handover_gap_<n>``, one code per sensor); an end that is not the sensor's own (a non-zero
-  exit code) is declared UNAVAILABLE first (``sensor_terminated``). An attach that fails is
+  exit code) is declared UNAVAILABLE first (``sensor_terminated``). A target whose container is restarting
+  is waited for (``_attach_patiently``, DEGRADED ``extension_sensor_delayed``). An attach that fails is
   declared UNAVAILABLE (``extension_sensor_not_attached``) by a stream that only keeps that status
   sent, never a heartbeat; a signed extension is never rolled back. If the reading had stopped at
   the old expiry before the extension came (the controller's clock passed it while the engine
@@ -75,6 +76,12 @@ TOO_MANY: Final = "too_many_sensors"
 NOT_ATTACHED_ON_EXTENSION: Final = "extension_sensor_not_attached"
 HANDOVER_GAP: Final = "handover_gap"  # nothing was read from the previous end to the new sensor
 SENSOR_NOT_NAMED: Final = "sensor_not_named"  # the evidence could not name an extension's sensor
+# The target's container is between two runs: the next sensor waits for it, at most in all
+# ``SUCCESSOR_WAIT_S`` (past the longest back-off of a container that keeps failing, 5 minutes).
+DELAYED_ON_EXTENSION: Final = "extension_sensor_delayed"
+SUCCESSOR_WAIT_S: Final = 360.0
+SUCCESSOR_FIRST_DELAY_S: Final = 1.0
+SUCCESSOR_MAX_DELAY_S: Final = 30.0
 TARGET_GONE: Final = "target_gone"
 STUCK_WAITING: Final = "sensor_stuck_waiting"  # never started (its image never pulled): restart
 SENSOR_WAITING_S: Final = 120.0  # how long a sensor may wait to start before it is declared
@@ -103,6 +110,7 @@ DECLARED: Final = sensor_stream.DECLARED | frozenset(
     {
         (sensor_stream.UNAVAILABLE, TARGET_GONE),
         (sensor_stream.UNAVAILABLE, NOT_ATTACHED_ON_EXTENSION),
+        (sensor_stream.DEGRADED, DELAYED_ON_EXTENSION),
         (sensor_stream.DEGRADED, SENSOR_NOT_NAMED),
         (sensor_stream.UNAVAILABLE, STUCK_WAITING),
     }
@@ -374,16 +382,10 @@ class PodSensors:
             sensor.streams.append(stream)
         stream.degraded(handover_gap(generation))  # nothing is read until it speaks
         try:
-            target, stream.pod_uid = ephemeral.attach(
-                self._client,
-                sensor.namespace,
-                sensor.pod,
-                session_id=session_id,
-                image=self._image,
-                wait_s=self._wait_s,
-                generation=generation,
-                expected_uid=sensor.pod_uid,
-            )
+            attached = self._attach_patiently(session_id, sensor, stream)
+            if attached is None:
+                return  # stopped meanwhile
+            target, stream.pod_uid = attached
         except Exception as exc:  # noqa: BLE001 - a signed extension is never rolled back
             code = exc.code if isinstance(exc, AttachRefused) else type(exc).__name__
             logger.error("%s: the next sensor was not attached: %s", session_id, code)
@@ -405,6 +407,36 @@ class PodSensors:
             stream.degraded(SENSOR_NOT_NAMED)
         self._read(session_id, sensor, stream)
         self._check(session_id, stream)
+
+    def _attach_patiently(
+        self, session_id: str, sensor: _Sensor, stream: SensorStream
+    ) -> Attached | None:
+        """Attach the next sensor. The suspect chooses when its container restarts, so one that
+        does not say who it runs as at the hand-over is declared and waited for, longer each time
+        and ``SUCCESSOR_WAIT_S`` in all. None if the session ended meanwhile."""
+        delay, left = SUCCESSOR_FIRST_DELAY_S, SUCCESSOR_WAIT_S
+        while not stream.closed:
+            try:
+                return ephemeral.attach(
+                    self._client,
+                    sensor.namespace,
+                    sensor.pod,
+                    session_id=session_id,
+                    image=self._image,
+                    wait_s=self._wait_s,
+                    generation=stream.generation,
+                    expected_uid=sensor.pod_uid,
+                )
+            except AttachRefused as refused:
+                if refused.code != ephemeral.REFUSED_IDENTITY_UNKNOWN or left <= 0:
+                    raise
+            stream.degraded(DELAYED_ON_EXTENSION)
+            wait = min(delay, left)
+            if stream.wait(wait) or self._wall() >= sensor.expires_at:
+                break
+            delay, left = min(2 * delay, SUCCESSOR_MAX_DELAY_S), left - wait
+        stream.close()
+        return None
 
     def stop(self, session_id: str) -> None:
         """The session ended: nothing more of its sensors is read."""
