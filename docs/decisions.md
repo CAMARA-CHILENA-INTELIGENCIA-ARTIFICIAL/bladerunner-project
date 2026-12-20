@@ -949,7 +949,8 @@ or do not mount a token.
    canonical JSON of `{order_id, kind, session_id, decision_id?, action,
    target{kind, namespace, name, uid}, exp, nonce}` (`decision_id` only in
    actuator orders: granter orders have no decision) with `exp` at most 60
-   seconds ahead. There are two keys: one shared only by the engine and the
+   seconds ahead. (TASK-034: every order also carries `issued_at`, and the
+   actuator and the granter refuse one issued before they started.) There are two keys: one shared only by the engine and the
    actuator, one only by the engine and the granter. The controller
    container mounts neither, so the process that parses hostile data cannot
    order anything. The receiver checks the MAC, the expiry, the single use

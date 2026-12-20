@@ -649,6 +649,10 @@ proposer's claim.
   (ADR-017 item 8): run in the engine it could read `K_act` and `K_grant`. The shipped ConfigMap
   has no `cchia` section and the engine refuses to load one until then (`status` says
   `cchia: "off"`).
+- CCHIA's account reads the namespace only while a session lasts, through the session's own Role
+  `br-<session>-cchia` (`get` and `list`, no Secrets, ConfigMaps or logs). The admission policies
+  bound that Role, not who asks for it: a compromised granter can give `bladerunner-cchia` those
+  reads in any huntable namespace for up to 8 h, and ask for tokens of that account.
 - Until TASK-034 e4 the collectors are off, so a deployed assessment covers no cluster check
   (`NOT_ASSESSED`), and says so.
 - A run's output and working folder are bounded (64 MiB and 10 000 entries, measured while it
@@ -703,9 +707,10 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   `br-<session>-observe` and bind it to the controller's ServiceAccount in the session's
   namespace; its two rules (`get pods/log`, `patch pods/ephemeralcontainers`) name **one pod**,
   the session's target (`resourceNames`), so the log of any other pod stays closed (TASK-014,
-  E5). The `bladerunner-session-role` admission policy pins that Role's shape and lets only the
-  granter create it; the granter holds `escalate` and `bind` on roles in the huntable namespaces
-  for it, bounded by that policy and the rolebinding policy. Those two policies are the **only**
+  E5). It also makes the session's read-only Role `br-<session>-cchia`, for CCHIA's account. The
+  `bladerunner-session-role` admission policy pins the shape of both and lets only the granter
+  create them; the granter holds `escalate` and `bind` on roles in the huntable namespaces
+  for them, bounded by that policy and the rolebinding policy. Those two policies are the **only**
   bound on these verbs: `failurePolicy: Fail` denies on an evaluation error, not when a policy or
   its `ValidatingAdmissionPolicyBinding` is absent (deleted, not yet applied, or admission turned
   off). Then the granter can create any Role in the huntable namespaces and bind it to any
@@ -829,13 +834,14 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   handler busy can still delay an order (the engine sends a cancel once; the actuator then stops
   at the order's own expiry, 60 s at most).
 - **Replay after a receiver restart.** The granter's and the actuator's nonces and the
-  actuator's cancel table are in memory. The actuator refuses an order issued before it started
+  actuator's cancel table are in memory, as the granter's marks of its revokes are. Both refuse an
+  order issued before they started
   (`issued_before_start`), so one captured on the wire (plain HTTP inside the cluster) before a
-  restart is not replayed after it, cancelled or not. The times are the engine's and the actuator's
+  restart is not replayed after it, cancelled or not. The times are the engine's and the receiver's
   own clocks: if the engine's is ahead, an order issued that many seconds or less before the
-  restart still passes; if it is behind, the actuator refuses good orders for as long after it
-  starts. The granter has no such check: an order to it can be replayed within its 60 s if it
-  restarts in that window. Capturing it needs a network position on the
+  restart still passes; if it is behind, the receiver refuses good orders for as long after it
+  starts. The engine signs again a granter order refused for this: a grant or an extension for at
+  most 60 s, a revoke until it is taken. Capturing an order needs a network position on the
   node or the CNI; the controller container has no `NET_RAW`. Declared, not fixed in M1.
 - **A revoke can be lost.** The engine retries a revoke with backoff (0.5 s up to 15 s) until the
   granter acknowledges it, or until the binding's expiry. If the engine dies first, the backstop

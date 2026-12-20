@@ -508,7 +508,8 @@ and it never makes a session "clean".
   is process-wide); on macOS only the group is killed. The read-only collectors `kubectl-rbac` and `kubectl-workloads` are
   off unless asked, and refused before CCHIA starts unless its `kubectl` matches the sha256 pin
   packaged with Bladerunner (`bladerunner/cchia/k8s_pins.json`). Since E7b they read through the
-  read-only `bladerunner-cchia` service account, and `tests/integration/test_cchia_kind.py` runs
+  read-only `bladerunner-cchia` service account, whose only rights are those of the session's own
+  Role `br-<session>-cchia` (ADR-017 item 2), and `tests/integration/test_cchia_kind.py` runs
   both on kind. In a deployed session (TASK-034, ADR-017) the image carries the pinned skill
   folder at `/opt/cchia`, its venv (wheels only) at `/opt/cchia-venv` and a pinned `kubectl` at
   `/opt/cchia-bin/kubectl`, and an optional `cchia` section of the engine's configuration names
@@ -552,9 +553,14 @@ and it never makes a session "clean".
   separate row scans the submodule's files with `gitleaks dir`; its only accepted finding is a
   reviewed false positive pinned by line hash. `pip-audit (cchia)` audits `requirements-cchia.txt`.
   `src/bladerunner/cchia` is gated at 90 %.
-- **Not yet.** CCHIA's own container, the per-session `bladerunner-cchia` Role and the token the
-  granter requests for each run, before any collector runs in a deployment (TASK-034 e4,
-  ADR-017).
+- **CCHIA's rights.** The granter makes the session's `br-<session>-cchia` Role and binding after
+  observe's, extends them after the session's own, and deletes them with the session. They are
+  secondary: a failure or a delay there never fails or holds the session's grant. The answer
+  carries it apart, as a code, and the engine records it (`cchia_rights`: the order, the outcome
+  and the expiry) without sending the grant again. Without CCHIA's binding the granter issues no
+  token (`no_cchia_binding`) and the pass has no credential.
+- **Not yet.** CCHIA's own container, before any collector runs in a deployment (TASK-034 e4,
+  ADR-017): the granter's token order (`cchia_token`) exists and nothing calls it.
 
 ## Signed approval
 
@@ -994,7 +1000,13 @@ socket keeps two connections free for `session.abort`.
 
 Rights are just in time. At rest the controller only reads. When a session opens the engine
 orders the granter (signed with `K_grant`) to create the session's Role `br-<session>-observe`
-(its rules name the target pod only) and a RoleBinding to it in the target's namespace.
+(its rules name the target pod only) and a RoleBinding to it in the target's namespace, and then
+CCHIA's read-only `br-<session>-cchia` pair. A `revoke` marks its session in the granter first: a
+grant still in progress then deletes what it made (`session_revoked`), so nothing is left behind a
+revoke; if that deletion fails (`undo_failed`), the reaper does it at the expiry.
+Those marks end with the process, so a granter refuses any order signed before it started
+(`issued_before_start`); the engine signs again a grant or an extension for at most 60 s, and a
+revoke until a granter takes it.
 `grant_contain` comes once, when a signed promotion to `enforce` is accepted (ADR-015): the
 granter reads the pod and its owners itself and creates the session's Role
 `br-<session>-contain`, whose rules name the pod, its ReplicaSet, Deployment and HPA and the

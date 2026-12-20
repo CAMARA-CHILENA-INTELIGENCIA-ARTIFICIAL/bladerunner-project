@@ -159,7 +159,9 @@ case "$*" in
   *"scale deployment"*) exit 0 ;;
   *"get rolebindings --all-namespaces"*)
     [[ -e "$state/rb-gone" ]] || echo "agents br-hs-1-observe bladerunner-session-observe"
+    [[ -e "$state/cchia-rb-gone" ]] || echo "agents br-hs-0123456789abcdef-cchia br-hs-0123456789abcdef-cchia"
     echo "agents keep-me view"; exit 0 ;;
+  *"delete rolebinding br-hs-0123456789abcdef-cchia"*) touch "$state/cchia-rb-gone"; exit 0 ;;
   *"delete rolebinding br-hs-1-observe"*) touch "$state/rb-gone"; exit 0 ;;
   *"get roles --all-namespaces"*"target-pod"*)
     echo "agents br-hs-0123456789abcdef-contain pod=agent-0 pod-uid=0b5e7f9a replicaset=web-7d9f deployment=web hpa=web-hpa isolation-policy=br-hs-0123456789abcdef-isolate"
@@ -172,9 +174,11 @@ case "$*" in
   *"get roles --all-namespaces"*)
     [[ -e "$state/role-gone" ]] || echo "agents br-hs-0123456789abcdef-observe"
     [[ -e "$state/contain-gone" ]] || echo "agents br-hs-0123456789abcdef-contain"
+    [[ -e "$state/cchia-gone" ]] || echo "agents br-hs-0123456789abcdef-cchia"
     echo "agents bladerunner-granter"; exit 0 ;;
   *"delete role br-hs-0123456789abcdef-observe"*) touch "$state/role-gone"; exit 0 ;;
   *"delete role br-hs-0123456789abcdef-contain"*) touch "$state/contain-gone"; exit 0 ;;
+  *"delete role br-hs-0123456789abcdef-cchia"*) touch "$state/cchia-gone"; exit 0 ;;
   *"get networkpolicies.crd.projectcalico.org --all-namespaces"*)
     echo "agents br-hs-0123456789abcdef-isolate"; echo "agents allow-dns"; exit 0 ;;
   *"get clusterrolebindings"*)
@@ -307,7 +311,45 @@ def test_only_the_reserved_session_role_shape_is_deleted(tmp_path: Path) -> None
 def test_the_runbook_names_no_wider_session_glob() -> None:
     code = script()
     assert "br-hs-*" not in code
-    assert "^br-hs-[0-9a-f]{16}-(observe|contain)$" in code
+    assert "^br-hs-[0-9a-f]{16}-(observe|contain|cchia)$" in code
+
+
+# --- ADR-017 item 2: CCHIA's Role and binding are a session's too -------------------------------
+
+CCHIA_ACCOUNT = "--as=system:serviceaccount:bladerunner-system:bladerunner-cchia"
+
+
+def test_the_runbook_removes_the_cchia_roles(tmp_path: Path) -> None:
+    done, calls = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    assert "delete rolebinding br-hs-0123456789abcdef-cchia" in calls
+    assert "delete role br-hs-0123456789abcdef-cchia" in calls
+    assert "no session right is left" in done.stdout
+    assert "unexpected" not in done.stderr
+
+
+def test_the_runbook_checks_that_cchias_account_reads_nothing(tmp_path: Path) -> None:
+    """Only that account holds nothing at rest: the controller and the granter read pods."""
+    _, calls = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    for right in ("list pods", "list roles.rbac.authorization.k8s.io"):
+        asked = [line for line in calls.splitlines() if f"auth can-i {right} " in line]
+        assert asked and all(CCHIA_ACCOUNT in line for line in asked), right
+
+
+def test_a_read_left_to_cchias_account_fails_the_run(tmp_path: Path) -> None:
+    """The ``bladerunner-cchia-read`` Role of an older deployment, which no apply prunes."""
+    global FAKE_KUBECTL
+    stale = FAKE_KUBECTL.replace(
+        '  *"auth can-i"*) echo "no"; exit 1 ;;',
+        '  *"auth can-i list pods"*) echo "yes"; exit 0 ;;\n  *"auth can-i"*) echo "no"; exit 1 ;;',
+    )
+    assert stale != FAKE_KUBECTL
+    saved, FAKE_KUBECTL = FAKE_KUBECTL, stale
+    try:
+        done, _ = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
+    finally:
+        FAKE_KUBECTL = saved
+    assert "bladerunner-cchia may still list pods in agents" in done.stderr
+    assert done.returncode != 0
 
 
 # --- ADR-015 item 7: the contain Role goes, the containment stays -------------------------------

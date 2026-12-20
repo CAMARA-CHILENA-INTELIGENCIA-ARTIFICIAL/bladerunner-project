@@ -18,10 +18,9 @@ What it does, in order:
    namespace, and every ClusterRoleBinding with such a `roleRef` (none should exist; one would
    grant a session role in every namespace). It goes by `roleRef`, not by label: a binding that
    lost or never had the `bladerunner.io/session` label is still found. A `roleRef` to a
-   session's own Role (`br-hs-<16 hex>-observe` or `br-hs-<16 hex>-contain`) counts as a session
-   role. It then deletes every session Role (a Role named `br-hs-<16 hex>-observe` or
-   `br-hs-<16 hex>-contain`, the names the `bladerunner-session-role` admission policy reserves to
-   the granter), in every namespace. It deletes until none is left. The bindings go first: a pod
+   session's own Role (`br-hs-<16 hex>-observe`, `-contain` or `-cchia`) counts as a session
+   role. It then deletes every session Role (a Role of one of those three names, which the
+   `bladerunner-session-role` admission policy reserves to the granter), in every namespace. It deletes until none is left. The bindings go first: a pod
    that never terminates (a lost node) does not keep them. Before deleting anything it prints,
    read only, what each contain Role names (its annotations: the target pod and its uid, the
    ReplicaSet, the Deployment, the HPA and the isolation policy): once the controller is gone,
@@ -34,8 +33,10 @@ What it does, in order:
    run and is named. `kubectl auth can-i` cannot be the only check: an observe or contain right
    is a Role whose rules name the target pod and its owners (`resourceNames`), and `can-i` without
    a resource name never matches it. It then checks with `kubectl auth can-i` that the
-   controller, actuator and granter ServiceAccounts hold no other session right in any namespace
-   (for the actuator: `patch pods`, `patch deployments`, `create` Calico network policies), and
+   controller, actuator, granter and `bladerunner-cchia` ServiceAccounts hold no other session
+   right in any namespace (for the actuator: `patch pods`, `patch deployments`, `create` Calico
+   network policies; for `bladerunner-cchia`, which no pod runs as and which holds nothing without
+   a session: also `list pods` and `list roles`), and
    lists the containment left in place, read only, each item with the command that undoes it:
    what the contain Roles named (printed again from step 3), the isolation policies, the pods
    with the quarantine label, the paused Deployments and the pinned HPAs. It reports the result.
@@ -108,9 +109,9 @@ done
 
 <!-- runbook:begin -->
 ```bash
-# A session Role is named br-hs-<16 hex>-observe or br-hs-<16 hex>-contain exactly: anything
-# else is someone else's.
-session_role='^br-hs-[0-9a-f]{16}-(observe|contain)$'
+# A session Role is named br-hs-<16 hex>-observe, -contain or -cchia exactly: anything else is
+# someone else's.
+session_role='^br-hs-[0-9a-f]{16}-(observe|contain|cchia)$'
 # Print each session object as "<kind> <namespace> <name>", bindings first, and change nothing:
 # a RoleBinding whose roleRef is a session role, a ClusterRoleBinding whose roleRef is a
 # bladerunner-session-* ClusterRole, and a session Role. Step 5 runs it again, read only. Each
@@ -234,7 +235,7 @@ complete.
 
 <!-- runbook:begin -->
 ```bash
-for sa in bladerunner-controller bladerunner-actuator bladerunner-granter; do
+for sa in bladerunner-controller bladerunner-actuator bladerunner-granter bladerunner-cchia; do
   for ns in $session_namespaces; do
     echo "--- $sa in $ns"
     kubectl auth can-i --list -n "$ns" --as="system:serviceaccount:${BR_NS}:${sa}" || true
@@ -255,12 +256,18 @@ if ! namespaces="$(kubectl get namespaces -o jsonpath='{.items[*].metadata.name}
   still=1
 fi
 for ns in $namespaces; do
-  for sa in bladerunner-controller bladerunner-actuator bladerunner-granter; do
+  for sa in bladerunner-controller bladerunner-actuator bladerunner-granter bladerunner-cchia; do
     as="system:serviceaccount:${BR_NS}:${sa}"
-    for right in "get pods --subresource=log" "patch pods --subresource=ephemeralcontainers" \
+    rights=("get pods --subresource=log" "patch pods --subresource=ephemeralcontainers" \
       "patch pods" "patch deployments.apps" "patch horizontalpodautoscalers.autoscaling" \
       "create networkpolicies.networking.k8s.io" "create networkpolicies.projectcalico.org" \
-      "create networkpolicies.crd.projectcalico.org"; do
+      "create networkpolicies.crd.projectcalico.org")
+    # CCHIA's account holds nothing without a session: a read left is a session's Role, or the
+    # bladerunner-cchia-read Role of an older deployment. The others read pods at rest.
+    if [[ "$sa" == bladerunner-cchia ]]; then
+      rights+=("list pods" "list roles.rbac.authorization.k8s.io")
+    fi
+    for right in "${rights[@]}"; do
       read -r -a words <<<"$right"
       # can-i exits 1 on "no": only a clean "no" passes; "yes", an error or nothing fails.
       answer="$(kubectl auth can-i "${words[@]}" -n "$ns" --as="$as" 2>/dev/null)" || true
