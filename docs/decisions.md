@@ -1560,8 +1560,9 @@ Written red first:
 - **Date:** 2026-12-15
 - **Status:** accepted (2026-12-15, by delegation of the lead maintainer);
   item 8 closed on 2026-12-16, after its measurement; items 1, 3, 5, 6
-  and 7 amended on 2026-12-18, items 6, 9 and 11 on 2026-12-19, and items 5,
-  6 and 11 again on 2026-12-19 (see the amendments at the end)
+  and 7 amended on 2026-12-18, items 6, 9 and 11 on 2026-12-19, items 5, 6
+  and 11 again on 2026-12-19, and item 9 again on 2026-12-20 (see the
+  amendments at the end)
 - **Tasks:** TASK-016 (actuators of rungs 1 and 2), TASK-027 (minimal arena).
   Amends ADR-010 items 3 and 5, ADR-013 items 1, 2, 4, 5 and 6, ADR-014's
   grant table and item 3 (the UID bound through the label) and ADR-015 items 5

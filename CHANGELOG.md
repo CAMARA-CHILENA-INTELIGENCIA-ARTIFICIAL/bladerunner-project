@@ -288,8 +288,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   form (`target_ended`). The result carries notes (`isolation_policy_applied`,
   `quarantine_label_applied`, `established_connections_may_persist`, `isolation_not_verified`,
   `target_ended`, `label_not_applicable`), which the receiver, `RemoteActuator` and
-  `ActionResult` carry to the engine's `action_finished`, after its own. The deployed engine does
-  not yet run an unsigned rung 2 decision by itself.
+  `ActionResult` carry to the engine's `action_finished`, after its own. The engine runs it by
+  policy in `enforce`, as any rung 1 or 2 (TASK-026, above).
 - A second admission policy for the isolation, `bladerunner-isolation-shape` (ADR-016 item 3 as
   amended): no parameter, the actuator only. On create: the session label, the name
   `br-<session>-isolate` of that session, the types, one Deny rule each way, order 10, the default

@@ -157,7 +157,8 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   `signature_required_after_failure`: the engine could not contain the open proposal (it tried 5
   times in some 10 s, or the action was done and did not hold) and will not try it again by itself.
   Read why in `outcomes`, then sign the proposal the same way; if the status shows something
-  applied, you may release it instead, unless the session is in `verifying` (below: abort it). A signed try that is refused, or that did not start (`thread_not_started`), can be signed again.
+  applied, you may release it instead, unless the session is in `verifying`, where nothing is signed: if the
+  outcome says `verification: held`, `hunt close` ends it as contained; if not, abort it (below). A signed try that is refused, or that did not start (`thread_not_started`), can be signed again.
   If your policy asks for more corroborations of rung 1 or 2 than a proposal brings (the one delivered
   asks for none), the decision is `propose_only` with `below_threshold`: neither the engine nor a
   signature runs it, though `automatic` says `on`, and while it is open no other opens. Abort the
