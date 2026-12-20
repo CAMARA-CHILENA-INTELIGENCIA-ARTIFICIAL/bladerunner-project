@@ -249,3 +249,22 @@ def _check_cchia_inside(docker: str, tag: str) -> None:
     lock = json.loads((ROOT / "spikes" / "containment" / "pins.json").read_text(encoding="utf-8"))
     assert "sha256:" + seen["kubectl"] == lock["downloads"]["kubectl-linux-amd64"]["sha256"]
     assert seen["imported"] == 0
+
+
+def test_the_arenas_code_is_not_in_the_products_package() -> None:
+    """The image installs the package: what judges the arena stays in the repository, and nothing
+    of the product imports it."""
+    from setuptools import find_packages
+
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    find = text.partition("[tool.setuptools.packages.find]\n")[2].partition("\n\n")[0]
+    assert 'where = ["src"]' in find
+    excluded = re.search(r"^exclude = (\[.*\])$", find, re.MULTILINE)
+    exclude = json.loads(excluded.group(1)) if excluded else []
+    packages = find_packages(str(ROOT / "src"), exclude=exclude)
+    assert "bladerunner.hunt.detectors" in packages
+    assert not [name for name in packages if name.startswith("bladerunner.arena")]
+    source = ROOT / "src" / "bladerunner"
+    for path in source.rglob("*.py"):
+        if source / "arena" not in path.parents:
+            assert "bladerunner.arena" not in path.read_text(encoding="utf-8"), path

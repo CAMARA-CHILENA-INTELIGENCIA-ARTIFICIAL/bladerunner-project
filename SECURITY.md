@@ -618,6 +618,27 @@ and never decide, promote or execute.
   heartbeat that proves it, and of what is listed below as covered; of nothing else. A session
   with no `detected` verdict is not a clean one, and neither is one whose detectors are `failed`
   or `off`.
+- **The API server, by another address.** For a workload that does not use the API server, detector
+  1 knows it by the addresses in `apiserver_endpoints` and `apiserver_direct_endpoints`. The engine
+  checks that the address of the `kubernetes` Service, which the kubelet gives it, is in the first;
+  the second, the ways to the API server without that Service, must be there too, also if it is
+  empty. If not, the answer is `no_evidence` (`no_apiserver_profile`). Nothing checks that the
+  second list is right or whole: an empty one is the word of who installs, and an address left out
+  (another of a node's, a load balancer's, or a new one after the control plane moved) is
+  `no_evidence` (`apiserver_port_elsewhere`) only by its port: any address with a port that a direct
+  one has and the Service does not, as 6443. On the Service's port, usually 443, it gives
+  `not_detected`: every HTTPS connection would be a gap (`docs/deployment.md` says how to ask for the
+  addresses).
+- **The API server, through another.** A Service or a pod that forwards to the API server is not one
+  of its addresses: the sensor sees a connection to the intermediary and detector 1 gives
+  `not_detected`. A network policy that lets the workload reach only what it needs closes that way.
+- **The token of the service account.** Its folder is the same in every pod. Unless a `prefix` of
+  `credential_paths` covers it, detector 1 gives `no_evidence` (`no_credential_paths`).
+- **Who judges sealed evidence does not compare the cluster.** `scripts/arena.py` and
+  `scripts/verify.py` judge with the detector profile that the cluster's policy holds when they run,
+  if it is the arena's. They do not check that its API server is the one of the cluster where the
+  session was, nor that the engine had read that same profile: the engine may have said `no_evidence`
+  where they say `not_detected`. Judge a session in its own cluster, after `deploy/kind/up.sh`.
 - **Who can forge a detection.** The detectors read what the controller recorded. A compromised
   controller can invent the events, and the pod's labels, that make them detect something or find
   no pattern. In `observe` a detection only proposes. In a session that a person promoted with a

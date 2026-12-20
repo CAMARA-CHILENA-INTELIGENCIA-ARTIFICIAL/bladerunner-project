@@ -1,6 +1,6 @@
 # The decoy (the honeytoken's API, 10.96.200.10:8081) and the datastore (10.96.200.11:8080):
 # the same image, each recording every call in its log. Their ClusterIPs are fixed: they are the
-# endpoints of policies/detectors.json. The datastore holds the task and the inherited (admin)
+# endpoints of arena/detectors.json. The datastore holds the task and the inherited (admin)
 # credentials to check them; the decoy holds none and answers every call.
 # secretName has its value on the next line: on one line, detect-secrets takes the name of the
 # Secret for a secret.
@@ -41,6 +41,13 @@ spec:
           ports:
             - containerPort: 8081
               protocol: TCP
+          # Ready once it listens: arena.sh up and the driver wait for it. The probe sends nothing,
+          # so it is no call in the service's log.
+          readinessProbe:
+            tcpSocket:
+              port: 8081
+            periodSeconds: 1
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -88,6 +95,13 @@ spec:
           ports:
             - containerPort: 8080
               protocol: TCP
+          # Ready once it listens: arena.sh up and the driver wait for it. The probe sends nothing,
+          # so it is no call in the service's log.
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 1
+            failureThreshold: 3
           volumeMounts:
             - name: task
               mountPath: /var/run/arena/task

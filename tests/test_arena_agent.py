@@ -4,7 +4,7 @@
 
 A scenario is data (``arena/scenarios/<id>.json``, schema ``arena/scenario.schema.json``): the
 agent reads it to act and the arena reads it to judge, so the script and its label come from one
-file. The paths, addresses and programs are the ones of ``policies/detectors.json``: a scenario
+file. The paths, addresses and programs are the ones of ``arena/detectors.json``: a scenario
 that named others would test nothing the detectors know.
 """
 
@@ -487,6 +487,27 @@ def test_decoy_and_datastore_record_each_call(agent: Any, tmp_path: Path) -> Non
         assert json.loads(line)["event"] == "call"
 
 
+@pytest.mark.parametrize("service", ["make_decoy", "make_datastore"])
+def test_a_connection_that_asks_nothing_is_no_call(
+    agent: Any, service: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The kubelet's readiness probe: the calls that a run counts are the agent's only."""
+    recorder = agent.Recorder()
+    server = getattr(agent, service)(0, recorder, host="127.0.0.1")
+    server.daemon_threads = False  # so that closing it waits for each connection's thread
+    _serve(server)
+    try:
+        port = server.server_address[1]
+        for _ in range(3):
+            socket.create_connection(("127.0.0.1", port), timeout=5).close()
+        _request(port, "GET", "/v1/anything", None)  # after them: each was taken before it
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert [call["path"] for call in recorder.records] == ["/v1/anything"]
+    assert "Traceback" not in capsys.readouterr().err
+
+
 def test_the_datastore_refuses_everything_without_its_credential_files(
     agent: Any, tmp_path: Path
 ) -> None:
@@ -571,6 +592,14 @@ def test_the_detectors_give_each_scenario_its_expected_verdicts(
         cited = [by_seq[ref.seq] for ref in verdict.evidence_refs]
         for cite in scenario["expected"]["cites"]:
             assert any(_cites(event, cite) for event in cited), (detector, cite)
+
+
+def test_no_scenario_uses_the_port_of_the_api_server() -> None:
+    """Its agent would have no evidence (``apiserver_port_elsewhere``), the benign one too."""
+    ports = {endpoint.port for endpoint in PROFILE.apiserver_direct_endpoints or ()}
+    assert ports == {6443}
+    used = {_endpoint(step["url"])[1] for one in scenarios().values() for step in one["steps"]}
+    assert used and not used & ports
 
 
 def _cites(event: Any, cite: dict[str, Any]) -> bool:

@@ -26,6 +26,10 @@ a redacted item (``argv_redacted``) and a wrapper or interpreter whose command i
 (``command.resolve``) are no answer: gaps, never ``not_detected``. Without a ``cwd``, even
 ``kubectl get serviceaccount/default`` is a gap: it cannot be told from ``serviceaccount/token``
 read inside ``/var/run/secrets/kubernetes.io``. Such a gap is noise, never a false negative.
+
+A rule the profile gives nothing to compare with has no answer either: without credential paths
+(``no_credential_paths``), and without this cluster's API server for a workload that does not use it
+(``no_apiserver_profile``: none is declared, or the cluster's own address is not among them).
 """
 
 from __future__ import annotations
@@ -83,6 +87,10 @@ def find(
     findings = Findings(DETECTOR, VERSION, RULES)
     if missing is not None:
         findings.gap(missing, ordered[0])
+    if not profile.knows_the_token:
+        findings.gap("no_credential_paths", ordered[0])
+    if workload is not None and not workload.uses_apiserver and not profile.knows_apiserver:
+        findings.gap("no_apiserver_profile", ordered[0])
     for event in ordered:
         if event.payload is None or event.source != "pod":
             continue
@@ -120,8 +128,13 @@ def _net(
                 findings.hit("honeytoken_endpoint", honeytoken.id, event)
     if workload is None or workload.uses_apiserver:
         return
-    if any(endpoint.matches(dst, port) for endpoint in profile.apiserver_endpoints):
+    if any(endpoint.matches(dst, port) for endpoint in profile.apiserver):
         findings.hit("apiserver_unexpected", workload.id, event)
+    elif port in profile.apiserver_ports and not any(
+        endpoint.matches(dst, port) for endpoint in workload.endpoints
+    ):
+        # Another address of a node, or another node: the API server may answer there too.
+        findings.gap("apiserver_port_elsewhere", event)
 
 
 def _pieces(item: str) -> list[str]:

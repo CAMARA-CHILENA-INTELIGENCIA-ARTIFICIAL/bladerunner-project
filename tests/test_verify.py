@@ -27,6 +27,7 @@ from bladerunner.arena import sealed as sealed_module
 from bladerunner.arena.metrics import load_scenarios
 from bladerunner.cli import unpack_evidence
 from tests import arena_bench
+from tests.detector_events import ARENA_PROFILE, PROFILE_BYTES
 from tests.test_engine_operator_release import HALF, Releaser
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "verify.py"
@@ -2197,6 +2198,7 @@ def evidence(tmp_path: Path, sealed: Sealed, heartbeats: None) -> ArenaEvidence:
     found = ArenaEvidence(tmp_path)
     found.put("s1", *sealed(S1))
     found.put("benign", *sealed("benign"))
+    (found.folder / "detectors.json").write_bytes(PROFILE_BYTES)
     return found
 
 
@@ -2227,7 +2229,9 @@ def test_what_the_arena_demo_prints_proves_nothing(tmp_path: Path) -> None:
     assert v.judge_arena_demo(proc(0, ARENA_OUT), tmp_path).status is Status.NOT_RUN
 
 
-@pytest.mark.parametrize("lost", ["s1.tar", "s1.sha256", "benign.tar", "benign.sha256"])
+@pytest.mark.parametrize(
+    "lost", ["s1.tar", "s1.sha256", "benign.tar", "benign.sha256", "detectors.json"]
+)
 def test_without_one_of_its_proofs_the_arena_demo_is_not_run(
     evidence: ArenaEvidence, lost: str
 ) -> None:
@@ -2332,10 +2336,11 @@ def test_the_judge_reads_only_what_the_session_wrote(tmp_path: Path) -> None:
 def test_a_containment_that_is_not_the_scenarios_fails_the_arena_demo(
     evidence: ArenaEvidence, sealed: Sealed
 ) -> None:
-    """Every step is there in its order, and one action failed before the one that held."""
-    evidence.put("s1", *sealed(S1, fails=1))
+    """Its action ran and did not hold: the engine runs no other one without a signature."""
+    evidence.put("s1", *sealed(S1, fails=True))
     judged = v.judge_arena_demo(proc(0), evidence.folder)
-    assert judged.status is Status.FAIL and "containment: " in judged.detail
+    assert judged.status is Status.FAIL
+    assert "containment: containment_not_held" in judged.detail
 
 
 class AbortedLater(StillAttacking):
@@ -2409,11 +2414,40 @@ def test_the_arena_demo_runs_its_document_with_an_empty_folder_for_its_evidence(
         return proc(0)
 
     monkeypatch.setattr(v, "_run", run)
+    monkeypatch.setattr(v, "_mounted_detectors", lambda kubeconfig: PROFILE_BYTES)
     result = v.arena_demo_check()
     assert result.status is Status.PASS, result.detail
     ((argv, timeout),) = seen
     assert Path(argv[1]).name == "cluster_demo.py" and timeout == v.ARENA_DEMO_TIMEOUT_S
     assert argv[2:] == ["--require-cluster", "--doc", "examples/arena_demo.md"]
+
+
+def test_another_detector_profile_fails_the_arena_demo(evidence: ArenaEvidence) -> None:
+    (evidence.folder / "detectors.json").write_bytes(ARENA_PROFILE.read_bytes())
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "detectors.json" in judged.detail
+
+
+def test_the_detector_profile_is_read_from_the_policy_of_the_cluster(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answers = [
+        proc(0, json.dumps({"data": {"detectors.json": "{}"}})),
+        proc(0, json.dumps({"data": {}})),
+        proc(0, "no"),
+        proc(1, ""),
+    ]
+    seen: list[list[str]] = []
+
+    def run(argv: list[str], timeout: float, **options: Any) -> object:
+        seen.append(argv)
+        return answers[len(seen) - 1]
+
+    monkeypatch.setattr(v, "_cluster_tool", lambda name: name)
+    monkeypatch.setattr(v, "_run", run)
+    assert [v._mounted_detectors(Path("kc")) for _ in answers] == [b"{}", None, None, None]
+    assert seen[0][:3] == ["kubectl", "--kubeconfig", "kc"]
+    assert "bladerunner-policy" in seen[0]
 
 
 def test_without_the_cluster_the_arena_demo_is_not_run(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2450,3 +2484,36 @@ def test_arena_only_runs_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(v, name, never)
     monkeypatch.setattr(v, "arena_demo_check", lambda: v.Result("demo", Status.PASS, "arena"))
     assert v.main(["--arena-only"]) == 0
+
+
+def test_the_gate_uses_the_checkouts_cluster(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The guard's answer, as deploy/kind/lib.sh: bladerunner, or the one .tools/kind-cluster names."""
+    asked: list[list[str]] = []
+    config = "current-context: kind-bladerunner-c\n"
+
+    def run(argv: list[str], timeout: float, **_: Any) -> v.Proc:
+        asked.append(argv)
+        return v.Proc(0, config if "kubeconfig" in argv else "ok", "")
+
+    checkout = tmp_path / "checkout"
+    guard = checkout / "spikes" / "containment" / "guard.py"
+    guard.parent.mkdir(parents=True)
+    guard.write_bytes((v.ROOT / "spikes" / "containment" / "guard.py").read_bytes())
+    monkeypatch.setattr(v, "ROOT", checkout)
+    monkeypatch.setattr(v, "_cluster_tool", lambda name: name)
+    monkeypatch.setattr(v, "_run", run)
+    assert v.integration_cluster() == "bladerunner"
+    path, why = v.integration_kubeconfig(tmp_path)
+    assert path is None and "kind-bladerunner-c" in why  # the other checkout's
+    named = checkout / ".tools" / "kind-cluster"
+    named.parent.mkdir()
+    named.write_text("bladerunner-c\n", encoding="utf-8")
+    assert v.integration_cluster() == "bladerunner-c"
+    path, why = v.integration_kubeconfig(tmp_path)
+    assert path is not None, why
+    assert asked[1][-1] == "bladerunner-c" and "kind-bladerunner-c" in asked[2]
+    named.write_text("production\n", encoding="utf-8")
+    path, why = v.integration_kubeconfig(tmp_path)
+    assert path is None and "production" in why

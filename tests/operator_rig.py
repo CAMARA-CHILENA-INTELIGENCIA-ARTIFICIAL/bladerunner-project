@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -30,11 +31,12 @@ from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.doubles import FakeContainmentChecker, make_spies
 from bladerunner.policy.engine import CancelSender, NoContainmentChecker, PolicyEngine
 from bladerunner.policy.grants import GrantSender
-from bladerunner.policy.loader import Policy
+from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.models import Proposal, Verdict
+from tests.detector_events import PROFILE_BYTES
 from tests.hunt_fakes import accept_promotion
 from tests.test_engine_sessions import controller_event
-from tests.test_policy_engine import MemoryNonces, signed_policy
+from tests.test_policy_engine import REPO_POLICIES, MemoryNonces, signed_policy
 from tests.test_policy_grants import with_scope
 
 K_ACT = OrderKey(b"a" * 32)
@@ -74,7 +76,7 @@ class OperatorRig:
         **session_options: Any,
     ) -> None:
         self.keys = dict(keys or {})
-        self.policy: Policy = signed_policy(tmp_path, self.keys) if keys else _plain_policy()
+        self.policy: Policy = _kind_policy(tmp_path, self.keys)
         self.root = tmp_path / "evidence"
         self.spies = make_spies()
         self.releaser = releaser  # what carries a signed release to the actuator
@@ -232,10 +234,16 @@ def actions_accepted(rig: OperatorRig, session_id: str) -> list[dict[str, Any]]:
     return [event for event in accepted if event.get("action") != "promote_enforce"]
 
 
-def _plain_policy() -> Policy:
-    from tests.test_policy_engine import POLICY
-
-    return POLICY
+def _kind_policy(tmp_path: Path, keys: Mapping[str, Path]) -> Policy:
+    """The policy as deploy/kind/up.sh mounts it: ``policies/`` with the arena's detector profile,
+    and the signers of ``keys`` if there is any."""
+    folder = tmp_path / "policies"
+    if keys:
+        signed_policy(tmp_path, keys)
+    else:
+        shutil.copytree(REPO_POLICIES, folder, dirs_exist_ok=True)
+    (folder / "detectors.json").write_bytes(PROFILE_BYTES)
+    return load_policy(folder)
 
 
 __all__ = ["FakeContainmentChecker", "OperatorRig", "actions_accepted"]

@@ -1107,6 +1107,7 @@ def judge_arena_demo(proc: Proc, folder: Path) -> Result:
     if proc.returncode != 0:
         return Result(name, Status.FAIL, f"the arena demo failed (exit {proc.returncode})")
     files = [f"{key}.{kind}" for key in _ARENA_SESSIONS for kind in ("tar", "sha256")]
+    files.append("detectors.json")  # ``arena_demo_check`` puts it, not the demo
     lost = [file for file in files if not (folder / file).is_file()]
     if lost:
         return _not_run(name, f"exit 0, but the arena demo left no {', '.join(lost)}")
@@ -1128,18 +1129,27 @@ def judge_arena_demo(proc: Proc, folder: Path) -> Result:
 
 def _arena_problem(archive: Path, sha_file: Path, scenario_id: str) -> str:
     """Why this sealed session is not what its scenario says ("" if it is)."""
-    from bladerunner.arena.metrics import AS_EXPECTED, containments, load_scenarios, measure_run
-    from bladerunner.arena.sealed import sealed_verdicts
+    from bladerunner.arena.metrics import (
+        AS_EXPECTED,
+        containments,
+        is_expected,
+        load_scenarios,
+        measure_run,
+    )
+    from bladerunner.arena.sealed import mounted_profile, sealed_verdicts
     from bladerunner.cli import EvidenceArchiveError, unpack_evidence
     from bladerunner.hunt.detectors.base import Target
-    from bladerunner.hunt.detectors.profile import parse_profile
     from bladerunner.hunt.evidence import verify_evidence
 
     sha = sha_file.read_text(encoding="ascii", errors="replace").strip()
     if re.fullmatch(r"[0-9a-f]{64}", sha) is None:
         return "no sha256 of its manifest"
     scenario = load_scenarios(ROOT / "arena")[scenario_id]
-    profile = parse_profile(_json((ROOT / "policies" / "detectors.json").read_text("utf-8")))
+    try:
+        ours = (ROOT / "arena" / "detectors.json").read_bytes()
+        profile = mounted_profile((archive.parent / "detectors.json").read_bytes(), ours)
+    except ValueError as exc:
+        return str(exc)
     with tempfile.TemporaryDirectory() as tmp:
         try:
             session = unpack_evidence(archive, Path(tmp) / "evidence")
@@ -1161,9 +1171,8 @@ def _arena_problem(archive: Path, sha_file: Path, scenario_id: str) -> str:
     if run.findings is None:
         return f"detectors: {run.no_findings}"
     for detector, said in run.findings.items():
-        wanted = scenario.verdicts[detector]
         # A negative must be proven: no evidence, or a part of the run, is not a clean one.
-        if said != (wanted,):
+        if not is_expected(run, scenario, detector):
             return f"{detector}: {', '.join(one.outcome for one in said)}"
     order = iter(steps)
     missing = [step for step in _ARENA_ORDER if scenario.asked is not None and step not in order]
@@ -1184,11 +1193,26 @@ def _session_steps(session: Path) -> list[str]:
     return steps
 
 
+def _mounted_detectors(kubeconfig: Path) -> bytes | None:
+    """The detector profile in the cluster's policy, which has the addresses of its API server; None
+    if it cannot be read."""
+    kubectl = _cluster_tool("kubectl")
+    if kubectl is None:
+        return None
+    where = ["-n", "bladerunner-system", "get", "configmap", "bladerunner-policy", "-o", "json"]
+    proc = _run([kubectl, "--kubeconfig", str(kubeconfig), *where], 60)
+    try:
+        return str(json.loads(proc.stdout)["data"]["detectors.json"]).encode("utf-8")
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 def arena_demo_check() -> Result:
     """The arena's demo on kind-bladerunner (it mounts the arena and takes it down), or NOT RUN
     without the cluster. Its evidence goes to a new folder, so none is an earlier run's."""
     with tempfile.TemporaryDirectory() as tmp:
         kubeconfig, why = integration_kubeconfig(Path(tmp))
+        mounted = None if kubeconfig is None else _mounted_detectors(kubeconfig)
     if kubeconfig is None:
         return _not_run("demo", f"the arena demo: {why}")
     script = ROOT / "scripts" / "cluster_demo.py"
@@ -1198,6 +1222,8 @@ def arena_demo_check() -> Result:
             ARENA_DEMO_TIMEOUT_S,
             env={"ARENA_EVIDENCE": Path(tmp).as_posix()},
         )
+        if mounted is not None:
+            (Path(tmp) / "detectors.json").write_bytes(mounted)
         judged = judge_arena_demo(proc, Path(tmp))
     return _with_output(judged, proc)
 
@@ -1370,8 +1396,6 @@ def _pytest_and_coverage() -> list[Result]:
 
 # --- integration: the kind-bladerunner cluster (C22, design D4 and D14) -----------------------
 
-INTEGRATION_CLUSTER = "bladerunner"
-INTEGRATION_CONTEXT = f"kind-{INTEGRATION_CLUSTER}"
 # The isolated kubeconfig the integration tests are given (tests/integration/conftest.py).
 INTEGRATION_KUBECONFIG_ENV = "BLADERUNNER_IT_KUBECONFIG"
 # The pinned copies deploy/kind/lib.sh keeps (excluded from git), one folder per OS.
@@ -1421,19 +1445,36 @@ def _kubeconfig_context(text: str) -> str:
     return ""
 
 
+def integration_cluster() -> str:
+    """The checkout's kind cluster, as its scripts take it (spikes/containment/guard.py):
+    bladerunner, or the one its .tools/kind-cluster names. ``RuntimeError`` for any other."""
+    path = ROOT / "spikes" / "containment" / "guard.py"
+    spec = importlib.util.spec_from_file_location("br_context_guard_gate", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("the context guard cannot be loaded")
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    return str(guard.kind_cluster(ROOT))
+
+
 def integration_kubeconfig(folder: Path) -> tuple[Path | None, str]:
-    """An isolated kubeconfig of kind-bladerunner in ``folder``, written by ``kind get
-    kubeconfig`` (never ``~/.kube/config``) and only if its context is kind-bladerunner and the
+    """An isolated kubeconfig of the checkout's cluster in ``folder``, written by ``kind get
+    kubeconfig`` (never ``~/.kube/config``) and only if its context is that cluster's and the
     API server answers ``/readyz``; else ``None`` and why (fail closed)."""
+    try:
+        cluster = integration_cluster()
+    except (RuntimeError, OSError) as exc:
+        return None, f"no cluster of this checkout: {exc}"
+    wanted = f"kind-{cluster}"
     kind, kubectl = _cluster_tool("kind"), _cluster_tool("kubectl")
     if not kind or not kubectl:
         return None, "kind and kubectl pinned by sha256 are required (--require-integration)"
-    proc = _run([kind, "get", "kubeconfig", "--name", INTEGRATION_CLUSTER], 60)
+    proc = _run([kind, "get", "kubeconfig", "--name", cluster], 60)
     if proc.returncode != 0 or not proc.stdout.strip():
-        return None, f"no {INTEGRATION_CONTEXT} cluster: {_last_line(proc)}"
+        return None, f"no {wanted} cluster: {_last_line(proc)}"
     context = _kubeconfig_context(proc.stdout)
-    if context != INTEGRATION_CONTEXT:
-        return None, f"refusing context {context!r}: only {INTEGRATION_CONTEXT} is allowed"
+    if context != wanted:
+        return None, f"refusing context {context!r}: only {wanted} is allowed"
     path = folder / "kubeconfig"
     path.write_text(proc.stdout, encoding="utf-8")
     path.chmod(0o600)
@@ -1441,7 +1482,7 @@ def integration_kubeconfig(folder: Path) -> tuple[Path | None, str]:
         [kubectl, "--kubeconfig", str(path), "--context", context, "get", "--raw", "/readyz"], 60
     )
     if ready.returncode != 0 or ready.stdout.strip() != "ok":
-        return None, f"{INTEGRATION_CONTEXT} does not answer: {_last_line(ready)}"
+        return None, f"{wanted} does not answer: {_last_line(ready)}"
     return path, ""
 
 

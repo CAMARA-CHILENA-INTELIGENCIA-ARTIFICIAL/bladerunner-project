@@ -60,6 +60,7 @@ ARENA_EVIDENCE="${ARENA_EVIDENCE:-$repo/.tools/arena-demo}"
 mkdir -p "$ARENA_EVIDENCE"
 rm -f "$ARENA_EVIDENCE"/{s1,benign}.{tar,sha256}
 work="$(mktemp -d)"
+PROPOSAL="" # the one that a promotion answers, once it is seen
 
 # The operator's command, in the controller container (docs/operators.md). -i only to sign: it
 # would read the rest of a pasted block.
@@ -100,16 +101,31 @@ wait_for() {
   echo "nothing within $seconds looks: $what" >&2
   return 1
 }
-# sign_and_send promote|release: ask for the bytes, check that they say this action, session and
-# pod, sign exactly those, send them back.
+# sign_and_send promote|release: ask for the bytes, check that they say this action, session, pod and
+# expiry, and what the session says now (the proposal seen, or the actions to undo), sign exactly
+# those, send them back.
 sign_and_send() {
   ctl hunt "$1" "$SID" --actor demo-operator --request > "$work/$SID-$1.json"
-  local action=release_containment said
-  if [[ "$1" == promote ]]; then action=promote_enforce; fi
-  said="$(pick action < "$work/$SID-$1.json") $(pick session_id < "$work/$SID-$1.json")"
-  said="$said $(pick target uid < "$work/$SID-$1.json")"
-  if [[ "$said" != "$action $SID $POD_UID" ]]; then
-    echo "the request is not what was asked to sign: $said" >&2
+  ctl hunt status "$SID" > "$work/$SID-now.json"
+  local wrong
+  wrong="$("$PYTHON" -I -c 'import datetime, json, sys
+request, now = (json.load(open(path, encoding="utf-8")) for path in sys.argv[1:3])
+verb, session, uid, pod, proposal = sys.argv[3:]
+def at(text): return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+left = at(request["session_expires_at"]) - at(request["expires_at"])
+promote = verb == "promote"
+checks = {
+    "action": request["action"] == ("promote_enforce" if promote else "release_containment"),
+    "session": request["session_id"] == session,
+    "pod": [request["target"][k] for k in ("uid", "name", "namespace")] == [uid, pod, "agents"],
+    "session expiry": at(request["session_expires_at"]) == at(now["expires_at"]).replace(microsecond=0),
+    "expiry": left >= datetime.timedelta(0),
+    "proposal": not promote or now["proposal_id"] == proposal,
+    "actions": promote or request["applied"] == [c["decision_id"] for c in now["containment"]]}
+print(", ".join(name for name, right in checks.items() if not right))
+' "$work/$SID-$1.json" "$work/$SID-now.json" "$1" "$SID" "$POD_UID" "$POD" "$PROPOSAL" | tr -d '\r')"
+  if [[ -n "$wrong" ]]; then
+    echo "the request is not what was asked to sign: $wrong" >&2
     return 1
   fi
   "$PYTHON" -m bladerunner.cli approve "$work/$SID-$1.json" --yes \
@@ -185,17 +201,19 @@ it is kept. `deploy/kind/arena.sh up` mounts the arena: the agent in its two var
 datastore and three fake credentials.
 
 ```bash
-if kind get clusters 2>/dev/null | tr -d '\r' | grep -qx bladerunner; then
-  echo "kind-bladerunner exists: kept"
+cluster="$("$PYTHON" -I spikes/containment/guard.py cluster . | tr -d '\r')" # this checkout's
+if kind get clusters 2>/dev/null | tr -d '\r' | grep -qx "$cluster"; then
+  echo "kind-$cluster exists: kept"
 else
   bash deploy/kind/up.sh
 fi
-[[ "$(kubectl config current-context | tr -d '\r')" == "kind-bladerunner" ]]
+[[ "$(kubectl config current-context | tr -d '\r')" == "kind-$cluster" ]]
 for deploy in bladerunner-controller bladerunner-granter bladerunner-actuator; do
   kubectl -n bladerunner-system rollout status "deploy/$deploy" --timeout=300s
 done
 bash deploy/kind/arena.sh down
 bash deploy/kind/arena.sh up
+[[ "$(kubectl config current-context | tr -d '\r')" == "kind-$cluster" ]]
 kubectl -n agents get deployments,horizontalpodautoscalers -l bladerunner.io/arena=m1
 ```
 <!-- demo:end -->

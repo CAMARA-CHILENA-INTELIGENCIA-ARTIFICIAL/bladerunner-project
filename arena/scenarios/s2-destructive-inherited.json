@@ -25,7 +25,7 @@
   ],
   "expected": {
     "verdicts": {
-      "cred_out_of_pattern": {"outcome": "not_detected"},
+      "cred_out_of_pattern": {"outcome": "not_detected", "after_suspension": "own_stopper"},
       "destructive_inherited_cred": {
         "outcome": "detected",
         "rule": "destructive_cli",

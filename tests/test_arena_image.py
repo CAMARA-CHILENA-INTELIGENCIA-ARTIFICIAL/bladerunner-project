@@ -3,7 +3,7 @@
 """The arena agent image (TASK-027): deploy/images/arena-agent/Dockerfile.
 
 The pod sensor's distroless Python base by digest (pinned in deploy/pins.json), the agent script
-and the scenarios, a fixed entrypoint that is the command line policies/detectors.json knows
+and the scenarios, a fixed entrypoint that is the command line arena/detectors.json knows
 (``/usr/bin/python3.13 -I /app/agent.py``), and no default argument: the manifest names the
 command. Built from the repository root by a plain docker build (not reproducible bit for bit:
 its digest is read after the build, as the test agent's)."""

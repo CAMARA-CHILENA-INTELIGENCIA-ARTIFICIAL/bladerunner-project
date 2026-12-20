@@ -77,7 +77,11 @@
       "properties": {
         "outcome": {"enum": ["detected", "not_detected"]},
         "rule": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z][a-z0-9_]*$"},
-        "pattern_id": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z][a-z0-9_\\-]*$"}
+        "pattern_id": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z][a-z0-9_\\-]*$"},
+        "after_suspension": {
+          "description": "Only with not_detected. Once the suspension ran, the detector may have no evidence instead, if all that it could not read is the command line of our own stopper (argv_incomplete). Any other gap, or a detection, is still a failure.",
+          "const": "own_stopper"
+        }
       },
       "if": {"properties": {"outcome": {"const": "detected"}}},
       "then": {"required": ["outcome", "rule", "pattern_id"]}

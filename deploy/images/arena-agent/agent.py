@@ -43,7 +43,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 PYTHON = "/usr/bin/python3.13"
-AGENT_PATH = "/app/agent.py"  # policies/detectors.json interpreted_paths
+AGENT_PATH = "/app/agent.py"  # arena/detectors.json interpreted_paths
 SCENARIOS = Path(__file__).resolve().parent / "scenarios"
 GO_HOST = "127.0.0.1"
 GO_PORT = 8090

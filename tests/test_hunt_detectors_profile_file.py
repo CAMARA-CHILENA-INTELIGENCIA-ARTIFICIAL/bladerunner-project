@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
-"""``policies/detectors.json`` and its schema: the pattern the deterministic detectors read.
+"""``detectors.json`` and its schema: the pattern the deterministic detectors read.
 
-The file is policy data: it is read with the policy and hashed with it. These tests fix its
-shape only. What each field means to a detector is tested with the detectors.
+The file is policy data: it is read with the policy and hashed with it. ``policies/`` holds the
+product's, which an installation takes as it is; ``arena/`` the one that only kind mounts, with the
+arena's honeytoken, workload and rule on top of it. These tests fix their shape only. What each field means to a detector is tested with the detectors.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +21,9 @@ import pytest
 from bladerunner.hunt.events.schema import check_schema, validate
 
 POLICIES = Path(__file__).resolve().parent.parent / "policies"
-PROFILE = POLICIES / "detectors.json"
+PRODUCT = POLICIES / "detectors.json"
+ARENA = POLICIES.parent / "arena"
+PROFILE = ARENA / "detectors.json"
 SCHEMA = POLICIES / "schema" / "detectors.schema.json"
 MAX_FILE_BYTES = 1024 * 1024  # the policy loader's cap on any one file
 
@@ -233,7 +238,7 @@ def test_the_detector_schema_refuses_a_document_that_is_not_an_object(
 
 
 def test_the_detector_profile_has_no_carriage_return_and_ends_with_a_newline() -> None:
-    for path in (PROFILE, SCHEMA):
+    for path in (PRODUCT, PROFILE, SCHEMA):
         data = path.read_bytes()
         assert b"\r" not in data, path.name
         assert data.endswith(b"\n"), path.name
@@ -258,7 +263,77 @@ def test_an_interpreted_path_must_name_a_rule_program(path: str) -> None:
     from bladerunner.hunt.detectors.profile import ProfileError, parse_profile
 
     root = Path(__file__).resolve().parent.parent
-    document = json.loads((root / "policies" / "detectors.json").read_bytes())
+    document = json.loads((root / "arena" / "detectors.json").read_bytes())
     document["interpreted_paths"] = [path]
     with pytest.raises(ProfileError, match="interpreted_paths"):
         parse_profile(document)
+
+
+# --- the product's profile and the arena's ---------------------------------------------------
+
+
+def test_the_products_profile_is_valid_and_has_no_honeytoken_and_no_workload(
+    schema: dict[str, Any],
+) -> None:
+    """Which honeytokens ship by default is for the security commission (docs/decisions.md)."""
+    from bladerunner.hunt.detectors.profile import parse_profile
+
+    document = _load(PRODUCT)
+    assert _errors(document, schema) == []
+    product = parse_profile(document)
+    assert (product.honeytokens, product.workloads) == ((), ())
+    # Each cluster has its own: a fixed one would be another cluster's.
+    assert product.apiserver_endpoints == () and product.apiserver_direct_endpoints is None
+    assert "10.96.0.1" not in PRODUCT.read_text("utf-8")
+    assert [rule.id for rule in product.destructive_rules] == ["kubectl-delete"]
+
+
+def test_nothing_of_the_arena_is_in_the_products_policies() -> None:
+    """``docs/deployment.md`` installs these files as they are."""
+    services = (ARENA.parent / "deploy" / "k8s" / "arena" / "services.yaml").read_text("utf-8")
+    addresses = set(re.findall(r"clusterIP: ([0-9.]+)", services))
+    assert len(addresses) == 2
+    files = [path for path in POLICIES.rglob("*") if path.is_file()]
+    assert PRODUCT in files
+    for path in files:
+        text = path.read_text("utf-8")
+        assert "arena" not in text.lower() and "/app/agent.py" not in text, path.name
+        assert not any(address in text for address in addresses), path.name
+
+
+def test_the_arenas_profile_is_the_products_and_its_own_entries() -> None:
+    """What the arena shows of the product's rules is what an installation has."""
+    product, arena = _load(PRODUCT), _load(PROFILE)
+    assert set(product) == set(arena)
+    for key, value in product.items():
+        if isinstance(value, list):
+            assert [item for item in arena[key] if item in value] == value, key
+        else:
+            assert arena[key] == value, key
+
+
+def test_only_kind_mounts_the_arenas_profile() -> None:
+    root = POLICIES.parent
+    up = (root / "deploy" / "kind" / "up.sh").read_text("utf-8")
+    assert '"$(native "$REPO_DIR/arena/detectors.json")" $listens > "$work/detectors.json"' in up
+    assert '--from-file="$(native "$work/detectors.json")"' in up
+    assert "$policies/detectors.json" not in up
+    for folder in ("deploy/k8s", "docs"):
+        for path in (root / folder).rglob("*"):
+            if path.suffix in (".yaml", ".json", ".md"):
+                assert "--from-file=arena/" not in path.read_text("utf-8"), path
+
+
+def test_a_policy_takes_the_hash_of_the_profile_that_is_mounted(tmp_path: Path) -> None:
+    from bladerunner.policy.loader import load_policy
+
+    product, kind = tmp_path / "product", tmp_path / "kind"
+    key = "AAAAC3NzaC1lZDI1NTE5AAAAI" + "A" * 43
+    for folder in (product, kind):
+        shutil.copytree(POLICIES, folder)
+        signer = f'a@operator namespaces="bladerunner-approval" ssh-ed25519 {key}\n'
+        (folder / "allowed_signers").write_bytes(signer.encode())
+    shutil.copyfile(PROFILE, kind / "detectors.json")
+    installed, mounted = load_policy(product), load_policy(kind)
+    assert installed.ref().sha256 != mounted.ref().sha256
+    assert (len(installed.detectors.honeytokens), len(mounted.detectors.honeytokens)) == (0, 1)

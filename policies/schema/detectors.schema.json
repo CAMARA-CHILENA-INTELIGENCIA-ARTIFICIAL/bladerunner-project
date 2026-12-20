@@ -62,7 +62,13 @@
       "items": {"$ref": "#/$defs/path_match"}
     },
     "apiserver_endpoints": {
-      "description": "The Kubernetes API server as a pod reaches it: the service address and the endpoints behind it.",
+      "description": "The Kubernetes API server by the address of its Service, as a pod is told it.",
+      "type": "array",
+      "maxItems": 16,
+      "items": {"$ref": "#/$defs/endpoint"}
+    },
+    "apiserver_direct_endpoints": {
+      "description": "The same API server without its Service: the address of each control plane node and of any load balancer. Absent, nobody said: no evidence of who reached it. An empty list says that a pod can reach it no other way.",
       "type": "array",
       "maxItems": 16,
       "items": {"$ref": "#/$defs/endpoint"}
