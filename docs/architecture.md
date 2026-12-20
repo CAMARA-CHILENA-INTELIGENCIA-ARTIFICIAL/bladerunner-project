@@ -811,7 +811,7 @@ written since its last turn, one batch at a time, checking the chain, and runs b
 
 - **It writes** what they say as `(detectors, verdict)` events, and what it looked at
   (`detectors_target`: the pod's uid and labels). `detected` is written once per detector, rule and
-  pattern, at most 32 times. It is written again only for what was observed since, with no proposal
+  pattern, at most 32 times, each on its own: a turn may write several. It is written again only for what was observed since, with no proposal
   open, five minutes later (at once if a release came between), at most 32 more: the same
   observation is never said twice, however long the hunt goes on. `hunt status` lists them
   (`detections`). `no_evidence` and `not_detected` are written when the answer changes, up to the last heartbeat
@@ -831,10 +831,13 @@ written since its last turn, one batch at a time, checking the chain, and runs b
   with nothing authorized is written (`automatic_not_started`) and decided again at the next turn, at
   most 5 times. When those run out, or the action was authorized and did not hold, the session marks the
   proposal (`automatic_over`) and a decision on it needs a signature (`signature_required_after_failure`),
-  which `proposals.submit_approval` runs by the same path. After a signed release every decision
+  which `proposals.submit_approval` runs by the same path. A thread that does not start and an
+  unexpected error before the authorization count as refused tries; an error after it is
+  `action_not_settled`. After a signed release every decision
   of rungs 1 and 2 needs one (`signature_required_after_release`).
 - **The notice of an action** has its place (`Operations(notice=...)`): it is called when the action is
-  authorized, before the actuator, and when it was verified. Nothing is wired to it yet.
+  authorized, before the actuator (`authorized`), and once when that action ended, well or not
+  (`ended`): `ok` and `verification` say how. Nothing is wired to it yet.
 - **When it fails** the hunt goes on. The evidence says so (`detectors_failed`, with a fixed code)
   and so does `hunt status` (`detectors`: `running`, `failed`, or `off` with no sensor). A detector
   that could not look at something never says `not_detected` after that. A turn that takes over

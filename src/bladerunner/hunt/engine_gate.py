@@ -91,6 +91,7 @@ ENGINE_TYPES: Final = (
     "containment_rechecked",
     "automatic_not_started",
     "automatic_over",
+    "action_not_settled",
 )
 
 
@@ -317,10 +318,17 @@ class _EngineGate:
             return reached
 
     def engine_not_started(
-        self, binding: EngineBinding, decision: GatedDecision, *, actor: str, reason: str
+        self,
+        binding: EngineBinding,
+        decision: GatedDecision,
+        *,
+        actor: str,
+        reason: str,
+        stage: str | None = None,
     ) -> None:
         """Write ``automatic_not_started``: the engine did not start, or was refused, the execution
-        by policy of ``decision``, for ``reason`` (an identifier code). It moves nothing."""
+        by policy of ``decision``, for ``reason`` (an identifier code). It moves nothing.
+        With a ``stage`` (a code), ``action_not_settled``: ``PolicyEngine.not_settled``."""
         _session._require_text("actor", actor)
         actor = _session._recordable(actor)
         if type(reason) is not str or not _session._CODE.fullmatch(reason):
@@ -331,13 +339,18 @@ class _EngineGate:
             "decision_id": decision.decision_id,
             "reason": reason,
         }
+        kind = "automatic_not_started"
+        if stage is not None:
+            if type(stage) is not str or not _session._CODE.fullmatch(stage):
+                raise ValueError("stage must be an identifier code")
+            kind, payload["stage"] = "action_not_settled", stage
 
         def write() -> None:
             self._apply_ttl()
             self._check_binding(binding, actor, "not_started")
             if self._current() is State.CLOSED:
                 self._refuse("the session is closed", actor, "not_started")
-            self._write(_session._SESSION, "automatic_not_started", payload)
+            self._write(_session._SESSION, kind, payload)
 
         self._run(write, _session.TransitionRejected)
 

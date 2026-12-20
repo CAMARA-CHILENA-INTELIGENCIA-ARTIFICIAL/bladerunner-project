@@ -1224,6 +1224,16 @@ class PolicyEngine(_ReleaseTurn):
         self._checked(decision)
         session.engine_not_started(binding, decision, actor=ENGINE_ACTOR, reason=reason)
 
+    def not_settled(self, decision: Decision, stage: str, reason: str) -> None:
+        """Write that an action did not go its whole way and that nothing else in the evidence
+        says so (``action_not_settled``): a signed one that did not ``start``, with nothing
+        authorized, or one authorized whose ``execute``, ``verify`` or ``continue`` broke."""
+        session, binding = self._bound()
+        self._checked(decision)
+        session.engine_not_started(
+            binding, decision, actor=ENGINE_ACTOR, reason=reason, stage=stage
+        )
+
     def automatic_over(self, proposal_id: str, reason: str) -> None:
         """The policy does not try ``proposal_id`` any more, for ``reason``: from now on a decision
         on it needs a signature (``SIGNATURE_AFTER_FAILURE``). One that it authorized needs no
@@ -1367,7 +1377,11 @@ class PolicyEngine(_ReleaseTurn):
         if closed:
             entry.order = shown  # nothing ran; verify is refused by the closed session
             return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
-        refusal = self._contain_refusal(session, binding.session_id)
+        try:
+            refusal = self._contain_refusal(session, binding.session_id)
+        except Exception as exc:  # noqa: BLE001 - authorized: it must end in the evidence
+            logger.error("%s: no action: %s", decision.decision_id, type(exc).__name__)
+            refusal = ACTUATOR_ERROR
         if refusal is None and self._order_key is not None and signed is None:
             # Granted, but its scope was not known when the order was to be signed.
             logger.error("%s: no action without the contain scope", decision.decision_id)

@@ -131,9 +131,11 @@ RELEASE_CONTAINMENT: Final = "release_containment"
 MAX_AUTOMATIC_TRIES: Final = 5  # of one proposal, while nothing was authorized
 RUN_BY_POLICY: Final = "run_by_policy"
 NOT_DECIDED: Final = "not_decided"
+THREAD_NOT_STARTED: Final = "thread_not_started"
+ACTION_ERROR: Final = "action_error"
 
 Runner = Callable[[Callable[[], None]], None]
-# ``(session_id, "authorized" | "verified", decision, action)``: an action was authorized and its
+# ``(session_id, "authorized" | "ended", decision, action)``: an action was authorized and its
 # actuator is about to be called, or it ended and ``action`` says how, its verification included.
 # It must answer at once: the action waits for it.
 Notice = Callable[[str, str, Decision, Mapping[str, object] | None], None]
@@ -632,19 +634,25 @@ class Operations:
             raise RequestRefused("no_proposal") from None
         except DecisionRefused as exc:
             raise RequestRefused(exc.reason) from None
-        executing = decision.outcome is Outcome.EXECUTE and decision.requires_signature
+        executing = signed = decision.outcome is Outcome.EXECUTE and decision.requires_signature
         summary = _decision(decision)
         self._outcome(session_id, proposal_id, decision=summary, action=None)
         if executing:
             self._outcome(session_id, proposal_id, action={"status": "running"})
 
             def act() -> None:
-                self._act(session_id, engine, decision, approvals)
+                refused = self._act(session_id, engine, decision, approvals)
+                if refused is not None:
+                    self._not_settled(session_id, engine, decision, "start", refused)
 
-            self._run(act)
+            if not self._start(session_id, act):
+                executing = False
+                self._refused(session_id, proposal_id, THREAD_NOT_STARTED)
+                self._not_settled(session_id, engine, decision, "start", THREAD_NOT_STARTED)
         answer = {**summary, "executing": executing}
         if decision.outcome is Outcome.EXECUTE and not executing:
-            answer["not_executing"] = RUN_BY_POLICY  # the engine does: the signature was not used
+            # Not used either way: the engine runs it, or no thread started and it can be sent again.
+            answer["not_executing"] = THREAD_NOT_STARTED if signed else RUN_BY_POLICY
         return answer
 
     # --- by policy, with no signature (ADR-007) ---
@@ -694,13 +702,32 @@ class Operations:
                 self._over(session_id, engine, proposal_id, refusal)
             return
         self._outcome(session_id, proposal_id, action={"status": "running"})
-        self._run(lambda: self._by_policy(session_id, engine, decision))
+        if not self._start(session_id, lambda: self._by_policy(session_id, engine, decision)):
+            self._refused(session_id, proposal_id, THREAD_NOT_STARTED)
+            self._not_run(session_id, engine, decision, THREAD_NOT_STARTED)
+
+    def _start(self, session_id: str, job: Callable[[], None]) -> bool:
+        """Whether the action's thread started. It never raises: what was accepted stays so."""
+        try:
+            self._run(job)
+        except Exception as exc:  # noqa: BLE001 - as many threads as the system has, or no memory
+            logger.error("%s: no thread for an action: %s", session_id, type(exc).__name__)
+            return False
+        return True
+
+    def _refused(self, session_id: str, proposal_id: str, reason: str) -> None:
+        self._outcome(session_id, proposal_id, action={"status": "refused", "detail": reason})
 
     def _by_policy(self, session_id: str, engine: PolicyEngine, decision: Decision) -> None:
         refused = self._act(session_id, engine, decision, [])
         if refused is not None:
-            self._not_started(session_id, engine, decision, refused)
-            self._give_back(session_id, engine, decision.proposal_id, refused)
+            self._not_run(session_id, engine, decision, refused)
+
+    def _not_run(
+        self, session_id: str, engine: PolicyEngine, decision: Decision, reason: str
+    ) -> None:
+        self._not_started(session_id, engine, decision, reason)
+        self._give_back(session_id, engine, decision.proposal_id, reason)
 
     def _give_back(
         self, session_id: str, engine: PolicyEngine, proposal_id: str, reason: str
@@ -733,6 +760,16 @@ class Operations:
         except Exception as exc:  # noqa: BLE001 - a closed session: its evidence says why
             logger.warning("%s: not written: %s", session_id, type(exc).__name__)
 
+    @staticmethod
+    def _not_settled(
+        session_id: str, engine: PolicyEngine, decision: Decision, stage: str, reason: str
+    ) -> None:
+        logger.error("%s: %s: %s: %s", session_id, decision.decision_id, stage, reason)
+        try:
+            engine.not_settled(decision, stage, reason)
+        except Exception as exc:  # noqa: BLE001 - a closed session: its evidence says why
+            logger.warning("%s: not written: %s", session_id, type(exc).__name__)
+
     def _tell(
         self, session_id: str, moment: str, decision: Decision, action: Mapping[str, object] | None
     ) -> None:
@@ -749,22 +786,28 @@ class Operations:
         approvals: list[ApprovalRequest],
     ) -> str | None:
         """Execute ``decision`` with the approvals it was decided on, then verify it. Returns why
-        it was refused with nothing authorized, or None."""
+        it did not start, with nothing authorized, or None. Every other end is in the evidence,
+        the session's status and the notice (``ended``), and it never raises."""
         proposal_id = decision.proposal_id
+        authorized: list[bool] = []
+
+        def told() -> None:
+            authorized.append(True)
+            self._tell(session_id, "authorized", decision, None)
+
+        def ended(action: Mapping[str, object]) -> None:
+            self._outcome(session_id, proposal_id, action=action)
+            self._tell(session_id, "ended", decision, action)
+
         try:
-            result = engine.execute(
-                decision,
-                approvals,
-                on_authorized=lambda: self._tell(session_id, "authorized", decision, None),
-            )
-        except DecisionRefused as exc:
-            self._outcome(
-                session_id, proposal_id, action={"status": "refused", "detail": exc.reason}
-            )
-            return exc.reason
+            result = engine.execute(decision, approvals, on_authorized=told)
         except Exception as exc:  # noqa: BLE001 - the action's thread must report, never die
-            logger.error("%s: execute failed: %s", session_id, type(exc).__name__)
-            self._outcome(session_id, proposal_id, action={"status": "error"})
+            reason = exc.reason if isinstance(exc, DecisionRefused) else ACTION_ERROR
+            if not authorized:
+                self._refused(session_id, proposal_id, reason)
+                return reason
+            self._not_settled(session_id, engine, decision, "execute", reason)
+            ended({"status": "error", "detail": reason})
             return None
         action: dict[str, object] = {
             "status": "finished",
@@ -774,23 +817,24 @@ class Operations:
         }
         try:
             verified = engine.verify(decision)
-        except DecisionRefused as exc:
-            action["verification"] = exc.reason
         except Exception as exc:  # noqa: BLE001
-            logger.error("%s: verify failed: %s", session_id, type(exc).__name__)
-            action["verification"] = "error"
-        else:
-            action["verification"] = (
-                "unverified" if not verified.checked else "held" if verified.held else "failed"
-            )
-            if verified.held:
-                try:
-                    engine.continue_hunt(decision)  # where it can be released, or go up a rung
-                except DecisionRefused:
-                    with self._lock:
-                        self._held[session_id] = decision  # it stays: a close concludes it
-        self._outcome(session_id, proposal_id, action=action)
-        self._tell(session_id, "verified", decision, action)
+            reason = exc.reason if isinstance(exc, DecisionRefused) else ACTION_ERROR
+            self._not_settled(session_id, engine, decision, "verify", reason)
+            action["verification"] = reason if isinstance(exc, DecisionRefused) else "error"
+            ended(action)
+            return None
+        action["verification"] = (
+            "unverified" if not verified.checked else "held" if verified.held else "failed"
+        )
+        if verified.held:
+            try:
+                engine.continue_hunt(decision)  # where it can be released, or go up a rung
+            except Exception as exc:  # noqa: BLE001 - it stays contained: a close concludes it
+                with self._lock:
+                    self._held[session_id] = decision
+                if not isinstance(exc, DecisionRefused):
+                    self._not_settled(session_id, engine, decision, "continue", ACTION_ERROR)
+        ended(action)
         return None
 
 

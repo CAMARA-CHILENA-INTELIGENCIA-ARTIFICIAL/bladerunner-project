@@ -19,6 +19,7 @@ from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.session import HuntSession
 from bladerunner.policy.actuators import ActionOrder, ActionResult
+from bladerunner.policy.checker import UNVERIFIED, Answer, ContainmentCheck
 from bladerunner.policy.engine import DecisionRefused, PolicyEngine
 from bladerunner.policy.models import ActionName
 from tests.detector_hunt import Hunt, real_hunt
@@ -408,9 +409,10 @@ def test_after_a_release_a_proposal_cites_nothing_from_before(make: Make) -> Non
     it = make()
     it.detected()
     it.promote()
+    it.destructive()  # looked at after the release
     send(it.rig, it.id, ask(it.rig, it.id)["request"])
     released = it.hunt.session.released_at
-    it.detected()
+    it.destructive()
     it.turn()
     refs = it.events("proposal_opened")[-1]["evidence_refs"]
     assert refs and all(int(ref.removeprefix("events/")) > released for ref in refs)
@@ -595,7 +597,8 @@ def test_a_signed_try_that_is_refused_can_be_signed_again(
 
 
 # Every end of a run that is not a containment that held: how it is brought about, what the
-# evidence says of it, and who has the way out, a signature or a release.
+# evidence says of it, and the way out: a signature, a release or, for an action that nobody saw
+# end, its deadline, which closes the session and says what may be left applied.
 
 Broken = Callable[[Contain, pytest.MonkeyPatch], None]
 
@@ -626,7 +629,9 @@ def _not_held(it: Contain, patched: pytest.MonkeyPatch) -> None:
 
 
 def _not_checked(it: Contain, patched: pytest.MonkeyPatch) -> None:
-    it.rig.checker.checked = False
+    patched.setattr(
+        it.rig.checker, "check", lambda question: ContainmentCheck(Answer(UNVERIFIED, "no_reading"))
+    )
 
 
 def _breaks_inside(it: Contain, patched: pytest.MonkeyPatch) -> None:
@@ -661,7 +666,7 @@ ENDS: dict[str, tuple[Broken, str, str, str]] = {
     "nobody could check it": (_not_checked, "containment_unverified", "finished", "release"),
     "its end was not recorded": (
         _raises(HuntSession, "engine_finish", RuntimeError()),
-        "action_not_settled", "error", "release",
+        "action_not_settled", "error", "deadline",
     ),
     "its check broke": (
         _raises(PolicyEngine, "verify", RuntimeError()),
@@ -679,7 +684,8 @@ def test_every_end_that_is_no_containment_is_written_shown_and_has_a_way_out(
     make: Make, monkeypatch: pytest.MonkeyPatch, end: str
 ) -> None:
     breaks, evidence, status, way = ENDS[end]
-    it = make()
+    clock = ManualClock(datetime.now(UTC))
+    it = make(**({"clock": clock} if way == "deadline" else {}))
     said: list[str] = []
     monkeypatch.setattr(
         it.rig.operations, "_notice", lambda _id, moment, *rest: said.append(moment)
@@ -691,7 +697,7 @@ def test_every_end_that_is_no_containment_is_written_shown_and_has_a_way_out(
         assert it.promote()["mode"] == "enforce"  # accepted, whatever came of the containment
         for _ in range(operator.MAX_AUTOMATIC_TRIES + 1):
             it.turn()
-    it.rig.checker.held = it.rig.checker.checked = True
+    it.rig.checker.held = True
     assert it.events(evidence)
     shown = it.status()
     if status:
@@ -701,6 +707,14 @@ def test_every_end_that_is_no_containment_is_written_shown_and_has_a_way_out(
         _once_by_signature(it, it.suspended)
         return
     assert it.hunt.session.state is not State.PROPOSAL
+    if way == "deadline":
+        assert it.hunt.session.state is State.CONTAINING
+        clock.advance(timedelta(seconds=it.hunt.session._action_limits[State.CONTAINING] + 1))
+        it.rig.sessions.sweep()
+        assert it.hunt.session.state is State.CLOSED
+        (left,) = it.events("containment_active")[-1]["rungs"]
+        assert left["status"] == "authorized"  # it may have been applied
+        return
     assert it.hunt.session.applied != ()  # what may be there can be undone
     assert ask(it.rig, it.id)["request"]
 

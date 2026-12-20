@@ -195,7 +195,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   not, makes them need a signature for the rest of the session, one per containment
   (`signature_required_after_release`, ADR-016 amendment). A proposal that the engine could not
   contain by itself needs one too (`signature_required_after_failure`), so a passing failure never
-  leaves a session with no way to contain. The default policy lets `operator` and
+  leaves a session with no way to contain; an action that broke half way is in the evidence
+  (`action_not_settled`). The default policy lets `operator` and
   `security` sign them. `hunt promote --request` says which proposal promoting would run at once. The
   engine's checkpoint after a promotion is
   no longer charged to the controller's 128. `submit-approval` says why a decision to execute is not

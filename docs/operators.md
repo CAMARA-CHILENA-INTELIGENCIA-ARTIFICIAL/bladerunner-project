@@ -153,7 +153,9 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   `signature_required_after_failure`: the engine could not contain the open proposal (it tried 5
   times in some 10 s, or the action was done and did not hold) and will not try it again by itself.
   Read why in `outcomes`, then sign the proposal the same way; if the status shows something
-  applied, you may release it instead. A signed try that is refused can be signed again. An answer
+  applied, you may release it instead. A signed try that is refused, or that did not start (`thread_not_started`), can be signed again.
+  `action_not_settled` in the evidence is an action that broke half way: read `outcomes` and look at
+  the pod. An answer
   with `outcome: execute` and `not_executing: run_by_policy` means that the engine is running it
   itself and your signature was not used.
 - **Before you sign a promotion**, read what `hunt promote --request` says on stderr: the proposal that

@@ -596,7 +596,7 @@ and never decide, promote or execute.
   be joined to no connection and is then `destructive_cli_unconfirmed`, still detected. It can
   spend the 32 answers that found nothing, or the session's evidence quota: later ones are not
   written, while detections have their own room: 32 findings (a rule and its pattern) and 32
-  repetitions, which never take the room of the first. Past either, detections are neither
+  repetitions, which never take the room of the first; a finding that goes on hides no other. Past either, detections are neither
   written nor proposed, and that is said (`detections_capped`, state `failed`). The sealed evidence, judged whole, has none of
   these bounds.
 - **One proposal at a time.** While a proposal is open, what is detected is written and waits.
@@ -614,6 +614,11 @@ and never decide, promote or execute.
   signature (`signature_required_after_failure`): the engine never repeats by itself an order that
   may have been applied, and a person always can, or can release what may be there. Until somebody
   signs, the suspect runs. The next proposal is automatic again.
+- **No end of an action is silent.** One that did not start, for lack of a thread or an error of the
+  engine's own, counts as a refused try. One that was authorized and broke half way is written
+  (`action_not_settled`, with its `stage`) and shown in `outcomes`: what may be applied can be
+  released or, if its end was never recorded, the session closes at its deadline and
+  `containment_active` lists it. That pod may be contained and nobody watches it: look at it by hand.
 - **After a signed release rungs 1 and 2 need a signature in that session** (ADR-016, amendment of
   2026-12-20), one for each containment. A suspect that was released and attacks again is detected
   and proposed, and runs until a person signs. Only what was recorded after the release is proposed;
