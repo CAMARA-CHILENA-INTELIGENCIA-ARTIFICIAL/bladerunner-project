@@ -19,10 +19,13 @@
 #   was, or removes a behaviour that is exactly those defaults. From and to which values is
 #   bladerunner-hpa-pin's. The scale target, the metrics, the labels, owner references and finalizers are
 #   unchanged.
-# A Flux reconcile annotation is not admitted: TASK-016 adds it only if its measurement shows it
-# holds the containment. It does not see pods/ephemeralcontainers (a subresource): the suspend
-# container gets its own admission policy (TASK-016). An evaluation error denies (failurePolicy
-# Fail).
+# - on a Deployment or an HPA, also one annotation that is not bladerunner.io/'s, the one that keeps
+#   Flux from undoing the pin (ADR-016 item 8): kustomize.toolkit.fluxcd.io/reconcile, with the
+#   value disabled only, where there was none, on an object that carries both labels of Flux and
+#   is pinned after the write; and its removal while it has that value. The admission cannot
+#   tell whose a disabled is: that the owner's stays is the actuator's own check, by the evidence.
+# It does not see pods/ephemeralcontainers (a subresource): the suspend container has its own
+# admission policy. An evaluation error denies (failurePolicy Fail).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -170,6 +173,16 @@ spec:
           (has(object.spec.behavior.scaleUp) && has(object.spec.behavior.scaleDown) &&
            variables.scaleUpKept && variables.scaleDownKept) :
           (variables.scaleUpWasDefault && variables.scaleDownWasDefault))
+    # The Flux annotation (ADR-016 item 8): when it may be written.
+    - name: flux
+      expression: "'kustomize.toolkit.fluxcd.io/reconcile'"
+    - name: fluxHold
+      expression: >-
+        !(variables.flux in variables.oldAnnotations) &&
+        ['kustomize.toolkit.fluxcd.io/name', 'kustomize.toolkit.fluxcd.io/namespace'].all(k,
+          k in variables.labels && variables.labels[k] != '') &&
+        ((variables.kind == 'deployments' && has(object.spec.paused) && object.spec.paused) ||
+         (variables.kind == 'horizontalpodautoscalers' && variables.hpaPin))
   validations:
     - expression: >-
         variables.labels.all(k, k == variables.freeLabel ||
@@ -178,9 +191,14 @@ spec:
       message: the actuator changes no label but the quarantine label of a pod
     - expression: >-
         variables.annotations.all(k, k.startsWith('bladerunner.io/') ||
-          (k in variables.oldAnnotations && variables.oldAnnotations[k] == variables.annotations[k])) &&
-        variables.oldAnnotations.all(k, k.startsWith('bladerunner.io/') || k in variables.annotations)
-      message: the actuator changes no annotation but bladerunner.io/ ones
+          (k in variables.oldAnnotations && variables.oldAnnotations[k] == variables.annotations[k]) ||
+          (k == variables.flux && variables.annotations[k] == 'disabled' && variables.fluxHold)) &&
+        variables.oldAnnotations.all(k, k.startsWith('bladerunner.io/') || k in variables.annotations ||
+          (k == variables.flux && variables.oldAnnotations[k] == 'disabled' &&
+           variables.kind != 'pods'))
+      message: >-
+        the actuator changes no annotation but bladerunner.io/ ones, and with a pin the one that
+        keeps Flux from undoing it
     - expression: >-
         has(object.metadata.ownerReferences) == has(oldObject.metadata.ownerReferences) &&
         (!has(object.metadata.ownerReferences) ||
