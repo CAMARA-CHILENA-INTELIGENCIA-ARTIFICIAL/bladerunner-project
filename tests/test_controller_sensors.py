@@ -30,7 +30,11 @@ OPENED = {
     "expires_at": EXPIRES,
 }
 POD = {
-    "metadata": {"name": "agent-0", "uid": "1f2e3d4c-0000-4000-8000-000000000001"},
+    "metadata": {
+        "name": "agent-0",
+        "uid": "1f2e3d4c-0000-4000-8000-000000000001",
+        "labels": {"app": "agent"},
+    },
     "spec": {
         "securityContext": {"runAsUser": 10001, "runAsGroup": 10001, "runAsNonRoot": True},
         "containers": [{"name": "agent", "image": "agent@sha256:" + "c" * 64}],
@@ -109,7 +113,7 @@ def _sensors(
 
 def test_the_sensor_is_attached_to_the_sessions_target_with_the_pinned_image() -> None:
     sensors, api, _, spawned = _sensors()
-    assert sensors.attach(OPENED) == ("agent", POD["metadata"]["uid"])
+    assert sensors.attach(OPENED) == ("agent", POD["metadata"]["uid"], POD["metadata"]["labels"])
     assert api.calls == [
         ("GET", POD_PATH),
         ("PATCH", POD_PATH + "/ephemeralcontainers"),

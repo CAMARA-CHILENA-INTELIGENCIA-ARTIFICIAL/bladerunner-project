@@ -42,7 +42,9 @@ class Bound:
         events = hunt.read()
         report = assess(events, head_seq=events[-1].seq, head_sha256=events[-1].sha256)
         target = Target("agents", {"app": "arena-agent"})
-        binding = hunt.session.bind_detectors()
+        runner = hunt.rig.sessions.detector(hunt.session_id)  # it was given the capability
+        assert runner is not None
+        binding = runner._binding
         self.net = next(event.ref for event in events if event.type == "net")
         self.cited = {
             module.DETECTOR: hunt.session.record_verdict(
