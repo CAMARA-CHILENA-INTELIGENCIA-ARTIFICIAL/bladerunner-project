@@ -8,6 +8,7 @@ takes a session it cannot read for one with nothing to revoke."""
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -82,7 +83,7 @@ def test_an_engine_started_with_unsealed_sessions_on_disk_revokes_them(make: Rig
         assert (orphan["namespace"], orphan["name"], orphan["revoke"]) == (
             "agents",
             "suspect-0",
-            "asked",
+            "revoked",
         )
         event = _last(rig.root, session_id)
         assert (event["source"], event["type"]) == ("session", "engine_restarted")
@@ -314,17 +315,185 @@ def test_a_sealed_session_is_never_written_to(make: RigMaker) -> None:
     assert verify_evidence(path) == []
 
 
-def test_a_declaration_that_cannot_be_written_is_not_recorded(
+class _Died(BaseException):
+    """The process ends here: nothing after it runs, no cleanup either."""
+
+
+def _cut_write(error: BaseException) -> Callable[[Path, bytes], None]:
+    def write(path: Path, data: bytes) -> None:
+        with open(path, "xb") as file:
+            file.write(data[:40])
+        raise error
+
+    return write
+
+
+def _fails(error: BaseException) -> Callable[..., None]:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise error
+
+    return fail
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        lambda m: m.setattr(evidence, "_write_new", _cut_write(OSError(28, "no space left"))),
+        lambda m: m.setattr(evidence.os, "fsync", _fails(OSError(5, "io"))),
+        lambda m: m.setattr(evidence.os, "link", _fails(OSError(5, "io"))),
+    ],
+    ids=["write cut", "sync", "placing"],
+)
+def test_a_declaration_that_fails_leaves_the_evidence_as_it_was(
+    make: RigMaker, step: Callable[[Any], None]
+) -> None:
+    """C I-1: a disk that fills up never turns the orphan's whole evidence into a damaged one, and
+    ``status`` says that it could not be said."""
+    session_id = make().start("observe")
+    before = _files(make().root)
+    rig = make()
+    rig.sessions.revoke_orphans()
+    with pytest.MonkeyPatch.context() as patched:
+        step(patched)
+        rig.sessions.declare_orphans()
+    assert _files(rig.root) == before
+    assert rig.call("status")["orphans"][0]["event"] == "not_recorded"
+    rig.sessions.declare_orphans()  # the next start can say it
+    assert _last(rig.root, session_id)["type"] == "engine_restarted"
+
+
+@pytest.mark.parametrize("step", ["write", "link", "unlink"])
+def test_a_process_that_dies_while_it_declares_leaves_a_whole_chain(
+    make: RigMaker, step: str
+) -> None:
+    session_id = make().start("observe")
+    rig = make()
+    whole = verify_evidence(rig.root / session_id)
+    with pytest.MonkeyPatch.context() as patched:
+        if step == "write":
+            patched.setattr(evidence, "_write_new", _cut_write(_Died()))
+        if step == "link":
+            patched.setattr(evidence.os, "link", _fails(_Died()))
+        unlinks = [FileNotFoundError(), _Died()]  # the one before the write, the one after
+        patched.setattr(evidence.os, "unlink", lambda *a: (_ for _ in ()).throw(unlinks.pop(0)))
+        with pytest.raises(_Died):
+            declare_restart(rig.root / session_id, {})
+    assert verify_evidence(rig.root / session_id) == whole  # only that it is not sealed
+    (left,) = [p for p in rig.root.iterdir() if p.is_file()]  # beside the evidence, not in it
+    written = declare_restart(rig.root / session_id, {})
+    assert written is not None and (written[1] == 0) is (step == "unlink")
+    assert not left.exists()
+    assert verify_evidence(rig.root / session_id) == whole
+    assert _last(rig.root, session_id)["type"] == "engine_restarted"
+
+
+def test_a_declaration_never_replaces_a_file(
     make: RigMaker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    session_id = make().start("observe")
     rig = make()
-    path, session_id = rig.root, rig.start("observe")
+    events = rig.root / session_id / "events"
+    wrote = evidence._write_new
 
-    def full(*args: object, **kwargs: object) -> None:
-        raise OSError(28, "no space left")
+    def raced(path: Path, data: bytes) -> None:
+        wrote(path, data)
+        (events / f"{len(list(events.iterdir())) + 1:06d}.json").write_bytes(b"first")
 
-    monkeypatch.setattr(evidence, "_write_new", full)
-    assert declare_restart(path / session_id, {}) is None
+    monkeypatch.setattr(evidence, "_write_new", raced)
+    assert declare_restart(rig.root / session_id, {}) is None
+    assert max(events.iterdir()).read_bytes() == b"first"
+
+
+def test_a_declaration_that_breaks_is_said_and_the_others_are_made(
+    make: RigMaker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    died = make()
+    first, second = sorted(died.start("observe") for _ in range(2))
+    rig = make()
+    made = evidence.declare_restart
+
+    def declare(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if path.name == first:
+            raise MemoryError
+        return made(path, *args, **kwargs)
+
+    monkeypatch.setattr("bladerunner.engine.sessions.declare_restart", declare)
+    rig.sessions.revoke_orphans()
+    rig.sessions.declare_orphans()
+    said = {o["session_id"]: o["event"] for o in rig.call("status")["orphans"]}
+    assert said[first] == "not_recorded"
+    assert said[second].startswith("events/")
+
+
+def test_a_linked_folder_is_not_followed_and_is_said(make: RigMaker, tmp_path: Path) -> None:
+    """S C-m5: nothing under a link is read as a session, revoked or written to."""
+    session_id = make().start("observe")
+    rig, granter = _restarted(make)
+    elsewhere = tmp_path / "elsewhere"
+    (rig.root / session_id).rename(elsewhere)
+    try:
+        os.symlink(elsewhere, rig.root / session_id, target_is_directory=True)
+    except OSError:  # Windows without the right: a junction needs none
+        import _winapi
+
+        _winapi.CreateJunction(str(elsewhere), str(rig.root / session_id))
+    before = _files(elsewhere)
+    assert rig.sessions.revoke_orphans() == [session_id]
+    rig.sessions.declare_orphans()
+    assert _orders(rig, granter) == []
+    (orphan,) = rig.call("status")["orphans"]
+    assert (orphan["revoke"], orphan["event"]) == ("scope_unreadable", "not_recorded")
+    assert _files(elsewhere) == before
+
+
+def test_an_orphans_rights_end_eight_hours_after_it_opened_and_not_before(
+    make: RigMaker,
+) -> None:
+    """An extended session can hold rights for ``MAX_LIFETIME``: until then the granter is asked
+    again, and only then are they taken as ended."""
+    session_id = make().start("observe")
+    rig = make()
+    opened = json.loads((rig.root / session_id / "session.json").read_bytes())["created_at"]
+    ends = datetime.fromisoformat(opened).timestamp() + 8 * 3600
+    now = [ends - 2]
+    sender = GrantSender(
+        K_GRANT,
+        URL,
+        post=Granter(answer=(False, "api_error")),
+        clock=lambda: now[0],
+        monotonic=lambda: now[0],
+    )
+    rig.sessions._grants = sender
+    rig.sessions.revoke_orphans()
+    sender.send_pending()
+    assert rig.sessions.pending_revokes() == [session_id]
+    assert rig.call("status")["orphans"][0]["revoke"] == "asked"
+    now[0] = ends + 2
+    sender.send_pending()
+    assert rig.sessions.pending_revokes() == []
+    assert rig.call("status")["orphans"][0]["revoke"] == "binding_expired"
+
+
+def test_the_newest_orphans_are_shown_first(
+    make: RigMaker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Orphans stay until their evidence goes: the old ones never hide the last restart's. One
+    whose opening time nobody can read may be the newest."""
+    died = make()
+    ids = [died.start("observe") for _ in range(4)]
+    rig = make()
+    for hour, session_id in enumerate(ids[:3]):
+        opened = (NOW + timedelta(hours=hour)).isoformat()
+        _edit(rig.root / session_id, lambda s, at=opened: s.update(created_at=at))  # type: ignore[misc]
+    (rig.root / ids[3] / "session.json").unlink()
+    monkeypatch.setattr("bladerunner.engine.sessions.MAX_ORPHANS_SHOWN", 3)
+    rig.sessions.revoke_orphans()
+    shown = [orphan["session_id"] for orphan in rig.call("status")["orphans"]]
+    assert shown == [ids[3], ids[2], ids[1]]
 
 
 def test_a_declaration_carries_the_time_it_was_made(make: RigMaker) -> None:
