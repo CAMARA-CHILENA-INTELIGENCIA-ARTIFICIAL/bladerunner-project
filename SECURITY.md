@@ -265,7 +265,10 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   the emergency shutdown runbook delete the contain Role and binding, never the containment; the
   runbook prints what each contain Role named before deleting it, also one that a compromised process
   asked for again while the runbook ran. A Role that came and went between two of its passes is not
-  seen: what it left shows only in the list of the containment in place.
+  seen: what it left shows only in the list of the containment in place, and only the audit log of
+  the API, which this repository does not configure, would tell it. The annotations of that Role are
+  the granter's word: the runbook shows them escaped, and `bladerunner-session-role` holds the uids
+  to their shape.
 - The form of the isolation is decided by the granter, which takes no data from the suspect
   (ADR-016 items 1 to 3). The wide form, which also covers every pod with the target's pod
   template hash so that a replacement is born isolated, needs a Deployment of one replica with no
@@ -812,7 +815,8 @@ and never decide, promote or execute.
 - CCHIA's account reads the namespace only while a session lasts, through the session's own Role
   `br-<session>-cchia` (`get` and `list`, no Secrets, ConfigMaps or logs). The admission policies
   bound that Role, not who asks for it: with CCHIA on or off, a compromised granter can give `bladerunner-cchia` those
-  reads in any huntable namespace for up to 8 h, and ask for tokens of that account.
+  reads in any huntable namespace for up to 8 h, and ask for tokens of that account, which outlive
+  an emergency shutdown until the account is deleted (the runbook says how).
 - The sealed files are not CCHIA's own: a file that is not JSON, or that the redactor does not take
   (2 MiB, its own limit: an event's is 256 KiB), is withheld, and `engine-record.json` lists every original with its
   sha256. If that is the assessment, as in a namespace with very many pods, the pass records

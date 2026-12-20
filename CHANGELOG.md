@@ -9,7 +9,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - Two test Deployments for rungs 1 and 2 (`deploy/k8s/test-agent/workloads`, TASK-016), outside what
   `up.sh` deploys: one that can be suspended, with an HPA, and one that cannot, because it has probes.
 - The emergency-shutdown runbook reads what the contain Roles name before each pass that deletes them,
-  not once: one that a compromised process asks for again while the runbook runs is named too.
+  not once: one that a compromised process asks for again while the runbook runs is named too. It
+  ends NOT complete whenever kubectl does not answer one of its questions (a failed list of the pods
+  was read as "none left"), shows what the cluster says escaped, gives only plain names to a
+  command, names the pods with a stopper, and prints what is left in the order to undo it. The
+  admission policies refuse a finalizer on a session's Role or binding, and a uid that is not one.
 - The operator's notice (TASK-016, D41): `operator_notice` in the evidence, a line of the engine's log
   and `notice` in `hunt status`, for each action of rungs 1 and 2 that is authorized and that ended,
   contained or not, a proposal that waits for a signature, a loss or a doubt of what held

@@ -29,6 +29,8 @@
 #   replicasets; cronjobs and jobs; roles and rolebindings. Never secrets, configmaps, logs or
 #   exec. No resourceNames: a list names no object. src/bladerunner/k8s/session_rbac.py
 #   (CCHIA_RULES) makes them, and tests/test_k8s_manifests.py checks that both agree.
+# No session Role carries a finalizer (it would outlive its deletion, with its right), and the uids
+# of a contain Role, which the emergency runbook prints, have the shape the granter writes.
 # The RoleBinding that refers to it is checked by bladerunner-session-rolebinding. An evaluation
 # error denies (failurePolicy Fail).
 apiVersion: admissionregistration.k8s.io/v1
@@ -169,6 +171,17 @@ spec:
       message: >-
         a cchia role holds exactly get and list on pods, workloads, jobs, roles and rolebindings,
         with no resourceName
+    - expression: >-
+        !has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0
+      message: a session role carries no finalizer
+    - expression: >-
+        variables.mode != 'contain' || (
+        'bladerunner.io/target-pod-uid' in variables.annotations &&
+        ['bladerunner.io/target-pod-uid', 'bladerunner.io/owner-replicaset-uid',
+         'bladerunner.io/owner-deployment-uid', 'bladerunner.io/hpa-uid'].all(k,
+          !(k in variables.annotations) ||
+          variables.annotations[k].matches('^[0-9a-f-]{1,64}$')))
+      message: a contain role has the uid of its target pod, and every uid has the shape of one
     - expression: >-
         !('bladerunner.io/pod-template-hash' in variables.annotations) || (
         variables.mode == 'contain' && variables.deployment != '' &&
