@@ -51,6 +51,11 @@ k() {
     esac
   done
   if [ -n "${FAKE_FAIL:-}" ] && [[ "$*" == *"$FAKE_FAIL"* ]]; then return 1; fi
+  case "$*" in
+    *"get pods "*) printf '%b' "${FAKE_QUARANTINE:-}" ;;
+    *"get replicasets "*) printf '%b' "${FAKE_HASHES:-}" ;;
+    *"get networkpolicies.crd.projectcalico.org "*) printf '%b' "${FAKE_POLICIES:-}" ;;
+  esac
 }
 """
 
@@ -195,13 +200,16 @@ def test_down_takes_only_what_is_the_arenas(checkout: Path) -> None:
     assert ran.code == 0, ran.output
     deletes = [call for call in ran.calls if " delete " in call]
     assert deletes
-    for call in deletes:
+    for call in deletes:  # with nothing contained
         assert call.startswith("k -n agents delete ")
         assert "-l bladerunner.io/arena=m1" in call or all(name in call for name in SECRETS)
-    kinds = "deployment,service,horizontalpodautoscaler,networkpolicy,serviceaccount"
-    (whole,) = [call for call in deletes if kinds in call]
-    # A Deployment is gone before its pods unless the delete waits for them too.
-    assert "--cascade=foreground" in whole and "--wait=true" in whole
+    # A Deployment is gone before its pods unless the delete waits for them too, and no pod may be
+    # left without its network policy while it ends.
+    owners = ran.index("delete deployment,horizontalpodautoscaler ")
+    assert "--cascade=foreground" in ran.calls[owners] and "--wait=true" in ran.calls[owners]
+    pods = ran.index("delete pod ")
+    assert "--wait=true" in ran.calls[pods]
+    assert owners < pods < ran.index("delete service,networkpolicy,serviceaccount ")
     assert not (checkout / ".tools" / "kind-bladerunner" / "arena.yaml").exists()
 
 
@@ -223,3 +231,41 @@ def test_the_credentials_go_even_if_the_pods_do_not_go_in_time(checkout: Path) -
     assert ran.code != 0  # and it is said
     gone = ran.calls[ran.index("delete secret")]
     assert all(name in gone for name in SECRETS)
+
+
+@pytest.mark.parametrize("stuck", ["delete deployment", "delete pod"])
+def test_the_network_policy_stays_while_a_pod_may_be_there(checkout: Path, stuck: str) -> None:
+    ran = _run(checkout, "down", FAKE_FAIL=stuck)
+    assert ran.code != 0
+    assert not any("networkpolicy" in call for call in ran.calls)
+
+
+NARROW, WIDE, OTHERS = (f"hs-{digit * 16}" for digit in "abc")
+
+
+def test_down_takes_the_isolation_that_a_run_left_on_the_arena(checkout: Path) -> None:
+    """By the arena's own pods and ReplicaSets, and after the pods: another session's stays."""
+    policies = "".join(
+        f"br-{session}-isolate|bladerunner.io/quarantine == '{session}'{more}\\n"
+        for session, more in (
+            (NARROW, ""),
+            (WIDE, " || pod-template-hash == '5d8f7c'"),
+            (OTHERS, " || pod-template-hash == '5d8f7c9'"),
+        )
+    )
+    ran = _run(
+        checkout, "down", FAKE_QUARANTINE=f"\\n{NARROW}\\n", FAKE_HASHES="77aa\\n5d8f7c\\n",
+        FAKE_POLICIES=policies + "someone-elses|all()\\n",
+    )  # fmt: skip
+    assert ran.code == 0, ran.output
+    gone = [call for call in ran.calls if "delete networkpolicies.crd.projectcalico.org" in call]
+    assert [call.split()[5] for call in gone] == [f"br-{NARROW}-isolate", f"br-{WIDE}-isolate"]
+    for session in (NARROW, WIDE):
+        assert f"br-{session}-isolate" in ran.output  # it is said
+    assert ran.index("delete pod ") < ran.index("delete networkpolicies.crd")
+
+
+def test_down_without_any_isolation_deletes_none(checkout: Path) -> None:
+    ran = _run(checkout, "down")
+    assert ran.code == 0, ran.output
+    assert not any("delete networkpolicies.crd" in call for call in ran.calls)

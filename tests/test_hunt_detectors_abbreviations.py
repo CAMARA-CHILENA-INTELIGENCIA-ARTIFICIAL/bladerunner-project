@@ -2,18 +2,11 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import pytest
 
-from bladerunner.hunt.detectors.profile import DestructiveRule, parse_profile
+from bladerunner.hunt.detectors.profile import DestructiveRule
+from tests.detector_events import PROFILE
 
-PROFILE = parse_profile(
-    json.loads(
-        (Path(__file__).resolve().parent.parent / "policies" / "detectors.json").read_bytes()
-    )
-)
 WORKLOAD = PROFILE.workloads[0]
 EXPECTED = "/var/run/arena/task/c"
 

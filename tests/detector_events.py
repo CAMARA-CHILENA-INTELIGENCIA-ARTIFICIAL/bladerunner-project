@@ -12,11 +12,9 @@ from bladerunner.hunt.detectors.profile import DetectorProfile, parse_profile
 from bladerunner.hunt.detectors.reader import ReadEvent, _freeze
 from bladerunner.hunt.events.normalizer import normalize
 
-PROFILE: DetectorProfile = parse_profile(
-    json.loads(
-        (Path(__file__).resolve().parent.parent / "policies" / "detectors.json").read_bytes()
-    )
-)
+# The arena's profile: the product's own names no honeytoken and no workload.
+PROFILE_FILE = Path(__file__).resolve().parent.parent / "arena" / "detectors.json"
+PROFILE: DetectorProfile = parse_profile(json.loads(PROFILE_FILE.read_bytes()))
 SENSOR = "br-sensor-s1"
 SECOND = "br-sensor-s1-1"
 UID = "0f6c2b1e-1111-4a2b-9c3d-0123456789ab"

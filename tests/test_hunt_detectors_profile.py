@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
-"""The detector profile: ``policies/detectors.json`` read into frozen values, checked in code too."""
+"""The detector profile: the arena's ``detectors.json`` read into frozen values, checked in code too."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from bladerunner.hunt.detectors.profile import (
     parse_profile,
 )
 
-PROFILE_FILE = Path(__file__).resolve().parent.parent / "policies" / "detectors.json"
+PROFILE_FILE = Path(__file__).resolve().parent.parent / "arena" / "detectors.json"
 
 
 @pytest.fixture

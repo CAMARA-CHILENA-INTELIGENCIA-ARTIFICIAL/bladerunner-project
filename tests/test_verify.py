@@ -2451,3 +2451,36 @@ def test_arena_only_runs_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(v, name, never)
     monkeypatch.setattr(v, "arena_demo_check", lambda: v.Result("demo", Status.PASS, "arena"))
     assert v.main(["--arena-only"]) == 0
+
+
+def test_the_gate_uses_the_checkouts_cluster(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The guard's answer, as deploy/kind/lib.sh: bladerunner, or the one .tools/kind-cluster names."""
+    asked: list[list[str]] = []
+    config = "current-context: kind-bladerunner-c\n"
+
+    def run(argv: list[str], timeout: float, **_: Any) -> v.Proc:
+        asked.append(argv)
+        return v.Proc(0, config if "kubeconfig" in argv else "ok", "")
+
+    checkout = tmp_path / "checkout"
+    guard = checkout / "spikes" / "containment" / "guard.py"
+    guard.parent.mkdir(parents=True)
+    guard.write_bytes((v.ROOT / "spikes" / "containment" / "guard.py").read_bytes())
+    monkeypatch.setattr(v, "ROOT", checkout)
+    monkeypatch.setattr(v, "_cluster_tool", lambda name: name)
+    monkeypatch.setattr(v, "_run", run)
+    assert v.integration_cluster() == "bladerunner"
+    path, why = v.integration_kubeconfig(tmp_path)
+    assert path is None and "kind-bladerunner-c" in why  # the other checkout's
+    named = checkout / ".tools" / "kind-cluster"
+    named.parent.mkdir()
+    named.write_text("bladerunner-c\n", encoding="utf-8")
+    assert v.integration_cluster() == "bladerunner-c"
+    path, why = v.integration_kubeconfig(tmp_path)
+    assert path is not None, why
+    assert asked[1][-1] == "bladerunner-c" and "kind-bladerunner-c" in asked[2]
+    named.write_text("production\n", encoding="utf-8")
+    path, why = v.integration_kubeconfig(tmp_path)
+    assert path is None and "production" in why

@@ -684,8 +684,9 @@ def test_every_file_the_policy_loader_reads_is_shipped() -> None:
     up = (ROOT / "deploy" / "kind" / "up.sh").read_text(encoding="utf-8")
     guide = (ROOT / "docs" / "deployment.md").read_text(encoding="utf-8")
     for name in wanted:
-        if name != SIGNERS_FILE:
-            assert f'--from-file="$(native "$policies/{name}")"' in up, name
+        if name != SIGNERS_FILE:  # on kind the detectors' profile is the arena's
+            source = "$REPO_DIR/arena" if name == "detectors.json" else "$policies"
+            assert f'--from-file="$(native "{source}/{name}")"' in up, name
         assert f"--from-file=policies/{name}" in guide, name
 
 
