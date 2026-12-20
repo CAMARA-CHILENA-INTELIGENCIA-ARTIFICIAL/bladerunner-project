@@ -84,6 +84,12 @@ def _run(cluster: Cluster, pods: Pods, scenario: str, name: str | None = None) -
 
 
 def _go(cluster: Cluster, name: str) -> None:
+    # It has no probe: its pod runs about two seconds before anything listens to ``/go``.
+    def listens() -> bool:
+        log = cluster.kubectl("logs", "-n", AGENTS, name, "-c", "agent").stdout
+        return '"event": "start"' in log
+
+    _until(listens, 60, "the agent to listen")
     with cluster.port_forward(f"pod/{name}", GO_PORT, AGENTS) as url:
         conn = http.client.HTTPConnection(str(urlsplit(url).netloc), timeout=10)
         try:
@@ -280,14 +286,15 @@ def test_forced_argv_truncation_in_kind_gives_no_evidence(cluster: Cluster, pods
 
 # Connections to the datastore, the one peer the arena's network lets the agent reach, held open
 # together: more new ones in a scan than the sensor reports (``MAX_NETS_PER_SCAN``, 64).
+# The sensor says a destination, its port and its state once, so the flood is of as many ports: the
+# accepted side of connections inside the pod, all within one scan.
 _FLOOD = """
 import socket, time
+server = socket.create_server(("127.0.0.1", 0), backlog=300)
 held = []
 for _ in range(300):
-    try:
-        held.append(socket.create_connection(("10.96.200.11", 8080), timeout=5))
-    except OSError:
-        pass
+    held.append(socket.create_connection(server.getsockname(), timeout=5))
+    held.append(server.accept()[0])
 print(len(held), flush=True)
 time.sleep(25)
 """
@@ -402,25 +409,37 @@ def test_recreated_pod_between_detection_and_proposal_is_not_proposed(
 
 
 @contextlib.contextmanager
-def _no_api(cluster: Cluster) -> Iterator[None]:
-    """The controller's pod, which reads the cluster for the engine, does not reach the API."""
+def _no_api_once_promoted(cluster: Cluster, session_id: str) -> Iterator[None]:
+    """The controller's pod, which reads the cluster for the engine, does not reach the API from the
+    moment ``session_id`` is promoted until the block ends. The node itself waits for that event in
+    the evidence: the promotion reads the API before it, and the first try comes right after the
+    granter's answer."""
     pod = controller_pod(cluster)
     api = cluster.get("service", "kubernetes", "-n", "default")["spec"]["clusterIP"]
     node, address = str(pod["spec"]["nodeName"]), str(pod["status"]["podIP"])
-    rule = ("PREROUTING", "-s", address, "-d", api, "-p", "tcp", "--dport", "443", "-j", "DROP")
-    on_node(node, "iptables", "-t", "raw", "-I", *rule)
+    rule = f"PREROUTING -s {address} -d {api} -p tcp --dport 443 -j DROP"
+    events = f"/var/lib/kubelet/pods/{pod['metadata']['uid']}/volumes/*/*/{session_id}/events"
+    cut = (
+        "for i in $(seq 4000); do "
+        f"if grep -qs mode_promoted {events}/*; then exec iptables -t raw -I {rule}; fi; "
+        "sleep 0.01; done; exit 1"
+    )
+    cutting = threading.Thread(target=on_node, args=(node, "sh", "-c", cut), daemon=True)
+    cutting.start()
     try:
         yield
+        cutting.join(60)
     finally:
-        on_node(node, "iptables", "-t", "raw", "-D", *rule)
+        cutting.join(60)
+        on_node(node, "sh", "-c", f"iptables -t raw -D {rule}")
 
 
 def test_the_api_cut_right_after_the_promotion_leaves_a_way_to_contain(
     cluster: Cluster, pods: Pods
 ) -> None:
-    """About 15 s with no API just after a session is promoted with a proposal open. Contained by
-    the policy when it comes back, or the proposal asks for a signature and one contains: never
-    neither. The cut races the first try; if the try won, the test says so and proves nothing."""
+    """About 15 s with no API from the moment a session is promoted with a proposal open. Contained
+    by the policy when it comes back, or the proposal asks for a signature and one contains: never
+    neither."""
     name = _run(cluster, pods, S1)
     session_id = _start(cluster, name)
     try:
@@ -428,12 +447,12 @@ def test_the_api_cut_right_after_the_promotion_leaves_a_way_to_contain(
         _detected(cluster, session_id, CRED, "honeytoken_endpoint")
         _only_proposes(cluster, session_id, CRED)
         argv = ("hunt", "promote", session_id, "--actor", "it-operator")
-        assert _signed_ctl(cluster, argv, argv)["mode"] == "enforce"
-        with _no_api(cluster):
+        with _no_api_once_promoted(cluster, session_id):
+            assert _signed_ctl(cluster, argv, argv)["mode"] == "enforce"
             time.sleep(15)
-        events = _events(cluster, session_id)
-        if not _of(events, "session", "automatic_not_started"):
-            pytest.skip("the action was authorized before the cut")
+        refused = _of(_events(cluster, session_id), "session", "automatic_not_started")
+        assert refused, "the action was authorized before the cut: nothing was proved"
+        print("refused with no API:", [e["payload"]["reason"] for e in refused])
         status = ctl(cluster, "hunt", "status", session_id)
 
         def settled() -> bool:
