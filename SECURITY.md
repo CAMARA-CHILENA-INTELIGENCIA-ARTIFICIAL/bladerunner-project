@@ -366,7 +366,8 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     labels came after the grant is pinned and not frozen: nobody was told that it would be
     (`*_gitops_not_held`, Flux may undo the pin). Where the answer of a suspension was lost, whose
     the annotation is stays in doubt for the whole session, whatever the labels or a later suspension
-    say: the release stops at `gitops_release_prior_unknown` and a person decides. Helm, Argo CD
+    say, on an object the grant declared: the release stops at `gitops_release_prior_unknown` and a
+    person decides. Helm, Argo CD
     and other controllers were not measured (`not_achievable`): their objects are not annotated and
     may undo a pin, which the repeated verification reports. The ReplicaSet is never pinned: the
     pod deletion cost is not admitted, and on a pod that is not Ready it would not protect it

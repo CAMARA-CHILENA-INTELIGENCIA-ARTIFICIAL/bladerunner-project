@@ -349,9 +349,10 @@ def _gitops(cluster: ScopedCluster, order: Order, note: Callable[[str], None]) -
     for pin, owner in (("deployment", scope.deployment), ("hpa", scope.hpa)):
         if owner is None:
             continue
-        code = pin_verbs.release_gitops(
-            cluster, pin, ours=pin in what.gitops, uncertain=pin in what.gitops_uncertain
-        )
+        # Only what the grant declared was ever annotated, so nothing is in doubt elsewhere. That is
+        # fixed by the first grant of the session: its labels now say nothing (G-I1).
+        doubt = pin in what.gitops_uncertain and pin in scope.gitops
+        code = pin_verbs.release_gitops(cluster, pin, ours=pin in what.gitops, uncertain=doubt)
         if code in codes.GITOPS_NOT_DONE or code in codes.GITOPS_LEFT:
             note(f"{pin}_{code}")
         found.append(code)
