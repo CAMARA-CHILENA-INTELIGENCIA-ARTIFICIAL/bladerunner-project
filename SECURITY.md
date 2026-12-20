@@ -366,7 +366,9 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     disagrees with it (`*_record_differs`), or none while the object is still pinned
     (`*_record_missing`), does not stop it: the evidence rules, and the note says so. A pin whose
     answer was lost has no prior value: if its object is held, with or without a record, the release
-    is partial (`*_release_prior_unknown`). A record written before the pin, with the
+    is partial (`*_release_prior_unknown`). An HPA with one direction still `Disabled` counts as
+    held, or is left so with the note `hpa_partly_disabled`; the watch after a release names the HPA
+    in `in_place` only with both directions held. A record written before the pin, with the
     object not pinned, is answered `*_pin_reverted`, never as a pin in place; one of another
     shape, longer than any pin writes or nested deep, is a code (`*_pin_unreadable`,
     `*_record_differs`), never an exception. A 404 is `*_not_applicable` only for the

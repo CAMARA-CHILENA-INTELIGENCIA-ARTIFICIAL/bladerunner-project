@@ -84,7 +84,9 @@ RELEASE_PARTIAL: Final = "release_partial"
 _PINS: Final = ("deployment", "hpa")
 _PRIOR: Final = re.compile(r"(deployment|hpa)_prior_[a-z_]{1,48}")
 _SCALE: Final = re.compile(r"(deployment)_replicas_\d+|(hpa)_bounds_\d+_\d+")
-_HELD_BEFORE: Final = frozenset({"deployment_prior_paused", "hpa_prior_up_disabled_down_disabled"})
+_HELD_BEFORE: Final = re.compile(
+    r"deployment_prior_paused|hpa_prior_\w*_disabled\w*"
+)  # in part too
 # What a pin answers when it certainly is not in place: any other answer with no prior value may be.
 _NOT_PINNED: Final = ("pin_not_applicable", "pin_reverted", "pin_refused")
 _CHANGED: Final = {"deployment": "deployment_replicas_changed", "hpa": "hpa_bounds_changed"}
@@ -306,7 +308,7 @@ class _Release:
             prior = _PRIOR.fullmatch(note)
             if prior is None or f"{prior.group(1)}_pin_present" in notes:
                 continue  # a pin that was there already never says what was before it
-            if note in _HELD_BEFORE and prior.group(1) in self._uncertain:
+            if _HELD_BEFORE.fullmatch(note) and prior.group(1) in self._uncertain:
                 continue  # held by our own pin, for all we know
             found.setdefault(prior.group(1), note)
         self._priors = found

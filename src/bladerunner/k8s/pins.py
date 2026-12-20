@@ -53,6 +53,10 @@ deleted since), it is ``*_release_prior_unknown``, not done, and a person decide
 session never pinned it: ``*_pin_absent``, with a note that it is held by someone else
 (``deployment_still_paused``, ``hpa_still_disabled``).
 
+An HPA with one direction ``Disabled`` is not free either: with no prior value it is as one held in
+both, and otherwise it is left as it is, with the note ``hpa_partly_disabled`` unless the prior value
+had that direction so.
+
 **The scale** (``spec.replicas``; the HPA's bounds) is never written. The pin answers what it read
 (``PinResult.scale``) and the release tells ``note`` what it finds, so the evidence says if someone
 changed it meanwhile.
@@ -129,6 +133,7 @@ HPA_LEFT_DISABLED: Final = "hpa_left_disabled"
 HPA_RECORD_DIFFERS: Final = "hpa_record_differs"
 HPA_RECORD_MISSING: Final = "hpa_record_missing"
 HPA_STILL_DISABLED: Final = "hpa_still_disabled"  # not by this session
+HPA_PARTLY_DISABLED: Final = "hpa_partly_disabled"  # one direction, and not by its prior value
 HPA_RELEASE_PRIOR_UNKNOWN: Final = "hpa_release_prior_unknown"
 HPA_RELEASE_UNVERIFIED: Final = "hpa_release_unverified"
 HPA_RELEASE_FAILED: Final = "hpa_release_failed"
@@ -521,6 +526,12 @@ def _hpa_pinned(found: dict[str, Any]) -> bool:
     return _policies(_dict(_dict(found.get("spec")).get("behavior"))) == _BOTH_DISABLED
 
 
+def _still_disabled(found: dict[str, Any]) -> set[str]:
+    """The directions ``Disabled``, also of an HPA that has only one of them."""
+    behavior = _dict(_dict(found.get("spec")).get("behavior"))
+    return {d for d in _DIRECTIONS if _dict(behavior.get(d)).get("selectPolicy") == DISABLED}
+
+
 def _held(spec: dict[str, Any]) -> Ops:
     """Tests of the behaviour as read, so a release that changes nothing says so exactly."""
     if "behavior" not in spec or type(spec["behavior"]) is not dict:
@@ -607,11 +618,14 @@ def release_hpa(
         record = _record(found, key)
         pinned = _hpa_pinned(found)
         _noted(note, _bounds(found))
+        disabled = _still_disabled(found)
+        if prior is None and disabled and (record is not None or uncertain):
+            return HPA_RELEASE_PRIOR_UNKNOWN
+        if not pinned and any((prior or {}).get(d) != DISABLED for d in disabled):
+            note(HPA_PARTLY_DISABLED)
         if record is None and not pinned:
             return HPA_PIN_ABSENT
         if prior is None and pinned:
-            if record is not None or uncertain:
-                return HPA_RELEASE_PRIOR_UNKNOWN
             note(HPA_STILL_DISABLED)
             return HPA_PIN_ABSENT
         if record is None:

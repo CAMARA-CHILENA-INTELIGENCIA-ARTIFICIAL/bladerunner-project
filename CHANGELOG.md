@@ -17,6 +17,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   values the granter wrote into the contain Role, and its return only to them. Kind tests K10 and K11
   (`tests/integration/test_release_kind.py`).
   After its review: a pin whose answer was lost is never taken for absent (`uncertain` in the order);
+  an HPA with one direction still held is not free (`hpa_partly_disabled`);
   a deleted record has its own code (`*_record_missing`); a change of the replicas or of the HPA's
   bounds is left and said; a close refuses a containment lost or in doubt and answers how each one
   stands; no bytes to sign are given in `verifying`; a session that closes during a release writes

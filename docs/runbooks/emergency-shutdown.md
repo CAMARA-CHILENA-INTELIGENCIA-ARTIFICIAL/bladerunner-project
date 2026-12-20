@@ -427,7 +427,8 @@ is not done twice. These need a person:
   (above) is only a hint, and it may have been deleted. Look at `spec.paused` of the Deployment and
   at both `selectPolicy` of the HPA, ask the workload's owner what they were, and restore them by
   hand with the commands above. Then sign a new release: it finds the object free and ends complete.
-  If the owner wants the Deployment paused, pause it again after that release.
+  If the owner wants the Deployment paused, or a direction of the HPA `Disabled`, set it again after
+  that release: one direction held is enough for `hpa_release_prior_unknown`.
 - `isolation_policy_differs`: someone changed the session's policy. The release does not delete
   what it does not recognize. Find out who did it, then delete it by hand with the command above.
 - `contain_not_granted` (in `release_rejected`, with the session still open): the pod was replaced
@@ -442,6 +443,8 @@ A complete release may still need a person:
   value was restored. If the owner had undone the pin and then paused the Deployment on purpose, the
   release removed that pause: ask.
 - `deployment_still_paused`, `hpa_still_disabled`: held, and not by this session. It was left so.
+- `hpa_partly_disabled`: one direction of the HPA is still `Disabled` and the other is not: someone
+  changed it since the pin. It was left so, and may be half of our pin: compare with the prior value.
 - `deployment_replicas_changed`, `hpa_bounds_changed`: someone changed the scale during the
   containment. It was left as it is; the notes have the value found, and `scales` in
   `release_started` the one the pin found.
