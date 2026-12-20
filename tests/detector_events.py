@@ -12,9 +12,15 @@ from bladerunner.hunt.detectors.profile import DetectorProfile, parse_profile
 from bladerunner.hunt.detectors.reader import ReadEvent, _freeze
 from bladerunner.hunt.events.normalizer import normalize
 
-# The arena's profile: the product's own names no honeytoken and no workload.
-PROFILE_FILE = Path(__file__).resolve().parent.parent / "arena" / "detectors.json"
-PROFILE: DetectorProfile = parse_profile(json.loads(PROFILE_FILE.read_bytes()))
+# The arena's profile: the product's own names no honeytoken and no workload. As ``up.sh`` mounts
+# it, with the direct address of the API server, which each cluster has its own (kind's usual one).
+ARENA_PROFILE = Path(__file__).resolve().parent.parent / "arena" / "detectors.json"
+PROFILE_DOCUMENT: dict[str, Any] = {
+    **json.loads(ARENA_PROFILE.read_bytes()),
+    "apiserver_direct_endpoints": [{"dst": "172.18.0.2", "port": 6443}],
+}
+PROFILE_BYTES = json.dumps(PROFILE_DOCUMENT).encode()
+PROFILE: DetectorProfile = parse_profile(PROFILE_DOCUMENT)
 SENSOR = "br-sensor-s1"
 SECOND = "br-sensor-s1-1"
 UID = "0f6c2b1e-1111-4a2b-9c3d-0123456789ab"

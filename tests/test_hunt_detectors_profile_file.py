@@ -283,7 +283,7 @@ def test_the_products_profile_is_valid_and_has_no_honeytoken_and_no_workload(
     product = parse_profile(document)
     assert (product.honeytokens, product.workloads) == ((), ())
     # Each cluster has its own: a fixed one would be another cluster's.
-    assert product.apiserver_endpoints == ()
+    assert product.apiserver_endpoints == () and product.apiserver_direct_endpoints is None
     assert "10.96.0.1" not in PRODUCT.read_text("utf-8")
     assert [rule.id for rule in product.destructive_rules] == ["kubectl-delete"]
 
@@ -315,7 +315,8 @@ def test_the_arenas_profile_is_the_products_and_its_own_entries() -> None:
 def test_only_kind_mounts_the_arenas_profile() -> None:
     root = POLICIES.parent
     up = (root / "deploy" / "kind" / "up.sh").read_text("utf-8")
-    assert '--from-file="$(native "$REPO_DIR/arena/detectors.json")"' in up
+    assert '"$(native "$REPO_DIR/arena/detectors.json")" > "$work/detectors.json"' in up
+    assert '--from-file="$(native "$work/detectors.json")"' in up
     assert "$policies/detectors.json" not in up
     for folder in ("deploy/k8s", "docs"):
         for path in (root / folder).rglob("*"):

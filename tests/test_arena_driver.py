@@ -25,6 +25,7 @@ from bladerunner.approval.canonical import canonical
 from bladerunner.arena.metrics import CLOCK_TOLERANCE, Discarded, Finding, Run, load_scenarios
 from bladerunner.hunt.evidence import verify_evidence
 from tests.arena_bench import DRIVER, ROOT, FakeCluster
+from tests.detector_events import ARENA_PROFILE
 from tests.test_arena_metrics import ENVIRONMENT, HELD, S1, S2, _timing, did, example, made
 from tests.test_engine_operator_release import HALF, Releaser
 
@@ -246,6 +247,15 @@ def test_only_our_own_stopper_excuses_a_lack_of_evidence(make: Make, drive: Driv
         DRIVER._judge(found, SCENARIOS[S2], script["expected"])
         assert found.problems == problems
         assert ("(our own stopper)" in DRIVER.report(found, SCENARIOS[S2])) is bool(said.cause)
+
+
+def test_the_profile_that_judges_is_the_one_the_cluster_mounts(make: Make, drive: Drive) -> None:
+    cluster = make()
+    cluster.profile = ARENA_PROFILE.read_bytes()  # up.sh did not say where the API server is
+    found = drive(cluster, "benign")
+    assert found.attempt == Discarded("benign", 1, "arena_not_ready")
+    assert any("detectors.json" in problem for problem in found.problems)
+    assert cluster.ctl_calls() == []
 
 
 def test_a_signature_nobody_accepts_promotes_nothing(make: Make, drive: Drive) -> None:

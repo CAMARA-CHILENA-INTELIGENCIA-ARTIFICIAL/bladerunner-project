@@ -33,7 +33,7 @@ from bladerunner.policy.engine import CancelSender, NoContainmentChecker, Policy
 from bladerunner.policy.grants import GrantSender
 from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.models import Proposal, Verdict
-from tests.detector_events import PROFILE_FILE
+from tests.detector_events import PROFILE_BYTES
 from tests.hunt_fakes import accept_promotion
 from tests.test_engine_sessions import controller_event
 from tests.test_policy_engine import REPO_POLICIES, MemoryNonces, signed_policy
@@ -241,7 +241,7 @@ def _kind_policy(tmp_path: Path, keys: Mapping[str, Path]) -> Policy:
         signed_policy(tmp_path, keys)
     else:
         shutil.copytree(REPO_POLICIES, folder, dirs_exist_ok=True)
-    shutil.copyfile(PROFILE_FILE, folder / "detectors.json")
+    (folder / "detectors.json").write_bytes(PROFILE_BYTES)
     return load_policy(folder)
 
 

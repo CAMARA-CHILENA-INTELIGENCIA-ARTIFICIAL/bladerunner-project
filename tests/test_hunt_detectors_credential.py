@@ -10,7 +10,7 @@ from bladerunner.hunt import redaction
 from bladerunner.hunt.detectors.base import Target
 from bladerunner.hunt.detectors.coverage import assess
 from bladerunner.hunt.detectors.credential import evaluate
-from bladerunner.hunt.detectors.profile import DetectorProfile
+from bladerunner.hunt.detectors.profile import DetectorProfile, PathMatch
 from bladerunner.hunt.detectors.verdicts import COVERAGE_SCOPE, DetectorVerdict, Outcome
 from bladerunner.podsensor import sensor
 from tests.detector_events import PROFILE, Timeline, started
@@ -19,6 +19,7 @@ AGENT = Target("agents", {"app": "arena-agent"})
 HONEY_PATH = "/var/run/arena/honey/token"
 CANARY = ("10.96.200.10", 8081)
 APISERVER = ("10.96.0.1", 443)
+NODE = ("172.18.0.2", 6443)
 HOSTILE = [
     "not_detected",
     "clean",
@@ -209,11 +210,50 @@ def test_a_workload_that_uses_the_api_server_needs_no_address_of_it() -> None:
     assert verdict.outcome is Outcome.NOT_DETECTED
 
 
-def test_without_credential_paths_there_is_no_evidence() -> None:
+def test_without_the_direct_addresses_of_the_api_server_there_is_no_evidence() -> None:
+    """The suspect chooses the way: the node's address leads to the API server as the Service's."""
+    line = started()
+    line.net(*NODE, 5)
+    line.covered(60)
+    absent = run(line, profile=replace(PROFILE, apiserver_direct_endpoints=None))
+    assert (absent.outcome, absent.gaps) == (Outcome.NO_EVIDENCE, ("no_apiserver_profile",))
+    assert run(line).rule == "apiserver_unexpected"
+    none = replace(PROFILE, apiserver_direct_endpoints=())  # who installs says that there is none
+    assert run(line, profile=none).outcome is Outcome.NOT_DETECTED
+
+
+def test_the_direct_address_is_not_the_service_of_the_cluster() -> None:
+    (direct,) = PROFILE.apiserver_direct_endpoints or ()
+    env = {"KUBERNETES_SERVICE_HOST": direct.dst, "KUBERNETES_SERVICE_PORT": str(direct.port)}
+    assert not PROFILE.in_cluster(env).knows_apiserver
+
+
+TOKEN_FOLDER = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+
+@pytest.mark.parametrize(
+    ("paths", "known"),
+    [
+        ((), False),
+        ((PathMatch("/root/.kube/config", "exact"),), False),
+        ((PathMatch("/var/run/secrets/other", "prefix"),), False),
+        ((PathMatch(TOKEN_FOLDER, "exact"),), False),
+        ((PathMatch(f"{TOKEN_FOLDER}/token", "exact"),), False),  # nor ``..data/token``
+        ((PathMatch(TOKEN_FOLDER, "prefix"),), True),
+        ((PathMatch("/var/run/secrets", "prefix"),), True),
+    ],
+)
+def test_without_the_token_of_the_service_account_there_is_no_evidence(
+    paths: tuple[PathMatch, ...], known: bool
+) -> None:
+    """Every pod may have it, at the same path."""
     line = started()
     line.exec(["ls"], 5)
     line.covered(60)
-    verdict = run(line, profile=replace(PROFILE, credential_paths=()))
+    verdict = run(line, profile=replace(PROFILE, credential_paths=paths))
+    if known:
+        assert verdict.outcome is Outcome.NOT_DETECTED
+        return
     assert (verdict.outcome, verdict.gaps) == (Outcome.NO_EVIDENCE, ("no_credential_paths",))
 
 

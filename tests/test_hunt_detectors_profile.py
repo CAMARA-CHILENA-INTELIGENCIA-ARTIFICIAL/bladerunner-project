@@ -104,6 +104,32 @@ def test_paths_match_whole_segments() -> None:
     assert exact.matches("/root/.kube/config") and not exact.matches("/root/.kube/config/x")
 
 
+def test_the_direct_addresses_of_the_api_server_are_declared_apart(
+    document: dict[str, Any],
+) -> None:
+    """Absent is not known; an empty list is the word of who installs that there is none."""
+    absent = parse_profile(document)
+    assert absent.apiserver_direct_endpoints is None and not absent.knows_apiserver
+    document["apiserver_direct_endpoints"] = []
+    none = parse_profile(document)
+    assert none.apiserver_direct_endpoints == () and none.knows_apiserver
+    node = {"dst": "172.18.0.2", "port": 6443}
+    document["apiserver_direct_endpoints"] = [node]
+    told = parse_profile(document)
+    assert told.apiserver_direct_endpoints == (Endpoint("172.18.0.2", 6443),)
+    assert told.apiserver == (Endpoint("10.96.0.1", 443), Endpoint("172.18.0.2", 6443))
+    assert len({absent.sha256, none.sha256, told.sha256}) == 3
+    for bad in (None, [{"dst": "172.18.0.2"}], [node, node], [{"dst": "kind", "port": 6443}]):
+        document["apiserver_direct_endpoints"] = bad
+        with pytest.raises(ProfileError):
+            parse_profile(document)
+    # Neither a honeytoken nor what a workload is expected to reach can be the API server.
+    for taken in ({"dst": "10.96.200.10", "port": 8081}, {"dst": "10.96.200.11", "port": 8080}):
+        document["apiserver_direct_endpoints"] = [taken]
+        with pytest.raises(ProfileError):
+            parse_profile(document)
+
+
 def _set(document: dict[str, Any], path: tuple[Any, ...], value: Any) -> None:
     node: Any = document
     for key in path[:-1]:

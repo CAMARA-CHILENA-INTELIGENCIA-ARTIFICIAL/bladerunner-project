@@ -29,7 +29,7 @@ from bladerunner.engine.engine_process import build_engine
 from bladerunner.hunt.evidence import timeline
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.policy.loader import load_policy
-from tests.detector_events import PROFILE_FILE
+from tests.detector_events import PROFILE_BYTES, PROFILE_DOCUMENT
 from tests.test_controller_processes import POLICIES, _engine_settings, _fields, _keys, _write
 from tests.test_events_schema_cchia import CCHIA_SCHEMAS
 
@@ -302,7 +302,7 @@ def test_the_engine_compares_the_declared_api_server_with_its_clusters(
     """The kubelet gives every container the address of the ``kubernetes`` Service."""
     folder = tmp_path / "policy"
     shutil.copytree(POLICIES, folder)
-    shutil.copyfile(PROFILE_FILE, folder / "detectors.json")
+    (folder / "detectors.json").write_bytes(PROFILE_BYTES)
     env = {"KUBERNETES_SERVICE_HOST": host, "KUBERNETES_SERVICE_PORT": "443"}
     runtime = build_engine(
         _engine_settings(tmp_path, policy_dir=str(folder)), load_key=_keys, env=env
@@ -312,14 +312,19 @@ def test_the_engine_compares_the_declared_api_server_with_its_clusters(
     assert runtime.sessions.policy.sha256 == load_policy(folder).sha256
 
 
-def test_the_engine_says_that_no_api_server_is_declared(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("missing", ["apiserver_endpoints", "apiserver_direct_endpoints"])
+def test_the_engine_says_that_an_address_of_the_api_server_is_not_declared(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, missing: str
 ) -> None:
     folder = tmp_path / "policy"
     shutil.copytree(POLICIES, folder)
-    document = json.loads(PROFILE_FILE.read_bytes())
-    document["apiserver_endpoints"] = []
+    document = dict(PROFILE_DOCUMENT)
+    if missing == "apiserver_endpoints":
+        document[missing] = []
+    else:
+        del document[missing]
     (folder / "detectors.json").write_bytes(json.dumps(document).encode())
     runtime = build_engine(_engine_settings(tmp_path, policy_dir=str(folder)), load_key=_keys)
     assert not runtime.sessions.policy.detectors.knows_apiserver
-    assert "apiserver_endpoints" in caplog.text
+    other = {"apiserver_endpoints", "apiserver_direct_endpoints"} - {missing}
+    assert missing in caplog.text and not any(name in caplog.text for name in other)

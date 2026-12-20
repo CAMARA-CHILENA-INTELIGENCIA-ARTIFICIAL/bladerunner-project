@@ -37,6 +37,7 @@ from bladerunner.policy.checker import (
     ContainmentCheck,
 )
 from bladerunner.policy.models import Proposal
+from tests.detector_events import PROFILE_BYTES
 from tests.operator_rig import FakeContainmentChecker, OperatorRig
 from tests.test_engine_operator_release import Releaser
 from tests.test_engine_sessions import FINGERPRINT
@@ -140,6 +141,7 @@ class FakeCluster:
         self.listens = 0.0  # when the agent takes /go: its pod is ready before that
         self._next = 0.0
         self._number = 0
+        self.profile = PROFILE_BYTES  # what the cluster mounts
 
     # --- the driver's clock ---
 
@@ -282,6 +284,9 @@ class FakeCluster:
                 return 0, b'{"event": "start", "pid": 1}\n' if up else b"", ""
             (name,) = [name for name in self.logs if f"pod/{name}-6c5d-abcde" in args]
             return 0, "\n".join(self.logs[name]).encode(), ""
+        if "bladerunner-policy" in args:
+            data = {"detectors.json": self.profile.decode()}
+            return 0, json.dumps({"data": data}).encode(), ""
         if "bladerunner-controller" in args:
             names = ["controller", "engine", *(["cchia"] if self.cchia else [])]
             return 0, " ".join(names).encode(), ""
