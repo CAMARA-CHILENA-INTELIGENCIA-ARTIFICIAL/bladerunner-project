@@ -14,7 +14,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   is the session's. `bladerunner-actuator-writes` admits that key and value with a pin only, and
   its removal. `gitops_reverify_s` (120) in `policies/policy.json`, a new required field, is when
   the evidence says whether those pins held. Helm, Argo CD and others: `not_achievable`, a person's
-  step. Kind tests `tests/integration/test_gitops_kind.py`, without Flux.
+  step. An annotation that may be the session's, because the answer of a suspension was lost, stops
+  the release (`gitops_release_prior_unknown`) whatever the labels or a later suspension say. Kind
+  tests `tests/integration/test_gitops_kind.py`, without Flux.
 - An action that hangs cannot keep a session open (K16, `tests/integration/test_hung_action_kind.py`).
 - Before hostile agents run (TASK-026, D25 and D26). The controller refuses a pod that runs with uid,
   gid or group 61000, as the kubelet reports it (`target_runs_as_sensor_uid`), or whose identity is not

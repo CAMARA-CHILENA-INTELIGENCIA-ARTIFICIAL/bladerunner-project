@@ -229,8 +229,16 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   no deletion reach it, and its Kustomization still reports Ready. `contain_grant` says it before
   any action (`gitops_object_held`; `no_sign_of_flux` means only that the labels are not there), and
   `gitops_reverify_s` of `policies/policy.json` (120 s; set it above Flux's interval) after a pin the
-  evidence says whether the pins held (`gitops` in `containment_rechecked`). The release removes the
-  annotation first, unless it was there before, and does not wait for Flux: Bladerunner may stay
+  evidence says once whether the pins held (`gitops` in `containment_rechecked`: `held`, `not_held`, or
+  `unverified` for a pin that could not be read then). A session that closes, or whose release reached
+  the annotation, before that says nothing of it. Only what `contain_grant` declared is annotated: an
+  object whose labels came later is pinned with `*_gitops_not_held`, and Flux may undo that pin.
+  The release removes the
+  annotation first, unless it was there before, and says of each object where somebody had changed or
+  removed it (`*_gitops_changed`, left as it is; `*_gitops_absent`). An owner who sets the same
+  `disabled` on an object during the containment loses it with the release, if ours was removed
+  meanwhile: the value does not say whose it is, so set it again afterwards. The release does not wait
+  for Flux: Bladerunner may stay
   the owner of a field it restored (`gitops_fields_may_stay_owned`), and removing that field from
   Git then has no effect. An object dropped from Git meanwhile stays with nothing managing it.
   For Helm, Argo CD or another controller nothing is set: pause it yourself before the suspension.

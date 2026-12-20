@@ -900,7 +900,7 @@ decision outside `enforce`, a second line behind `evaluate`.
    `suspend`, rung 1 (D10, ADR-016 item 5): the pins of the Deployment and the HPA with their
    prior values as notes (`scale_not_pinned`, never rung 1, for an HPA it could not pin; on an
    object of Flux's, `*_gitops_held`, or `*_gitops_already_held` or `*_gitops_not_held` for an
-   annotation that was there), the
+   annotation that was there, the latter also for labels the grant had not declared), the
    same isolation, its read back
    (`ScopedCluster.isolation_held` and the pod's label), and only then the stopper
    (`k8s/suspend.py`), with the stopper image and the nodes' `ptrace_scope` from its config. It
@@ -917,7 +917,8 @@ decision outside `enforce`, a second line behind `evaluate`.
    `k8s/release.py`): a signed `release_containment` becomes an order of its own, with the prior
    values of the session's first pins, whose steps run in order (resume, policy, label, gitops,
    pins) and stop at the first whose effect is not seen. `gitops` removes Flux's annotation where
-   the evidence says it is the session's. Complete, it takes the verified rung to 0 and
+   the evidence says it is the session's, and stops where a lost answer leaves that in doubt
+   (`gitops_uncertain` of the order). Complete, it takes the verified rung to 0 and
    disarms the watch; partial, it keeps what is in place in sight. `verify` records the rung reached: rung 1
    only for `suspended_and_isolated` and a check that held, rung 2 (the isolation) for any other
    answer that held, with `suspension` and `suspension_reason`, and rung 1 failed when the check

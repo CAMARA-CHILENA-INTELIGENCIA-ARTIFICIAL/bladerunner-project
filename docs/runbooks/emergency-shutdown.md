@@ -379,8 +379,10 @@ records them if the evidence was copied):
   for `horizontalpodautoscalers.autoscaling "$HPA"`
 - The Flux annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled` on the Deployment and the
   HPA, if the actuator set it: the `action_finished` of a `suspend` then has `deployment_gitops_held`
-  or `hpa_gitops_held`. With `*_gitops_already_held` it was the owner's: leave it. If neither says
-  (the answer was lost, `gitops_release_prior_unknown`), ask the object's owner. Remove it before
+  or `hpa_gitops_held`. With `*_gitops_already_held` it was the owner's: leave it, unless an earlier
+  suspension of the same session has no answer (`partial_remote_unanswered`): it may then be ours,
+  found by the second. Wherever it is in doubt the release says so (`gitops_release_prior_unknown`,
+  below). Remove it before
   the pins above, or Flux keeps the object frozen, with no new image and no deletion, while its
   Kustomization reports Ready:
   `kubectl -n "$NS" annotate deployment "$DEPLOY" kustomize.toolkit.fluxcd.io/reconcile-` and the
@@ -437,6 +439,12 @@ is not done twice. These need a person:
   hand with the commands above. Then sign a new release: it finds the object free and ends complete.
   If the owner wants the Deployment paused, or a direction of the HPA `Disabled`, set it again after
   that release: one direction held is enough for `hpa_release_prior_unknown`.
+- `gitops_release_prior_unknown`: the object has `kustomize.toolkit.fluxcd.io/reconcile: disabled`,
+  and the answer that would say whose it is was lost. No release ends while it is there, not even with
+  the pins free, and the pins wait for it. Ask the workload's owner. If it is not theirs, remove it
+  with the command above and sign a new release. If it is theirs, remove it all the same, sign the
+  release, and set it again once it is complete; Flux reconciles the object meanwhile, so agree on
+  the moment with the owner.
 - `isolation_policy_differs`: someone changed the session's policy. The release does not delete
   what it does not recognize. Find out who did it, then delete it by hand with the command above.
 - `contain_not_granted` (in `release_rejected`, with the session still open): the pod was replaced
