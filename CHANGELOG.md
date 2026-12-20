@@ -28,11 +28,12 @@ Versioning: [Semantic Versioning](https://semver.org/).
   a pod made again with a normal container of that name is `target_gone`, and no line of it is recorded.
   A target that is restarting when an extended session changes its sensor is waited for (DEGRADED
   `extension_sensor_delayed`) before the loss is declared. One that ends its process when it sees the
-  sensor no longer looks like a hunt that attached nothing: at the open the answer and the evidence are
-  `sensor_left_attached`, and at the hand-over the sensor already in the pod is confirmed and used,
-  with no second patch.
+  sensor does not stop the hunt where the kubelet goes on saying who ran (v1.37). A sensor that was attached
+  and not confirmed no longer looks like a hunt that attached nothing: at the open the answer and the
+  evidence are `sensor_left_attached`, and at the hand-over the sensor already in the pod is confirmed
+  and used, with no second patch, and only if it is the container that was sent.
 - A suspect cannot take the heartbeats from its hunt. Only those at the sensor's rhythm are charged to
-  their reserve (16 MB in all with the inventories'), one that was dropped leaves the suspension
+  their reserve (18 MB in all with the inventories'), one that was dropped leaves the suspension
   `unverified` until the next, and the controller sheds the `exec` and `net` lines of a flood over the
   session's rate (DEGRADED `events_shed`), so that they do not come late.
 - The kind tests that end the engine are a group of their own (`engine_death`) and a row of the gate,

@@ -122,6 +122,14 @@ _IMAGE: Final = re.compile(
 )
 
 
+# What the API adds to a container that does not say them.
+_API_DEFAULTS: Final[Mapping[str, Any]] = {
+    "resources": {},
+    "terminationMessagePath": "/dev/termination-log",
+    "terminationMessagePolicy": "File",
+}
+
+
 class AttachRefused(Exception):
     """The sensor is not attached to this pod; ``code`` says why."""
 
@@ -133,7 +141,7 @@ class AttachRefused(Exception):
 class SensorLeft(AttachRefused):
     """Refused after the patch: the sensor is in the pod (``sensor_left_attached``), or may be
     (``attach_unconfirmed``). ``why`` is what was not confirmed, ``attached`` what the patch names,
-    ``before`` the images it was built from, and ``later`` whether ``confirm`` can still do it."""
+    ``before`` the images it was built from, ``sent`` its container, and ``later`` whether ``confirm`` can still do it."""
 
     def __init__(
         self,
@@ -141,10 +149,12 @@ class SensorLeft(AttachRefused):
         why: str,
         attached: Attached,
         before: list[tuple[object, object]],
+        sent: Mapping[str, Any],
         later: bool,
     ) -> None:
         super().__init__(code)
-        self.why, self.attached, self.before, self.later = why, attached, before, later
+        self.why, self.attached, self.before = why, attached, before
+        self.sent, self.later = sent, later
 
 
 def pod_path(namespace: str, pod: str) -> str:
@@ -426,6 +436,9 @@ def attach(
         generation=generation,
     )
     attached, before = Attached(target, str(ops[0]["value"])), _images(found)
+    sent = sensor_container(
+        session_id=session_id, image=image, target_container=target, generation=generation
+    )
     _restricted(client, namespace)
     deadline = clock() + wait_s
     while True:
@@ -443,18 +456,17 @@ def attach(
             raise AttachRefused(REFUSED_NOT_FOUND) from None
         except KubeError:
             # The answer may be lost and the patch applied: what does the pod say?
-            name = sensor_name(session_id, generation)
             try:
-                applied = _was_applied(client, namespace, pod, name, attached.pod_uid)
+                applied = _was_applied(client, namespace, pod, sent, attached.pod_uid)
             except KubeError:
                 code = REFUSED_UNCONFIRMED
-                raise SensorLeft(code, code, attached, before, True) from None
+                raise SensorLeft(code, code, attached, before, sent, True) from None
             if not applied:
                 raise AttachRefused(REFUSED_FAILED) from None
         break
     while True:
         try:
-            _confirm_identity(client, namespace, pod, attached, before)
+            _confirm_identity(client, namespace, pod, attached, before, sent)
             return attached
         except SensorLeft as left_there:
             left = deadline - clock()
@@ -468,16 +480,12 @@ def confirm(
     namespace: str,
     pod: str,
     left: SensorLeft,
-    *,
-    session_id: str,
-    generation: int = 0,
 ) -> Attached:
-    """Look once more at the pod that ``left`` (this session's, this generation's) was left in, and
-    patch nothing. ``SensorLeft`` again while it is not confirmed; ``attach_failed`` if the pod does
-    not hold the sensor."""
-    name = sensor_name(session_id, generation)
+    """Look once more at the pod that ``left``'s sensor was left in, and patch nothing.
+    ``SensorLeft`` again while it is not confirmed; ``attach_failed`` if the pod does not hold the
+    container that was sent."""
     _confirm_identity(
-        client, namespace, pod, left.attached, left.before, name=name, unread=left.code
+        client, namespace, pod, left.attached, left.before, left.sent, unread=left.code, held=True
     )
     return left.attached
 
@@ -496,37 +504,40 @@ def _confirm_identity(
     pod: str,
     attached: Attached,
     before: list[tuple[object, object]],
+    sent: Mapping[str, Any],
     *,
-    name: str | None = None,
     unread: str = REFUSED_LEFT,
+    held: bool = False,
 ) -> None:
     """Look, once the patch was sent, at who runs in the pod it was built from (``before``, its
-    images); see the module. With ``name``, the pod must also hold that sensor. ``unread`` is the
+    images); see the module. With ``held``, the pod must also hold ``sent``. ``unread`` is the
     code when the pod cannot be read: what was known of the patch before."""
     try:
         now = client.get(pod_path(namespace, pod))
     except NotFound:
         raise AttachRefused(REFUSED_NOT_FOUND) from None
     except KubeError:
-        raise SensorLeft(unread, REFUSED_UNCONFIRMED, attached, before, True) from None
+        raise SensorLeft(unread, REFUSED_UNCONFIRMED, attached, before, sent, True) from None
     if pod_uid(now) != attached.pod_uid:
         raise AttachRefused(REFUSED_NOT_FOUND)
-    if name is not None and not _holds(now, name):
+    if held and not _holds_sent(now, sent):
         raise AttachRefused(REFUSED_FAILED)  # a patch whose answer was lost was never applied
     if _images(now) != before:
-        raise SensorLeft(REFUSED_LEFT, REFUSED_IDENTITY_UNKNOWN, attached, before, False)
+        raise SensorLeft(REFUSED_LEFT, REFUSED_IDENTITY_UNKNOWN, attached, before, sent, False)
     spec = now.get("spec")
     try:
         _check_runtime_identity(now, spec if isinstance(spec, Mapping) else {})
     except AttachRefused as refused:
         later = refused.code == REFUSED_IDENTITY_UNKNOWN
-        raise SensorLeft(REFUSED_LEFT, refused.code, attached, before, later) from None
+        raise SensorLeft(REFUSED_LEFT, refused.code, attached, before, sent, later) from None
 
 
-def _was_applied(client: _PodApi, namespace: str, pod: str, name: str, uid: str) -> bool:
-    """Whether the pod is still ``uid`` and holds the sensor ``name``."""
+def _was_applied(
+    client: _PodApi, namespace: str, pod: str, sent: Mapping[str, Any], uid: str
+) -> bool:
+    """Whether the pod is still ``uid`` and holds the container that was ``sent``."""
     found = client.get(pod_path(namespace, pod))
-    return pod_uid(found) == uid and _holds(found, name)
+    return pod_uid(found) == uid and _holds_sent(found, sent)
 
 
 def pod_uid(pod: Mapping[str, Any]) -> str | None:
@@ -540,6 +551,15 @@ def _holds(pod: Mapping[str, Any], name: str) -> bool:
     spec = pod.get("spec")
     earlier = _containers(spec, "ephemeralContainers") if isinstance(spec, Mapping) else []
     return any(c.get("name") == name for c in earlier)
+
+
+def _holds_sent(pod: Mapping[str, Any], sent: Mapping[str, Any]) -> bool:
+    """Whether the pod holds the ephemeral container that was ``sent``, with nothing in it but what
+    the API adds: another one with its name is somebody else's (security review C-m4). An ephemeral
+    container never changes, so what is seen once is so for the pod's life."""
+    spec = pod.get("spec")
+    every = _containers(spec, "ephemeralContainers") if isinstance(spec, Mapping) else []
+    return any({**_API_DEFAULTS, **c} == {**_API_DEFAULTS, **sent} for c in every)
 
 
 def holds_sensor(

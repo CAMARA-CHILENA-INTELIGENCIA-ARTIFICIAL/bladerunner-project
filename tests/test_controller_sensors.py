@@ -583,10 +583,11 @@ class Exits(Patches):
 def _placed(name: str, pod: Any, state: Any) -> dict[str, Any]:
     """``pod`` with the sensor ``name`` running beside a target in the state of ``state``."""
     earlier = pod["spec"].get("ephemeralContainers", [])
+    sent = ephemeral.sensor_container(session_id=SID, image=IMAGE, target_container="agent")
     statuses = pod["status"].get("ephemeralContainerStatuses", [])
     return {
         **pod,
-        "spec": {**pod["spec"], "ephemeralContainers": [*earlier, {"name": name, "image": IMAGE}]},
+        "spec": {**pod["spec"], "ephemeralContainers": [*earlier, {**sent, "name": name}]},
         "status": {
             "containerStatuses": state["status"]["containerStatuses"],
             "ephemeralContainerStatuses": [*statuses, {"name": name, "state": {"running": {}}}],
@@ -673,7 +674,9 @@ def test_a_next_sensor_whose_patch_was_never_confirmed_says_so(
     attached = ephemeral.Attached("agent", POD["metadata"]["uid"])
 
     def lost(*args: Any, **kwargs: Any) -> Any:
-        raise ephemeral.SensorLeft("attach_unconfirmed", "attach_unconfirmed", attached, [], True)
+        raise ephemeral.SensorLeft(
+            "attach_unconfirmed", "attach_unconfirmed", attached, [], {}, True
+        )
 
     monkeypatch.setattr(ephemeral, "attach", lost)
     monkeypatch.setattr(ephemeral, "confirm", lost)
