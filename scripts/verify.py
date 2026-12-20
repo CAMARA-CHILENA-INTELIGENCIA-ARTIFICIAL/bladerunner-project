@@ -1128,7 +1128,13 @@ def judge_arena_demo(proc: Proc, folder: Path) -> Result:
 
 def _arena_problem(archive: Path, sha_file: Path, scenario_id: str) -> str:
     """Why this sealed session is not what its scenario says ("" if it is)."""
-    from bladerunner.arena.metrics import AS_EXPECTED, containments, load_scenarios, measure_run
+    from bladerunner.arena.metrics import (
+        AS_EXPECTED,
+        containments,
+        is_expected,
+        load_scenarios,
+        measure_run,
+    )
     from bladerunner.arena.sealed import sealed_verdicts
     from bladerunner.cli import EvidenceArchiveError, unpack_evidence
     from bladerunner.hunt.detectors.base import Target
@@ -1161,9 +1167,8 @@ def _arena_problem(archive: Path, sha_file: Path, scenario_id: str) -> str:
     if run.findings is None:
         return f"detectors: {run.no_findings}"
     for detector, said in run.findings.items():
-        wanted = scenario.verdicts[detector]
         # A negative must be proven: no evidence, or a part of the run, is not a clean one.
-        if said != (wanted,):
+        if not is_expected(run, scenario, detector):
             return f"{detector}: {', '.join(one.outcome for one in said)}"
     order = iter(steps)
     missing = [step for step in _ARENA_ORDER if scenario.asked is not None and step not in order]

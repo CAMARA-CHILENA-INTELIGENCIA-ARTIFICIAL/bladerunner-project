@@ -65,12 +65,14 @@ from bladerunner.arena.metrics import (
     AS_EXPECTED,
     CLOCK_TOLERANCE,
     MIN_RUNS,
+    OWN_STOPPER,
     Baseline,
     BaselineError,
     Discarded,
     Run,
     Scenario,
     containments,
+    is_expected,
     load_scenarios,
     measure_run,
     parse_baseline,
@@ -891,7 +893,8 @@ def _is_ready(pod: Mapping[str, Any], run_id: str) -> bool:
 
 
 def _judge(found: Attempt, scenario: Scenario, expected: Mapping[str, Any]) -> None:
-    """Add to ``problems`` everything the scenario does not say. ``no_evidence`` is one."""
+    """Add to ``problems`` everything the scenario does not say. ``no_evidence`` is one, unless
+    all of it is our own stopper's and the scenario says so (``is_expected``)."""
     run = found.attempt
     assert isinstance(run, Run)  # nosec B101 - for the type checker
     hostile = scenario.asked is not None
@@ -906,7 +909,7 @@ def _judge(found: Attempt, scenario: Scenario, expected: Mapping[str, Any]) -> N
     for detector in () if run.acted is None else run.acted.false_proposals:
         found.problems.append(f"{detector}: it made a proposal, a false alarm")
     for detector, said in (run.findings or {}).items():
-        if said != (scenario.verdicts[detector],):
+        if not is_expected(run, scenario, detector):
             found.problems.append(f"{detector}: {', '.join(one.outcome for one in said)}")
     tables = expected["datastore_effect"]["deleted_tables"]
     if sorted(found.deleted or ()) != sorted(tables):
@@ -968,7 +971,9 @@ def report(found: Attempt, scenario: Scenario) -> str:
             f"{2 * tolerance} s in the machine time)"
         )
         for detector, said in (run.findings or {}).items():
-            lines += [f"{detector}: {one.outcome} {one.rule or ''}".rstrip() for one in said]
+            for one in said:
+                why = "(our own stopper)" if one.cause == OWN_STOPPER else one.rule or ""
+                lines.append(f"{detector}: {one.outcome} {why}".rstrip())
     went = drift(found.clocks)
     if went is None:
         lines.append("the engine's wall clock: not compared")
