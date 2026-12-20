@@ -46,6 +46,16 @@ WHY_SHA = hashlib.sha256(WHY.encode("utf-8")).hexdigest()
 ACTION_OF = {1: "suspend", 2: "isolate_network", 3: "revoke_access", 4: "terminate"}
 
 
+# The line of ``containment_active`` of the rig's one containment, while it holds.
+CONTAINED = {
+    "decision_id": "dc-1",
+    "rung": 4,
+    "action": "terminate",
+    "target_uid": "0f6c2b1e-1111-4a2b-9c3d-0123456789ab",
+    "status": "verified",
+}
+
+
 class OperatorRig:
     """``handlers`` is what the engine socket answers: its own and the operator's."""
 

@@ -300,6 +300,7 @@ class GrantSender:
         self._targets: dict[str, OrderTarget] = {}
         self._revoked: OrderedDict[str, None] = OrderedDict()
         self._revokes: dict[str, _Revoke] = {}  # not yet acknowledged, one per session
+        self._orphans: dict[str, str] = {}  # how the revoke of each orphan ended, "" until then
         self._retries: dict[str, _Retry] = {}  # grant_observe not yet acknowledged (W5)
         self._expiry: dict[str, int] = {}  # the latest expiry sent for each session
         self._contained: set[str] = set()  # sessions whose contain grant was granted
@@ -591,6 +592,23 @@ class GrantSender:
             self._revokes.setdefault(session_id, _Revoke())
         self._wake.set()
 
+    def revoke_orphan(self, session_id: str, target: OrderTarget, expires_at: int | None) -> None:
+        """Revoke a session that an earlier engine process granted and this one never held (D26).
+        A revoke acts on the session's label in ``target``'s namespace and reads no uid. It is
+        tried again until acknowledged, or until ``expires_at``, when its rights have ended."""
+        with self._lock:
+            self._orphans[session_id] = ""
+            self._targets[session_id] = target
+            if expires_at is not None:
+                self._expiry[session_id] = expires_at
+        self.revoke(session_id)
+
+    def orphans_ended(self) -> dict[str, str]:
+        """How the revoke of each orphan ended: ``revoked``, ``nothing_granted`` or
+        ``binding_expired``. One still asked for is not here."""
+        with self._lock:
+            return {session_id: how for session_id, how in self._orphans.items() if how}
+
     def pending_revokes(self) -> list[str]:
         """The sessions whose revoke the granter has not acknowledged yet."""
         with self._lock:
@@ -732,6 +750,8 @@ class GrantSender:
         with self._lock:
             self._outcomes.append((session_id, REVOKE, outcome))
             if outcome in (REVOKED, NOTHING_GRANTED, BINDING_EXPIRED):
+                if session_id in self._orphans:
+                    self._orphans[session_id] = outcome
                 self._revokes.pop(session_id, None)
                 self._had_contain.discard(session_id)
                 self._targets.pop(session_id, None)

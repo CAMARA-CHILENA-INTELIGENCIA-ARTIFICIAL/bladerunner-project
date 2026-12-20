@@ -401,7 +401,8 @@ def test_a_hunt_attaches_the_pinned_sensor_and_records_what_the_agent_runs(
             for e in events
             if e.get("type") == "transition" and _field(e["payload"], "event") == "sensors_ready"
         ]
-        assert ready == [f"sensor={ephemeral.sensor_name(session_id)} target_container=agent"]
+        sensor = ephemeral.sensor_name(session_id)
+        assert ready == [f"sensor={sensor} target_container=agent pod_uid={uid}"]
 
         # Outside its session the controller can attach nothing and read no log.
         assert _can_i(cluster, "patch", "ephemeralcontainers", name)
@@ -637,7 +638,7 @@ def test_an_extended_sessions_next_sensor_follows_the_first_ones_end(
             "scope": session.info.scope.model_dump(),
             "expires_at": session.expires_at.isoformat(),
         }
-        assert sensors.attach(opened) == "agent"
+        assert sensors.attach(opened).target_container == "agent"
         sensors.start(session_id)
         first = sensors.stream(session_id)
         folder = tmp_path / "ev" / session_id
@@ -847,6 +848,41 @@ def test_a_pod_whose_uid_is_undeclared_is_refused(cluster: Cluster, pods: Pods) 
         assert "ephemeralContainers" not in pods.get(undeclared)["spec"]
     finally:
         pods.delete(undeclared)
+
+
+def test_kind_reports_who_each_container_runs_as(cluster: Cluster, pods: Pods) -> None:
+    """D25: the attach reads ``status.containerStatuses[*].user.linux``; without it no pod could
+    be hunted (``target_identity_unknown``)."""
+    name = f"it-d25-{secrets.token_hex(3)}"
+    pods.create(name)
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    (status,) = pods.get(name)["status"]["containerStatuses"]
+    linux = status["user"]["linux"]
+    assert (linux["uid"], linux["gid"]) == (10010, 10010)
+    assert 61000 not in linux.get("supplementalGroups", [])
+
+
+def test_a_pod_that_has_yet_to_run_is_refused(cluster: Cluster, pods: Pods) -> None:
+    """D25: nobody knows whom a container that did not start will run as: refused, rolled back,
+    and nothing is attached."""
+    from tests.integration.cluster import agent_pod
+
+    name = f"it-d25-waiting-{secrets.token_hex(3)}"
+    pod = agent_pod(name, "bladerunner/never-built@sha256:" + "0" * 64)
+    pod["spec"]["containers"][0]["imagePullPolicy"] = "Never"
+    made = cluster.create(pod)
+    assert made.returncode == 0, made.stderr
+    try:
+        refused = ctl(
+            cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
+            "--ttl", "900", "--actor", "it-operator", check=False,
+        )  # fmt: skip
+        assert refused.returncode == 1, refused.stdout
+        assert "refused: target_identity_unknown" in refused.stderr, refused.stderr
+        _until(lambda: _sessions_gone(cluster), 60, "the refused session's binding to go")
+        assert "ephemeralContainers" not in pods.get(name)["spec"]
+    finally:
+        pods.delete(name)
 
 
 # --- the sensor-attach policy pins the remaining fields ------------------------------

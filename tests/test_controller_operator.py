@@ -13,7 +13,7 @@ import pytest
 from bladerunner.controller.ingest import SensorIngest
 from bladerunner.controller.operator import OPERATOR_COMMANDS, operator_handlers
 from bladerunner.controller.wire import DeadlineExceeded, RequestRefused
-from bladerunner.k8s.ephemeral import AttachRefused
+from bladerunner.k8s.ephemeral import Attached, AttachRefused, SensorLeft
 from bladerunner.k8s.ephemeral import sensor_name as ephemeral_sensor_name
 from tests.test_controller_ingest import FakeWorker
 
@@ -270,6 +270,9 @@ def test_the_ctl_waits_for_every_step_of_a_start_and_its_rollback() -> None:
 # --- TASK-014 E7: the session's pod sensor is attached at the open and stops with the session -----
 
 
+POD_UID = "1f2e3d4c-0000-4000-8000-000000000001"
+
+
 class FakeSensors:
     """The controller's pod sensors (``controller.sensors.PodSensors``): what it was asked."""
 
@@ -284,11 +287,11 @@ class FakeSensors:
     def generation(self, session_id: str) -> int:
         return self.current
 
-    def attach(self, opened: Mapping[str, object]) -> str | None:
+    def attach(self, opened: Mapping[str, object]) -> Attached | None:
         self.calls.append(("attach", dict(opened)))
         if self.refuse is not None:
             raise self.refuse
-        return "agent"
+        return Attached("agent", POD_UID)
 
     def start(self, session_id: str) -> None:
         self.calls.append(("start", session_id))
@@ -480,11 +483,16 @@ def _left(code: str, generation: int = 0) -> tuple[str, object]:
     return ("session.sensor_status", status)
 
 
-def test_the_sensors_ready_names_the_sensor_and_its_target_container() -> None:
+def test_the_sensors_ready_names_the_sensor_its_target_container_and_the_pods_uid() -> None:
     engine, _sensors, handlers, _ = declaring_rig()
     handlers["session.open"](dict(OPEN))
     (ready,) = [args for _, kind, args in engine.calls if kind == "session.sensors_ready"]
-    assert ready == {"session_id": SID, "sensor": f"br-sensor-{SID}", "target_container": "agent"}
+    assert ready == {
+        "session_id": SID,
+        "sensor": f"br-sensor-{SID}",
+        "target_container": "agent",
+        "pod_uid": POD_UID,
+    }
 
 
 def test_a_start_whose_reading_does_not_start_is_rolled_back() -> None:
@@ -518,6 +526,42 @@ def test_an_attach_not_confirmed_is_recorded_before_the_roll_back() -> None:
         handlers["session.open"](dict(OPEN))
     assert declared == [_left("sensor_unconfirmed")]
     assert engine.kinds()[-1] == "session.abort"
+
+
+def _sensor_left() -> SensorLeft:
+    attached = Attached("agent", POD_UID)
+    return SensorLeft("sensor_left_attached", "target_identity_unknown", attached, [], True)
+
+
+def test_an_open_whose_target_exits_after_the_patch_records_the_sensor_it_leaves(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Security review C-I2: the sensor runs on in the pod and blocks the next hunt. The evidence
+    and the answer say so, and the controller's log says why."""
+    engine, sensors, handlers, declared = declaring_rig()
+    sensors.refuse = _sensor_left()
+    with caplog.at_level("ERROR"), pytest.raises(RequestRefused, match="sensor_left_attached"):
+        handlers["session.open"](dict(OPEN))
+    assert declared == [_left("sensor_left_attached")]
+    assert engine.kinds()[-1] == "session.abort"
+    assert "target_identity_unknown" in caplog.text
+
+
+def test_a_sensor_left_after_a_racing_close_is_logged_with_its_pod(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine, ingest, sensors, handlers = sensor_rig()
+    engine.answers["session.open"] = OPENED
+    sensors.refuse = _sensor_left()
+
+    def refused(session_id: str, sensor: str, status: str, reason: str) -> None:
+        raise RequestRefused("no_session")
+
+    ingest.status = refused  # type: ignore[method-assign]
+    with caplog.at_level("ERROR"), pytest.raises(RequestRefused, match="sensor_left_attached"):
+        handlers["session.open"](dict(OPEN))
+    assert ephemeral_sensor_name(SID) in caplog.text
+    assert "agents/a" in caplog.text and "not on its record" in caplog.text
 
 
 def test_a_refused_attach_records_nothing_about_a_sensor() -> None:

@@ -14,7 +14,13 @@ import pytest
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine.operator import CLOSE_DETAIL
 from bladerunner.hunt.lifecycle import State
-from tests.operator_rig import FakeContainmentChecker, OperatorRig, actions_accepted
+from tests.operator_rig import (
+    CONTAINED,
+    UID,
+    FakeContainmentChecker,
+    OperatorRig,
+    actions_accepted,
+)
 
 
 @pytest.fixture
@@ -37,6 +43,13 @@ def refused(rig: OperatorRig, op: str, /, **args: object) -> str:
     return caught.value.code
 
 
+EMPTY_STATUS = {
+    "sessions": [],
+    "pending_revokes": [],
+    "orphans": [],
+    "orphans_total": 0,
+    "cchia": "off",
+}
 OPEN = {
     "namespace": "agents",
     "kind": "Pod",
@@ -70,7 +83,7 @@ def test_an_enforce_open_is_refused_with_a_fixed_code(
     named = rig.policy.version if policy == "loaded" else policy
     args = {**OPEN, **changes, "mode": "enforce", "policy": named}
     assert refused(rig, "session.open", **args) == "open_is_observe_only"
-    assert rig.call("status") == {"sessions": [], "pending_revokes": [], "cchia": "off"}
+    assert rig.call("status") == EMPTY_STATUS
     assert not rig.root.exists() or not list(rig.root.iterdir())
     assert rig.grants.outcomes() == []  # no grant_observe either
 
@@ -149,6 +162,7 @@ def test_close_before_observing_is_still_an_abort(rig: OperatorRig) -> None:
     assert rig.call("session.close", session_id=session_id, actor="alice") == {
         "state": "closed",
         "closed_by": "close",
+        "containment": [],
     }
     (closed,) = [t for t in rig.events(session_id, "transition") if t["event"] == "abort"]
     assert (closed["from"], closed["actor"], closed["detail"]) == (
@@ -171,6 +185,7 @@ def test_close_of_an_observing_session_is_a_close_not_an_abort(rig: OperatorRig)
     assert rig.call("session.close", session_id=session_id, actor="alice") == {
         "state": "closed",
         "closed_by": "close",
+        "containment": [],
     }
     assert rig.sessions.session(session_id) is None
     transitions = rig.events(session_id, "transition")
@@ -237,6 +252,7 @@ def test_close_concludes_a_containment_that_held(
         assert rig.call("session.close", session_id=session_id, actor="alice") == {
             "state": "closed",
             "closed_by": "conclude",
+            "containment": [CONTAINED],
         }
         held = [t for t in rig.events(session_id, "transition") if t["event"] == "containment_held"]
         assert len(held) == 1
@@ -749,7 +765,7 @@ def test_what_the_controller_relays_unsigned_only_ever_grants_observe(signed: Op
 def test_an_open_on_anything_but_a_pod_is_refused(rig: OperatorRig, kind: str) -> None:
     args = {**OPEN, "kind": kind, "mode": "observe", "policy": None}
     assert refused(rig, "session.open", **args) == "not_a_pod"
-    assert rig.call("status") == {"sessions": [], "pending_revokes": [], "cchia": "off"}
+    assert rig.call("status") == EMPTY_STATUS
     assert _grant_actions(rig) == set()
 
 
@@ -777,7 +793,7 @@ def test_every_open_is_recorded_with_its_actor_and_channel(rig: OperatorRig) -> 
 # --- the sensor and its target container are in the evidence ----------------------
 
 
-def test_sensors_ready_records_the_sensor_and_the_container_it_shares(rig: OperatorRig) -> None:
+def test_sensors_ready_records_the_pod_uid_of_the_attach(rig: OperatorRig) -> None:
     opened = rig.call("session.open", **OPEN, mode="observe", policy=None)
     session_id = opened["session_id"]
     rig.call(
@@ -785,25 +801,37 @@ def test_sensors_ready_records_the_sensor_and_the_container_it_shares(rig: Opera
         session_id=session_id,
         sensor=f"br-sensor-{session_id}",
         target_container="agent",
+        pod_uid=UID,
     )
     ready = [e for e in rig.events(session_id, "transition") if e["event"] == "sensors_ready"]
     assert [(e["actor"], e["detail"]) for e in ready] == [
-        ("controller", f"sensor=br-sensor-{session_id} target_container=agent")
+        ("controller", f"sensor=br-sensor-{session_id} target_container=agent pod_uid={UID}")
     ]
+
+
+READY = {"sensor": "{own}", "target_container": "agent", "pod_uid": UID}
 
 
 @pytest.mark.parametrize(
     "extra",
     [
-        {"sensor": "br-sensor-hs-ffffffffffffffff", "target_container": "agent"},  # another's
-        {"sensor": "{own}-1", "target_container": "agent"},  # the open's sensor has no number
-        {"sensor": "{own}", "target_container": "Agent!"},
-        {"sensor": "{own}", "target_container": 7},
+        {**READY, "sensor": "br-sensor-hs-ffffffffffffffff"},  # another's
+        {**READY, "sensor": "{own}-1"},  # the open's sensor has no number
+        {**READY, "target_container": "Agent!"},
+        {**READY, "target_container": 7},
+        {**READY, "pod_uid": ""},
+        {**READY, "pod_uid": f"{UID} target_container=other"},
+        {**READY, "pod_uid": UID + "\n"},
+        {**READY, "pod_uid": UID.upper()},
+        {**READY, "pod_uid": "a" * 65},
+        {**READY, "pod_uid": None},
+        {"sensor": "{own}", "target_container": "agent"},  # whose pod: unknown, never assumed
         {"sensor": "{own}"},
         {"target_container": "agent"},
+        {"pod_uid": UID},
     ],
 )
-def test_sensors_ready_refuses_any_other_sensor_or_container(
+def test_sensors_ready_refuses_any_other_sensor_container_or_uid(
     rig: OperatorRig, extra: dict[str, object]
 ) -> None:
     opened = rig.call("session.open", **OPEN, mode="observe", policy=None)
@@ -927,6 +955,7 @@ def test_a_close_that_loses_the_race_with_a_proposal_falls_back_to_the_abort(
     assert rig.call("session.close", session_id=session_id, actor="alice") == {
         "state": "closed",
         "closed_by": "close",
+        "containment": [],
     }
     last = rig.events(session_id, "transition")[-1]
     assert (last["event"], last["actor"]) == ("abort", "alice")
@@ -1030,7 +1059,7 @@ def test_a_second_close_while_the_first_waits_is_busy_and_never_cancels_its_pass
         gate.set()
         closing.join(10)
         observer.join(5)
-        assert first == [{"state": "closed", "closed_by": "close"}]
+        assert first == [{"state": "closed", "closed_by": "close", "containment": []}]
         assert assessor.phases == ["before", "after"]
         assert assessor.limits[-1]["cancel"].is_set() is False
     finally:

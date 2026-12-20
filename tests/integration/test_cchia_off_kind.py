@@ -37,7 +37,7 @@ def test_a_session_of_the_default_deployment_runs_no_cchia_and_says_so(
     cluster: Cluster, pods: Pods
 ) -> None:
     name = "it-cchia-off"
-    pods.create(name)
+    pods.run(name)
     with rig.session(cluster, name) as session_id:
         assert rig.ask_token(cluster, session_id, name) == (None, "cchia_off")
         assert rig.close(cluster, session_id)["state"] == "closed"

@@ -31,7 +31,8 @@
 - **Description:** reversible containment: suspend the agent's processes
   and isolate the pod with a `NetworkPolicy`.
 - **Acceptance criteria:**
-  - [ ] Both actions have an idempotent revert.
+  - [x] Both actions have an idempotent revert: the signed release (`hunt release`, ADR-016 item 9;
+        kind tests K10 and K11 in `tests/integration/test_release_kind.py`).
   - [ ] Pre-action evidence (process snapshot, active connections) is
         captured first.
   - [ ] GitOps reconcilers are paused and verification confirms the
@@ -139,7 +140,7 @@
     (`_evaluate_again`) is counted against `MAX_RELAYED_CHECKPOINTS`, the cap on unsigned relayed
     commands, so a controller that spent that cap makes the re-evaluation fail (logged only). It
     must have its own budget.
-  - Before TASK-027 runs hostile agents: refuse a pod whose runtime identity
+  - **Done** (2026-12-20, D25 and D26; limits in `SECURITY.md`). Before TASK-027 runs hostile agents: refuse a pod whose runtime identity
     (`status.containerStatuses[*].user.linux`) holds uid or gid 61000 (an image's `/etc/group`
     can merge gid 61000); charge the sensor's limits in the evidence quota's 4 KiB blocks (one
     agent can spend about half the shared quota in about 35 minutes); revoke the orphan session
@@ -462,6 +463,20 @@
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
 ### M3 — Phase 3: validation and release
+
+### [TASK-036] Repeat the verification of a containment within its deadline
+- **Type:** feature
+- **Milestone:** M2
+- **Priority:** medium
+- **Effort:** S
+- **Depends on:** TASK-016
+- **Description:** the engine can verify a containment again, but the product does it once: a
+  single failed reading leaves the session in `verifying` until its deadline aborts it, and a
+  containment there cannot be released by signature (D14).
+- **Acceptance criteria:**
+  - [ ] A verification with no verdict for a reading that failed is repeated until the deadline.
+  - [ ] An ADR decides whether a person may release by signature from `verifying`.
+- **Documents to update:** `CHANGELOG.md`, `SECURITY.md`, `docs/operators.md`.
 
 ### [TASK-033] Phase 3: auditor package, Spanish documentation and release
 - **Type:** docs

@@ -231,8 +231,10 @@ def test_the_repo_manifests_keep_their_digest() -> None:
 def test_every_integration_module_is_marked_and_deselected_by_default() -> None:
     """A test under tests/integration without a marker would run in the default suite, and fail
     there without a cluster; one with it runs only with its -m. Those that need CCHIA on have
-    their own, so the gate (-m integration) never counts them."""
-    needs_cchia = {
+    their own, so the gate (-m integration) never counts them; those that end the engine have
+    theirs, a row of the gate that runs after the rest."""
+    others = {
+        "test_engine_death_kind.py": "engine_death",
         "test_cchia_kind.py": "cchia_on",
         "test_cchia_on_kind.py": "cchia_on",
         "test_cchia_turn_off_kind.py": "cchia_turn_off",
@@ -241,7 +243,7 @@ def test_every_integration_module_is_marked_and_deselected_by_default() -> None:
     assert modules
     for module in modules:
         lines = module.read_text(encoding="utf-8").splitlines()
-        marker = needs_cchia.get(module.name, "integration")
+        marker = others.get(module.name, "integration")
         assert f"pytestmark = pytest.mark.{marker}" in lines, module.name
 
 

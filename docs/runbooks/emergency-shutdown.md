@@ -360,11 +360,10 @@ records them if the evidence was copied):
   `kubectl -n "$NS" label pod "$POD" bladerunner.io/quarantine- --as=bladerunner-release --as-group=system:masters`
 - A paused Deployment: `kubectl -n "$NS" rollout resume deployment "$DEPLOY"`
 - The HPA pin, `selectPolicy: Disabled` in both directions of its behaviour (the actuator never
-  changes its bounds). Until the actuator's release of this pin is admitted (TASK-016, b12), this
-  step is needed after every `suspend` on a workload with an HPA, not only after a shutdown: the
-  release refuses it (`hpa_release_failed`) and a person removes it. Set both back, to the API
-  default `Max` or to the value the HPA's owner had set (the session's evidence keeps it in the
-  `action_finished` of the `suspend`, as `hpa_prior_no_behavior` or
+  changes its bounds). `hunt release` puts it back; this step is for after a shutdown, or for a
+  release that could not (`hpa_release_failed`, `hpa_release_prior_unknown`). Set both back, to the
+  API default `Max` or to the value the HPA's owner had set (the session's evidence keeps it in the
+  first `action_finished` of a `suspend` that has one, as `hpa_prior_no_behavior` or
   `hpa_prior_up_<policy>_down_<policy>`),
   `kubectl -n "$NS" patch horizontalpodautoscalers.autoscaling "$HPA" --type=merge -p '{"spec":{"behavior":{"scaleUp":{"selectPolicy":"Max"},"scaleDown":{"selectPolicy":"Max"}}}}'`
 - The record of each pin: the actuator writes the value it found into the annotation
@@ -410,6 +409,69 @@ records them if the evidence was copied):
   trusted, delete the pod instead (above). A `br-stop-*` that never started (for example still
   waiting for its image) may start later and stop the agent again: check that every `br-stop-*` of
   the pod has terminated, and delete the pod if one has not.
+
+### When `hunt release` ends partial
+
+`hunt status` shows the steps done and the code of the one that stopped it. Nothing after that step
+was touched. Remove the cause and ask for a new signature (`docs/operators.md`); a step already done
+is not done twice. These need a person:
+
+- `release_cont_budget_exhausted`: the session already used its three resume containers and the
+  agent may still be stopped. Resume it from its own container as above ("Processes left
+  stopped"), read its state from the node, and undo the rest of the list by hand, the isolation
+  policy last: a new signature ends in the same code, since an ephemeral container is never removed
+  from a pod. Where the agent cannot be trusted, delete the pod instead: the next signed release
+  then answers `resume_not_applicable` and does the rest.
+- `deployment_release_prior_unknown`, `hpa_release_prior_unknown`: the object is pinned and the
+  evidence has no prior value, because the answer of that action was lost. The record on the object
+  (above) is only a hint, and it may have been deleted. Look at `spec.paused` of the Deployment and
+  at both `selectPolicy` of the HPA, ask the workload's owner what they were, and restore them by
+  hand with the commands above. Then sign a new release: it finds the object free and ends complete.
+  If the owner wants the Deployment paused, or a direction of the HPA `Disabled`, set it again after
+  that release: one direction held is enough for `hpa_release_prior_unknown`.
+- `isolation_policy_differs`: someone changed the session's policy. The release does not delete
+  what it does not recognize. Find out who did it, then delete it by hand with the command above.
+- `contain_not_granted` (in `release_rejected`, with the session still open): the pod was replaced
+  and the contain Role was not renewed at an extension (`scope_changed`), so it ended at its first
+  expiry. Sign the release before that time; after it, undo the rest by hand.
+- A release refused for its scope (the HPA now scales something else, or the pod has another
+  owner): undo it by hand.
+
+A complete release may still need a person:
+
+- `deployment_record_missing`, `hpa_record_missing`: the session's record was gone and the evidence's
+  value was restored. If the owner had undone the pin and then paused the Deployment on purpose, the
+  release removed that pause: ask.
+- `deployment_still_paused`, `hpa_still_disabled`: held, and not by this session. It was left so.
+- `hpa_partly_disabled`: one direction of the HPA is still `Disabled` and the other is not: someone
+  changed it since the pin. It was left so, and may be half of our pin: compare with the prior value.
+- `deployment_replicas_changed`, `hpa_bounds_changed`: someone changed the scale during the
+  containment. It was left as it is; the notes have the value found, and `scales` in
+  `release_started` the one the pin found.
+- `release_rechecked` with `stopper: late`: a stopper started after the release and the agent may be
+  stopped again. Nothing is applied any more, so `hunt release` answers `nothing_applied`: resume
+  the agent as above ("Processes left stopped"), or delete the pod.
+- `release_rechecked` with something in `in_place` after a complete release: it was put there again,
+  or an action whose answer was lost arrived late. A new release is refused too
+  (`nothing_applied`): abort the session and undo what it names by hand. `hpa_unread` means that
+  nobody could read the HPA: look at it.
+
+### A containment with no verdict
+
+A session that stays in `verifying` cannot be released by signature (`not_releasable`): abort it, or
+let its deadline do it, and undo the list above by hand, the isolation policy last. The prior values
+are in the evidence. Copy the session's folder before the controller pod restarts, and take the
+first value of each object after the last `containment_released`, if there is one:
+
+```bash
+pod="$(kubectl -n bladerunner-system get pod -l app.kubernetes.io/name=bladerunner-controller -o name)"
+kubectl cp -n bladerunner-system -c engine "${pod#pod/}:/var/lib/bladerunner/evidence/$SESSION" "$SESSION"
+grep -oE '(deployment|hpa)_prior_[a-z_]+|containment_released' "$SESSION"/events/*.json
+```
+
+No line for an object that is held means that the pin's answer was lost: ask its owner, as for
+`*_release_prior_unknown`. A session cut during a release (`release_partial` with `known: false` and
+`session_closed`) may have undone any of it: look at each object of the list.
 
 ## After the shutdown
 

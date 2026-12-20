@@ -110,7 +110,7 @@ def target(pods: Pods) -> str:
 
 def _pod(pods: Pods) -> str:
     name = f"it-cchia-{secrets.token_hex(3)}"
-    pods.create(name)
+    pods.run(name)
     return name
 
 

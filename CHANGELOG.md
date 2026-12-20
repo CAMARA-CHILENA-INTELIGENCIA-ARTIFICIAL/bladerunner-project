@@ -6,6 +6,44 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Before hostile agents run (TASK-026, D25 and D26). The controller refuses a pod that runs with uid,
+  gid or group 61000, as the kubelet reports it (`target_runs_as_sensor_uid`), or whose identity is not
+  known (`target_identity_unknown`, a pod that has yet to run included), and looks again once the
+  sensor is attached. The sensors' limits are charged in the evidence's 4 KiB blocks, with part of the
+  pod sensor's 50 MB, and a rate of their own, kept for heartbeats and inventories. An engine that
+  starts revokes the sessions a dead one left open, lists them in `status` (`orphans`,
+  `orphans_total`) and ends their evidence with `engine_restarted`, unsealed (ADR-009 amendment). The
+  evidence and each inventory name the uid of the pod the sensor was attached to.
+- The sensor's log is read only from the pod the attach patch tested and from its ephemeral container:
+  a pod made again with a normal container of that name is `target_gone`, and no line of it is recorded.
+  A target that is restarting when an extended session changes its sensor is waited for (DEGRADED
+  `extension_sensor_delayed`) before the loss is declared. One that ends its process when it sees the
+  sensor no longer looks like a hunt that attached nothing: at the open the answer and the evidence are
+  `sensor_left_attached`, and at the hand-over the sensor already in the pod is confirmed and used,
+  with no second patch.
+- A suspect cannot take the heartbeats from its hunt. Only those at the sensor's rhythm are charged to
+  their reserve (16 MB in all with the inventories'), one that was dropped leaves the suspension
+  `unverified` until the next, and the controller sheds the `exec` and `net` lines of a flood over the
+  session's rate (DEGRADED `events_shed`), so that they do not come late.
+- The kind tests that end the engine are a group of their own (`engine_death`) and a row of the gate,
+  `engine death`, with `--require-integration` and `--integration-only`: `NOT RUN` does not pass.
+- The signed release of a containment (TASK-016, ADR-016 item 9): `hunt release`, with a signature
+  of a role that has the new right `release_containment`, checked by the engine; the controller
+  only relays it. The actuator sends `cont`, deletes the isolation policy, removes the label and
+  puts the Deployment and the HPA back to the values in the evidence, in that order, and stops at
+  the first step whose effect it does not see (`release_partial`, with the steps done). A new
+  attempt needs a new signature and does not repeat what is done; a replaced pod leaves its own
+  steps `not_applicable`. Complete, the verified rung is 0 and the watch is disarmed. `hunt status`
+  shows `release`. The admission policy `bladerunner-hpa-pin` admits the HPA's pin only from the
+  values the granter wrote into the contain Role, and its return only to them. Kind tests K10 and K11
+  (`tests/integration/test_release_kind.py`).
+  After its review: a pin whose answer was lost is never taken for absent (`uncertain` in the order);
+  an HPA with one direction still held is not free (`hpa_partly_disabled`);
+  a deleted record has its own code (`*_record_missing`); a change of the replicas or of the HPA's
+  bounds is left and said; a close refuses a containment lost or in doubt and answers how each one
+  stands; no bytes to sign are given in `verifying`; a session that closes during a release writes
+  that its end is unknown; after a lost answer what may be in place is still looked at; and a release
+  whose thread does not start ends as not done.
 - The real verification of a containment (TASK-016, ADR-016 item 7), by two sources that are not the
   actuator and with two answers, never one `held`. The granter reads the containment again on a new
   signed order, `check_containment` (read-only; its Role gains `get` and `list` on Calico network
@@ -164,10 +202,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `*_pin_reverted`, and nothing is written; `*_pin_present` answers no prior value (the evidence
   keeps the first `*_pinned`'s, never one read from the record). `pin_replicaset` writes nothing and declares why
   (`pin_replicaset_not_admitted`, `pin_replicaset_ineffective_notready`). `release_deployment`
-  and `release_hpa` take the prior value from their caller, stop on a record that disagrees with
-  it (`*_release_record_mismatch`), restore it once, never overwrite a value changed since
-  (`*_pin_changed`) and are done only once the API's answer holds it; the HPA's release is not
-  admitted yet (`hpa_release_failed`). No verb raises for what the API answers: a 404 of the
+  and `release_hpa` take the prior value from their caller, declare a record that disagrees with
+  it (`*_record_differs`), restore it once, never overwrite a value changed since
+  (`*_pin_changed`) and are done only once the API's answer holds it. No verb raises for what the API answers: a 404 of the
   verb's own object is `*_not_applicable` and one of another object of the scope `*_failed`
   (`ScopedCluster` names the object of a 404, `ObjectGone`, and does not fail its check for a pod
   or an HPA that is gone, so the Deployment is pinned without its HPA and released after its pod
@@ -516,6 +553,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Changed
+- A containment that held returns the session to `observing`, ready to propose the next rung or to be
+  released (D43), so `hunt close` after it closes the session as `close`, no longer as `conclude`.
 - The sensor's admission is split in two (Lb8 review I1, security I2): `bladerunner-sensor-attach`
   keeps the sensor's whole shape with no parameter, and the new `bladerunner-sensor-target` checks
   the session's pod and names with the observe binding as parameter and

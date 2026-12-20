@@ -465,7 +465,13 @@ def test_the_engine_and_controller_serve_their_unix_sockets(tmp_path: Path) -> N
             assert call(conn, "status") == {
                 "process": "controller",
                 "cluster": "kind-bladerunner",
-                "engine": {"sessions": [], "pending_revokes": [], "cchia": "off"},
+                "engine": {
+                    "sessions": [],
+                    "pending_revokes": [],
+                    "orphans": [],
+                    "orphans_total": 0,
+                    "cchia": "off",
+                },
             }
         assert (os.stat(tmp_path / "control.sock").st_mode & 0o777) == 0o600
         assert (os.stat(tmp_path / "engine.sock").st_mode & 0o777) == 0o660
@@ -595,6 +601,8 @@ def test_the_engine_builds_each_session_engine_from_the_policy_and_its_sender(
     assert engine.handlers["status"]({}) == {
         "sessions": [{"session_id": session.info.session_id, "state": session.state.value}],
         "pending_revokes": [],
+        "orphans": [],
+        "orphans_total": 0,
         "cchia": "off",
     }
 

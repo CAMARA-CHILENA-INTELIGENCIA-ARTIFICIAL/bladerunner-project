@@ -556,12 +556,12 @@ def test_release_is_idempotent() -> None:
 def test_a_release_of_an_object_pinned_before_the_session_without_a_record_writes_nothing() -> None:
     """The prior value was the pinned one (a Deployment paused by its owner, an HPA already
     Disabled both ways): with no record, the object still pinned is the prior value, not a pin
-    left in place, so the release is absent (released already), never a mismatch."""
+    left in place, so nothing is written, and the answer says that it is left so."""
     spy = _spy(deployment={"paused": True}, hpa={"behavior": _behaviour("Disabled", "Disabled")})
     cluster = _cluster(spy)
     for _ in range(2):
-        assert pins.release_deployment(cluster, SESSION, True) == pins.DEPLOYMENT_PIN_ABSENT
-        assert pins.release_hpa(cluster, SESSION, dict(BOTH_DISABLED)) == pins.HPA_PIN_ABSENT
+        assert pins.release_deployment(cluster, SESSION, True) == pins.DEPLOYMENT_LEFT_PAUSED
+        assert pins.release_hpa(cluster, SESSION, dict(BOTH_DISABLED)) == pins.HPA_LEFT_DISABLED
     assert spy.calls == []
 
 
@@ -608,7 +608,11 @@ def test_a_record_that_disagrees_with_the_evidence_is_declared_and_not_followed(
         released = pins.release_deployment(cluster, SESSION, False, notes.append)
         assert released == pins.DEPLOYMENT_RELEASED
         assert pins.release_hpa(cluster, SESSION, MAX, notes.append) == pins.HPA_RELEASED
-        assert notes == [pins.DEPLOYMENT_RECORD_DIFFERS, pins.HPA_RECORD_DIFFERS]
+        said = [note for note in notes if "_record_" in note]
+        if forged:
+            assert said == [pins.DEPLOYMENT_RECORD_DIFFERS, pins.HPA_RECORD_DIFFERS]
+        else:
+            assert said == [pins.DEPLOYMENT_RECORD_MISSING, pins.HPA_RECORD_MISSING]
         assert _obj(spy, DEPLOY_PATH)["spec"]["paused"] is False
         assert KEY not in (_obj(spy, DEPLOY_PATH)["metadata"].get("annotations") or {})
 
@@ -624,6 +628,55 @@ def test_a_pin_with_no_prior_value_in_the_evidence_is_not_guessed() -> None:
     assert pins.release_deployment(cluster, SESSION, None) == unknown
     assert pins.release_hpa(cluster, SESSION, None) == pins.HPA_RELEASE_PRIOR_UNKNOWN
     assert spy.calls == []
+
+
+HALVES = [
+    {"scaleUp": {"selectPolicy": "Disabled"}, "scaleDown": {"selectPolicy": "Max"}},
+    {"scaleUp": {"selectPolicy": "Max"}, "scaleDown": {"selectPolicy": "Disabled"}},
+    {"scaleUp": {"selectPolicy": "Disabled"}},
+    {"scaleDown": {"selectPolicy": "Disabled"}},
+]
+
+
+@pytest.mark.parametrize("behaviour", HALVES)
+@pytest.mark.parametrize(("record", "uncertain"), [(True, False), (True, True), (False, True)])
+def test_an_hpa_with_one_direction_still_held_is_not_free(
+    behaviour: dict[str, Any], record: bool, uncertain: bool
+) -> None:
+    """L-m4: somebody freed one direction; the other may be our pin, and nobody knows what was
+    there before."""
+    spy = _spy(hpa={"behavior": behaviour})
+    if record:
+        _annotated(spy, HPA_PATH, '{"scaleDown":"Max","scaleUp":"Max"}')
+    released = pins.release_hpa(_cluster(spy), SESSION, None, uncertain=uncertain)
+    assert released == pins.HPA_RELEASE_PRIOR_UNKNOWN
+    assert spy.calls == []
+
+
+@pytest.mark.parametrize("behaviour", HALVES)
+@pytest.mark.parametrize("record", [True, False])
+@pytest.mark.parametrize("prior", [MAX, {}, None])
+def test_a_direction_left_held_is_said(
+    behaviour: dict[str, Any], record: bool, prior: dict[str, str] | None
+) -> None:
+    """Changed by somebody else since the pin, or never ours: left as it is, with a note."""
+    if prior is None and record:
+        return  # not done: the test above
+    spy, notes = _spy(hpa={"behavior": behaviour}), []
+    if record:
+        _annotated(spy, HPA_PATH, '{"scaleDown":"Max","scaleUp":"Max"}')
+    released = pins.release_hpa(_cluster(spy), SESSION, prior, notes.append)
+    assert released == (pins.HPA_PIN_CHANGED if record else pins.HPA_PIN_ABSENT)
+    assert "hpa_partly_disabled" in notes
+    assert _obj(spy, HPA_PATH)["spec"]["behavior"] == behaviour
+
+
+@pytest.mark.parametrize(("up", "down"), [("Disabled", "Max"), ("Max", "Disabled")])
+def test_a_direction_its_owner_had_disabled_needs_no_note(up: str, down: str) -> None:
+    spy, notes = _spy(hpa={"behavior": _behaviour(up, down)}), []
+    prior = {"scaleUp": up, "scaleDown": down}
+    released = pins.release_hpa(_cluster(spy), SESSION, prior, notes.append)
+    assert (released, "hpa_partly_disabled" in notes) == (pins.HPA_PIN_ABSENT, False)
 
 
 def test_a_pin_never_made_has_no_prior_value_and_nothing_to_release() -> None:
@@ -827,7 +880,7 @@ def test_the_codes_are_identifier_codes_and_each_is_classified() -> None:
             "PRIOR" not in k or k.endswith("_PRIOR_UNKNOWN")
         )  # the prior values' notes (b9): test_k8s_rung1
     }
-    assert len(codes) == 37  # suspend pins the HPA (Lb9 fix round 1): nothing deferred
+    assert len(codes) == 42  # suspend pins the HPA (Lb9 fix round 1): nothing deferred
     for code in codes:
         assert re.fullmatch(r"(deployment|hpa|pin_replicaset)_[a-z]+(_[a-z]+)*", code), code
         assert Outcome(True, code).detail == code
@@ -842,6 +895,11 @@ def test_the_codes_are_identifier_codes_and_each_is_classified() -> None:
         pins.HPA_PIN_CHANGED,
         pins.DEPLOYMENT_RECORD_DIFFERS,
         pins.HPA_RECORD_DIFFERS,
+        pins.DEPLOYMENT_RECORD_MISSING,
+        pins.HPA_RECORD_MISSING,
+        pins.DEPLOYMENT_STILL_PAUSED,
+        pins.HPA_STILL_DISABLED,
+        pins.HPA_PARTLY_DISABLED,
         pins.PIN_REPLICASET_NOT_ADMITTED,
         pins.PIN_REPLICASET_INEFFECTIVE_NOTREADY,
         pins.PIN_REPLICASET_NOT_APPLICABLE,

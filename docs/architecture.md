@@ -62,7 +62,9 @@ may create or delete (its name, session label and Deny shape; no update),
 `bladerunner-isolation-policy` checks the selector of every Calico policy labelled with a session
 against that session's contain Role, its parameter (the narrow form, or the wide one with the hash
 the Role holds; no Role, or two, refuses), and `bladerunner-actuator-writes` pins the fields it may
-change (never the pod deletion cost or an HPA's bounds). `deploy/kind/up.sh` checks each binding
+change (never the pod deletion cost or an HPA's bounds). `bladerunner-hpa-pin` has the contain Role as
+parameter too: the HPA is pinned only from the values the granter wrote there, and returns only to
+them. `deploy/kind/up.sh` checks each binding
 and the parameter reference of the isolation policy's, and compares the whole spec of every
 admission policy and binding with the rendered manifest (`scripts/k8s_admission.py`). The pins of
 rung 1 (`k8s/pins.py`) pause the Deployment and set the HPA's `selectPolicy` to `Disabled`, each
@@ -260,7 +262,7 @@ A few pairs of source and type are registered, each with a closed `fields` schem
 | | `file` | `path`, `op`, `namespace` |
 | | `text` | `text`, `stream` |
 | | `heartbeat` | `poll_s`, `scan_start`, `complete`, `partial`, `not_stopped`, `stopped`, `pid1_start`, `sensor_pid`, `sensor_start`, `still_since`, `still_breaks`, `still_break`, `still_break_at`, `still_problem` (what one scan of the pod sensor counted, ADR-016 item 7: the counts are null when the scan was partial) |
-| | `inventory` | `processes` (at most 256 of `pid`, `uid`, `state`, `start`, `threads`), `processes_total`, `connections` (at most 128 of `dst`, `port`, `proto`, `state`; null if unreadable), `connections_total`, `truncated`, `pod_uid` (the controller's: the pod it attached the sensor to) |
+| | `inventory` | `processes` (at most 256 of `pid`, `uid`, `state`, `start`, `threads`), `processes_total`, `connections` (at most 128 of `dst`, `port`, `proto`, `state`; null if unreadable), `connections_total`, `truncated`, `pod_uid` (the controller's: the pod it attached the sensor to; the log of a pod with another uid, or of a container that is not the ephemeral sensor, is never read) |
 | `node` (the node agent) | `net` | `dst`, `port`, `proto`, `namespace` |
 | `sensors` (the session, about its sensors) | `sensor_status` | `sensor`, `status`, `reason` |
 | | `limit_exceeded` | `sensor`, `dropped_rate`, `dropped_sensor_bytes`, `dropped_session_bytes`, `dropped_sources`, `dropped_total`, `window_seconds` |
@@ -427,7 +429,19 @@ evidence into windows (`window.v1`) for the hunter:
 `SensorLimits` (the defaults), per `source`:
 
 - a token bucket on the monotonic clock: 50 observations a second, with a burst of 200;
-- 50 MB stored per sensor, and 500 MB for all the sensors of a session.
+- 50 MB stored per sensor, and 500 MB for all the sensors of a session, charged in the 4 KiB blocks
+  that each event takes on the evidence volume (`hunt.quota`).
+
+Of the pod sensor's 50 MB, 16 MB are kept for what a containment is verified with, so that a flood
+of `exec` and `net` events does not blind it (`hunt.sensor_limits`): 11.9 MB for inventories (one
+a minute for the longest TTL, 4 h, each with all that the sensor lists) and 4.1 MB that only
+heartbeats take (one every 29 s for the longest life of a session, 8 h). Those two also have a token
+bucket of their own. The other 34 MB are for events, and running out of them is declared as any other
+limit. A heartbeat that comes before the next is due (the sensor sends one at once when something
+stops or starts, as often as the suspect makes it) is charged to the events; if it is dropped, the
+engine takes the sensor's last word as unreadable until the next one is stored (`unverified`). Before
+the session, the reader of the sensor's log passes on at most 75 `exec` and `net` events a second, 300
+at once, so that the lines of a flood do not hold the heartbeats back (DEGRADED `events_shed`).
 
 An observation over a limit is not stored: `record` raises `LimitExceeded`, and the drop is counted
 (`limit_counts`). The first drop marks the sensor `DEGRADED` in a `sensor_status` event, and it
@@ -893,7 +907,11 @@ decision outside `enforce`, a second line behind `evaluate`.
    order that `RemoteActuator` sent with no usable answer is `partial_remote_unanswered`: it may
    have been applied, and its entry stays `authorized`.
 5. For `suspend`, `action_finished` also carries `signal_sent` (`policy/suspension.py`): true
-   whenever a stopper may have run, for the release. `verify` records the rung reached: rung 1
+   whenever a stopper may have run, for the release (`policy/release_turn.py`,
+   `k8s/release.py`): a signed `release_containment` becomes an order of its own, with the prior
+   values of the session's first pins, whose steps run in order (resume, policy, label, pins) and
+   stop at the first whose effect is not seen. Complete, it takes the verified rung to 0 and
+   disarms the watch; partial, it keeps what is in place in sight. `verify` records the rung reached: rung 1
    only for `suspended_and_isolated` and a check that held, rung 2 (the isolation) for any other
    answer that held, with `suspension` and `suspension_reason`, and rung 1 failed when the check
    did not hold. After a rung 1 that held, `containment_verified` names `next`: rung 2,

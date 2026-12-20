@@ -363,25 +363,51 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     must take it from the first `action_finished` that has one; a pin that finds
     the record and the object pinned answers `*_pin_present` with no prior value, since the record
     may not be the session's. A release takes the prior value from its caller, and a record that
-    disagrees with it, or none while the object is still pinned, stops the release with
-    `*_release_record_mismatch` and nothing written. A record written before the pin, with the
+    disagrees with it (`*_record_differs`), or none while the object is still pinned
+    (`*_record_missing`), does not stop it: the evidence rules, and the note says so. A pin whose
+    answer was lost has no prior value: if its object is held, with or without a record, the release
+    is partial (`*_release_prior_unknown`). An HPA with one direction still `Disabled` counts as
+    held, or is left so with the note `hpa_partly_disabled`; the watch after a release names the HPA
+    in `in_place` only with both directions held (`hpa_unread`: not known). A record written before the pin, with the
     object not pinned, is answered `*_pin_reverted`, never as a pin in place; one of another
     shape, longer than any pin writes or nested deep, is a code (`*_pin_unreadable`,
-    `*_release_record_mismatch`), never an exception. A 404 is `*_not_applicable` only for the
+    `*_record_differs`), never an exception. A 404 is `*_not_applicable` only for the
     verb's own object, and a pod or an HPA that is gone does not stop the Deployment's pin or its
-    release, which is anchored on the Deployment's uid (ADR-016 item 9). The release of the HPA pin is refused
-    today by `bladerunner-actuator-writes`, which admits only the pin, until the admission of
-    ADR-016 item 9 (the prior behaviour kept by the granter in the contain Role) exists: the verb
-    answers `hpa_release_failed` (no exception, so the rest of a release goes on), and a person
-    releases it with the runbook. `suspend` pins the HPA all the same (ADR-013 item 1; ADR-016,
-    fourth amendment): measured on kind without it, an HPA scaled the paused Deployment 2 to 4
-    and 1 to 3 during the session, with new pods neither labelled nor suspended. So, until the
-    release is admitted (b12), every `suspend` on a workload with an HPA leaves an HPA pin that a
-    person removes with the runbook ("What stays in place", the HPA pin and its record), and that
-    step is manual. An HPA of the scope the action could not pin adds `scale_not_pinned`: the stop
+    release, which is anchored on the Deployment's uid (ADR-016 item 9). The HPA's pin is
+    admitted only from the `selectPolicy` values the granter read and wrote into the contain Role,
+    and its release only back to them (`bladerunner-hpa-pin`, measured on kind): a compromised
+    actuator cannot leave an HPA with a policy its owner never set. An HPA changed after the grant
+    is not pinned (`hpa_pin_refused`). While two contain Roles live in a namespace both must
+    agree, so one left by another session refuses the HPA's release until the reaper removes it;
+    it fails closed. Why the HPA is pinned at all (ADR-013 item 1): measured on kind without it, an
+    HPA scaled the paused Deployment 2 to 4 and 1 to 3 during the session, with new pods neither
+    labelled nor suspended. An HPA of the scope the action could not pin adds `scale_not_pinned`: the stop
     still happens, and it is never recorded as rung 1. The pin does not hold a `minReplicas`
     raised above the current count (the HPA applies the floor before its behaviour): that needs
     rights on the HPA, like any other undoing of the containment;
+  - the signed release (ADR-016 item 9): only a signature of a role with `release_containment`
+    starts one. The controller relays it and holds neither `K_act` nor a right on any of the
+    objects, so compromised it can withhold a release or repeat the bytes, which are refused, but
+    not release (measured on kind). What stays open: a containment left in `verifying` without a
+    verdict is not released by signature (abort and runbook), and the suspect, or whoever may edit
+    the namespace, can cause that at will: an earlier Calico policy (`earlier_policy_present`) lasts
+    as long as it exists, and one failed reading is enough, since the verification is not repeated;
+    the resume container runs with the agent's uid, so an agent that is awake may kill it and spend
+    the three attempts of the session: the network stays closed and the runbook ends it; a pod
+    replaced before an extension leaves the contain Role with its first expiry (`scope_changed`),
+    and from then on the release is refused (`contain_not_granted`); after a complete release a late
+    stopper cannot be undone by signature (`nothing_applied`, runbook), nor can a suspension or an
+    isolation with no answer whose writes reach the API after the release found nothing: `release_rechecked` says what
+    is in place for ten minutes at most, and the way out is the abort and the runbook; an abort or the TTL during a
+    release leaves its end unknown: the close says so, and what the actuator answers later is only
+    in the engine's log; that the HPA returns only to its prior values rests on nobody else giving
+    the actuator rights on HPAs, since with no contain Role in the namespace `bladerunner-hpa-pin`
+    allows (a refusal there would refuse everyone's changes), and only
+    `bladerunner-actuator-writes` then limits the fields; a resume is counted from the exit code
+    of the resume container, started after every stopper ended, and confirmed only by the sensor
+    (`resume_unverified` until then); a stopper that starts after the release is detected and
+    declared, not prevented; a changed label or policy, or an HPA that now scales something else,
+    stops the release until a person looks;
   - the actuator may remove the target's quarantine label, or change its value, while it holds
     the grant: that undoes the isolation. It is no more than the `delete` it already holds on
     `br-<session>-isolate`, and it ends at revoke or at the reaper;
@@ -513,7 +539,7 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     stopper the agent stopped can still signal for up to `MAX_AGE_S` after its own start, which
     may come after the actuator gave up on it: so `action_finished` of a `suspend` carries
     `signal_sent`, true whenever a stopper may have run (an exit 8 and a timeout included, and
-    any answer the engine did not get whole), and the release (b12) sends `cont` and re-reads the
+    any answer the engine did not get whole), and the release sends `cont` and re-reads the
     pod before it counts a resume. Rungs 1 and 2 have the same authority: the loader refuses a
     policy that signs, or asks two persons for, one of them and not the other, and the rule that
     no rung is empty and no action moves down keeps `suspend` at rung 1 and `isolate_network` at
@@ -817,17 +843,46 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   an effective `runAsUser` and `runAsGroup` that are set and not 61000 (the uid not 0),
   `runAsNonRoot: true`, is not privileged and adds no capability; anything else is refused with
   `target_uid_unsafe`, and the admission policy refuses a sensor in a namespace that does not
-  enforce restricted. The residual: the controller checks what the pod declares, not what runs; a
+  enforce restricted. The residual: a
   process that switches to uid 61000 after start needs `setuid`, which restricted forbids
   (`allowPrivilegeEscalation: false`, every capability dropped), so it is not expected, but the
-  controller does not prove it. A supplementary group is not visible in the pod spec either:
+  controller does not prove it. A supplementary group is not visible in the pod spec:
   with the default `supplementalGroupsPolicy: Merge`, an agent image whose `/etc/group` lists its
   user in group 61000 runs with gid 61000 among its groups (seen on kind in an adversarial review).
   No control over the sensor was gained that way (signals, ptrace, `/proc/<sensor>/fd` and
-  `process_vm_writev` need the sensor's uid); refusing a pod whose runtime identity
-  (`status.containerStatuses[*].user.linux`) holds 61000 is carried to TASK-027, before it runs hostile agents. The
+  `process_vm_writev` need the sensor's uid). Since TASK-026 the controller also reads who each
+  container runs as (`user.linux`, as the kubelet reports it in the pod's status): uid, gid or group
+  61000 is refused (`target_runs_as_sensor_uid`), and so is a container that does not say it or has yet
+  to run (`target_identity_unknown`); only an ephemeral sensor of an earlier hunt is exempt, never a
+  normal or init container with its name and image. It looks again once the sensor is attached, and
+  an image changed meanwhile is refused. That refusal comes after the patch, and an ephemeral
+  container is never removed: **the sensor stays in the pod**, for 4 hours at most, and is never read. The
+  suspect chooses it: an agent that sees the sensor appear and ends its process for more than 30 s
+  (one that keeps ending is enough) makes the open fail, and if its pod shares its process namespace
+  the sensor lives on and the pod takes no other hunt until it ends (`sensor_running`). The evidence
+  and the answer say it (`sensor_left_attached`), never as a hunt that attached nothing;
+  `docs/operators.md` says what to do. At a hand-over the same exit costs only the time it lasts, up
+  to 6 minutes: the sensor already there is confirmed and read, with no other patch. **What is left
+  of the identity:** whoever can edit the pod can change a
+  container's image **later**, in the same pod; the uid and gid stay (the spec fixes them), but the new
+  image's `/etc/group` can add group 61000. Nobody looks again then. The group alone names no
+  sensor (that needs its uid) nor opens its `/proc` (it is not dumpable). The check also trusts the pod's
+  `status`, which the namespace's `edit` role must not write. The
   policy's own rules are also tested on kind with the namespace's enforcement in place;
   `procMount: Unmasked` is refused first by the API's own validation.
+- **The sensor's log is read by name, so whose it is gets checked.** `pods/log` names a pod and a
+  container, never a uid, and does not say that the container is ephemeral. Whoever can write pods in
+  the namespace could delete the target, make another with its name and a normal container
+  `br-sensor-<session>`, and print lines as the sensor (found in a security review). The controller
+  reads the pod before each connection, again once the log is open and before its first line is taken,
+  and every 5 s while lines come: it must have the uid the attach patch tested and hold the sensor as
+  an ephemeral container. Otherwise no line is recorded, heartbeats and inventories included, and the
+  sensor's loss is declared (UNAVAILABLE `target_gone`); while the pod cannot be read nothing is
+  recorded either (`stream_unavailable`). No sensor of an extended session joins a pod made again: the
+  hunt is of one pod.
+- **The pod uid is the controller's word.** The uid in `sensors_ready` and in each inventory is what
+  the controller says. The engine checks its form, not its truth: a compromised controller can write
+  any uid, as it can forge heartbeats.
 - **One sensor per pod, from the pod's memory.** An ephemeral container has no resources of its
   own: the sensor runs in the target pod's cgroup and draws on its memory limit. Measured on
   kind (2026-12-13, the benign agent, 64 MiB limit): the sensor process's resident set is about
@@ -846,7 +901,13 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   extension only moves the read deadline; the next sensor is attached when the current one
   terminates, the session was extended and is still live, and fewer than 4 sensors followed
   (DEGRADED `handover_gap_<n>`; UNAVAILABLE `extension_sensor_not_attached` if that attach
-  fails). A pod with no memory headroom may be
+  fails). The suspect chooses when its container restarts: one that is between two runs at that moment
+  is waited for, at most 6 minutes in all, declared DEGRADED `extension_sensor_delayed`, whether it
+  ended before the next sensor was attached or on seeing it (that sensor is then used, never a second
+  one); one that is still not running then leaves the session without a sensor, declared
+  (`extension_sensor_not_attached`, or `sensor_left_attached` if the sensor is in the pod). At the
+  open a target that is not running is refused at once, and one that ends on seeing the sensor is
+  waited for within the 30 s of the attach. A pod with no memory headroom may be
   OOM-killed by the sensor: a declared risk. A compromised controller is bounded to one sensor
   per pod by the same policy.
 - **The evidence has a quota.** The evidence volume is a 1 GiB `emptyDir`. The engine keeps one
@@ -861,11 +922,25 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   (`event_too_large`), and the unsigned `session.extension_request` and `proposals.show` write at
   most 128 checkpoints per session (`checkpoint_limit`). A spent quota refuses new sessions and
   events until the evidence is copied out and the pod restarted (an availability limit). The
-  quota is shared by every session, and the observed agent can spend it: the sensor's limits
-  (50 events a second, 50 MB a sensor) count normalized bytes, while the quota counts a 4 KiB
-  block for each stored event (about 800 bytes), so one agent that churns sockets can spend about
-  half the quota (about 400 MiB) in about 35 minutes, and two such hunts the rest (seen in an
-  adversarial review; charging the sensor's limits in blocks is carried to TASK-027, before it runs hostile agents). Every
+  quota is shared by every session, and the observed agent can spend part of it: the sensor's limits
+  (50 events a second, 50 MB a sensor) are charged in the same 4 KiB blocks, so one agent spends at
+  most 50 MB, about a sixteenth (before TASK-026 they counted bytes, and one could spend half in
+  35 minutes). **The other side: a noisy agent blinds its own hunt sooner.** Of the 50 MB, 34 MB are for
+  its `exec` and `net` events, about 8 300 of them: at 50 a second they are gone in a little under 3
+  minutes (it took about 21 before). From then on none is stored in that session, and no extension
+  gives them back. It is declared (DEGRADED `limit_exceeded`, then a count a minute), so a window after
+  it is `no_evidence`, never clean. The other 16 MB are kept for inventories (11.9 MB) and heartbeats
+  (4.1 MB), which have their own rate too, so a containment can still be verified. Past 4 hours of an
+  extended session, an agent that keeps its inventories as large as they can be can spend their part.
+  The heartbeats' lasts the 8 hours: it takes one every 29 s. The sensor also sends one at once when
+  something stops or starts, which an agent can make happen at every scan; those are charged to the
+  events' part, and dropped once it is spent. Until the next one is stored the suspension is then
+  `unverified`, never still. The controller reads the sensor's log in order, so it sheds the `exec`
+  and `net` lines over 75 a second (300 at once), which the session would drop (DEGRADED `events_shed`):
+  a flood does not make the heartbeats late, and the counts of `limit_exceeded` are then of what
+  reached the session, not of all that ran. **The 768 MiB are shared and reserve nothing for the
+  heartbeats**: about 16 sessions that spend their 50 MB leave every other one without them
+  (`evidence_quota`, declared). Every
   container has CPU and memory requests and limits, so the pod is never `BestEffort`.
 - **The order receivers bound their peers.** The granter's and the actuator's HTTP receivers cut a
   request not sent whole within 2 s and serve at most 16 at once. With all of them busy, a new
@@ -888,11 +963,14 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   is the granter's reaper: it deletes a session binding at its `expires-at` (the session's TTL,
   at most 4 hours, longer with signed extensions) or 8 hours after its creation, checking every
   15 s, and works with the controller down. The window between a lost revoke and the reaper is
-  not small. An engine that restarts empty (its pod deleted mid-session) holds no session: the
-  old session's binding and Role stay until their expiry, the new controller pod can still read
-  the old target's log through them, and every new open in that namespace is refused
-  (`attach_invalid`, two observe bindings) until the reaper deletes them. Revoking the orphans
-  at the engine's start is carried to TASK-027, before it runs hostile agents.
+  not small. An engine process that restarts finds the sessions the dead one left open, unsealed
+  on the evidence volume, and asks for the revoke of each before it answers anything (TASK-026, D26),
+  until the granter acknowledges it or 8 hours pass from the session's opening. One whose
+  `session.json` cannot be read, or whose folder is a link (never followed), is left to the reaper and
+  listed so in `status` (`scope_unreadable`). If the whole **pod** is made again, its evidence volume
+  goes with it and the new engine knows of no session: the old binding and Role stay until their
+  expiry, the new controller pod can still read the old target's log through them, and every new open
+  in that namespace is refused (`attach_invalid`, two observe bindings) until the reaper deletes them.
 - **The contain binding outlives the action** until the session closes, is aborted or expires.
 - **An abort or the emergency-shutdown runbook does not revert containment.** A suspended or
   isolated pod stays so until a person reverts it.
@@ -979,8 +1057,12 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   itself, and nobody is notified yet. An `exec` by a person into a suspended pod is a loss
   too. **Once the session closes, whichever way, nobody watches**: what was contained stays in
   place, and a person must look at it. **The same happens when the engine restarts**: its sessions
-  are gone, what they contained stays in place with nobody looking, and no event says so, since
-  there is nowhere to leave one yet.
+  are gone and what they contained stays in place with nobody looking. The next engine says so in
+  `status` (`orphans`) and, if the evidence is intact, in a last event of the session,
+  `engine_restarted` (`containment: not_watched`). That evidence is never sealed: the chain shows that
+  nothing before that event changed, and no manifest says that nothing is missing after it. The event
+  is written whole beside the evidence and placed at once, so a full disk or another death leaves the
+  evidence as it was (`event: not_recorded`). If the pod is made again, nothing says it.
 - **What the pod sensor sees, and when it is silent.** The sensor polls `/proc` every 2 s or
   more: shorter-lived processes are not seen (its AVAILABLE status says so). A scan's work is
   bounded whatever the agent runs: a process's argv is parsed and redacted once, when the

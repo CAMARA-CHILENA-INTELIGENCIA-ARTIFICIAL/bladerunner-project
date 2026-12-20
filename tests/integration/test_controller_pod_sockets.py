@@ -110,5 +110,7 @@ def test_another_uid_is_not_answered_on_either_socket(cluster: Cluster) -> None:
     assert _ask(cluster, "controller", ENGINE_SOCKET, "status", {})["result"] == {
         "sessions": [],
         "pending_revokes": [],
+        "orphans": [],
+        "orphans_total": 0,
         "cchia": "on" if cchia_is_on(cluster) else "off",
     }

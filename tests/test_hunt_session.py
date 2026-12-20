@@ -937,6 +937,7 @@ def test_ordinary_source_names_are_accepted(source: str) -> None:
         "containment_verified",
         "containment_active",
         "limit_exceeded",
+        "engine_restarted",
         "Transition",
         "transition ",
         "transition\u200b",

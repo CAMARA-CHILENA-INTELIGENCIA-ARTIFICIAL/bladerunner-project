@@ -15,7 +15,7 @@ import pytest
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.hunt.lifecycle import State
 from bladerunner.policy.engine import DecisionRefused
-from tests.operator_rig import FakeContainmentChecker, OperatorRig
+from tests.operator_rig import CONTAINED, FakeContainmentChecker, OperatorRig
 
 WHOLE = (
     "resume_not_needed",
@@ -112,6 +112,7 @@ def test_a_containment_that_held_leaves_the_session_hunting(make: Make) -> None:
     assert rig.call("session.close", session_id=session_id, actor="alice") == {
         "state": "closed",
         "closed_by": "close",
+        "containment": [CONTAINED],
     }
 
 
@@ -128,7 +129,7 @@ def test_a_session_that_cannot_go_on_keeps_its_containment_to_conclude(
     session_id = contained(rig)
     assert rig.sessions.session(session_id).state is State.VERIFYING  # type: ignore[union-attr]
     closed = rig.call("session.close", session_id=session_id, actor="alice")
-    assert closed == {"state": "closed", "closed_by": "conclude"}
+    assert closed == {"state": "closed", "closed_by": "conclude", "containment": [CONTAINED]}
 
 
 def test_the_bytes_to_sign_name_the_pod_and_what_was_applied(make: Make) -> None:
@@ -287,3 +288,80 @@ def test_a_release_that_breaks_is_logged_and_never_kills_its_thread(
     monkeypatch.setattr(rig.sessions.engine(session_id), "carry_release", broken)
     send(rig, session_id, request)
     assert "RuntimeError" in caplog.text and "secret text" not in caplog.text
+
+
+# --- closing on a containment that does not hold, and a release that cannot start -----------------
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [({"status": "lost"}, "containment_lost"), ({"doubt": ["isolation"]}, "containment_in_doubt")],
+)
+def test_a_close_refuses_a_containment_that_may_not_hold(
+    make: Make, change: dict[str, object], code: str
+) -> None:
+    """I-1: whoever closes must not take the answer for "it held". An abort still closes."""
+    rig = make()
+    session_id = contained(rig)
+    session = rig.sessions.session(session_id)
+    assert session is not None
+    session._containment[0].update(change)
+    assert refused(rig, "session.close", session_id=session_id, actor="alice") == code
+    assert session.state is State.OBSERVING
+    assert rig.call("session.abort", session_id=session_id, actor="alice")["state"] == "closed"
+
+
+def test_an_accepted_close_says_how_each_containment_stands(make: Make) -> None:
+    rig = make(releaser=Releaser(HALF))
+    session_id = contained(rig)
+    send(rig, session_id, ask(rig, session_id)["request"])
+    closed = rig.call("session.close", session_id=session_id, actor="alice")
+    (entry,) = closed["containment"]
+    assert (entry["decision_id"], entry["release"]) == ("dc-1", "partial")
+
+
+def test_no_bytes_to_sign_are_given_where_no_release_would_be_taken(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-1: a containment with no verdict stays in ``verifying``: the person is told before."""
+    from bladerunner.policy.engine import PolicyEngine
+
+    def refuse(self: PolicyEngine, decision: object) -> State:
+        raise DecisionRefused("not_held")
+
+    monkeypatch.setattr(PolicyEngine, "continue_hunt", refuse)
+    rig = make()
+    session_id = contained(rig)
+    asked = refused(rig, "session.release_request", session_id=session_id, actor="carol")
+    assert asked == "not_releasable"
+
+
+def test_no_bytes_to_sign_are_given_while_a_release_runs(make: Make) -> None:
+    jobs: list[Callable[[], None]] = []
+    rig = make(run=lambda job: jobs.append(job) if holding else job())
+    holding = False
+    session_id = contained(rig)
+    holding = True
+    send(rig, session_id, ask(rig, session_id)["request"])
+    asked = refused(rig, "session.release_request", session_id=session_id, actor="carol")
+    assert asked == "release_in_progress"
+
+
+def test_a_release_whose_thread_does_not_start_can_be_signed_again(make: Make) -> None:
+    def run(job: Callable[[], None]) -> None:
+        if failing:
+            raise RuntimeError("can't start new thread")
+        job()
+
+    failing = False
+    rig = make(run=run)
+    session_id = contained(rig)
+    failing = True
+    request = ask(rig, session_id)["request"]
+    with pytest.raises(RequestRefused) as raised:
+        send(rig, session_id, request)
+    assert raised.value.code == "release_not_started"
+    failing = False
+    assert rig.call("session.status", session_id=session_id)["release"]["state"] == "partial"
+    send(rig, session_id, ask(rig, session_id)["request"])
+    assert rig.call("session.status", session_id=session_id)["release"]["state"] == "released"

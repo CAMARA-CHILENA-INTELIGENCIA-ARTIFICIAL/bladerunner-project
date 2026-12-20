@@ -58,6 +58,7 @@ WHOLE = (
     "resume_unverified",
     "isolation_policy_released",
     "quarantine_label_released",
+    "deployment_replicas_1",
     "deployment_released",
     "hpa_released",
 )
@@ -781,6 +782,87 @@ def test_a_pin_whose_prior_value_nobody_recorded_is_left_to_a_person() -> None:
         ("hpa_release_prior_unknown", False),
     ]
     assert spy.spec(DEPLOY_PATH)["paused"] is True
+
+
+@pytest.mark.parametrize("gone", [(DEPLOY_PATH,), (HPA_PATH,), (DEPLOY_PATH, HPA_PATH)])
+def test_a_pin_nobody_answered_for_is_never_taken_for_absent(gone: Sequence[str]) -> None:
+    """L-I1: the pin's answer was lost and somebody deleted the record: the object is held, by us
+    for all we know, so the release is partial and a person looks."""
+    spy = Cluster()
+    for path in gone:
+        del spy.metadata(path)["annotations"][KEY]
+    outcome = released(spy, OrderRelease(True, uncertain=("deployment", "hpa")))
+    assert not outcome.ok
+    assert steps(outcome)[3:] == [
+        ("deployment_release_prior_unknown", False),
+        ("hpa_release_prior_unknown", False),
+    ]
+    assert spy.spec(DEPLOY_PATH)["paused"] is True
+
+
+def test_a_pin_nobody_answered_for_is_done_once_a_person_undid_it() -> None:
+    spy = Cluster()
+    for path in (DEPLOY_PATH, HPA_PATH):
+        del spy.metadata(path)["annotations"][KEY]
+    spy.spec(DEPLOY_PATH)["paused"] = False
+    del spy.spec(HPA_PATH)["behavior"]
+    outcome = released(spy, OrderRelease(True, uncertain=("deployment", "hpa")))
+    assert outcome.ok
+    assert steps(outcome)[3:] == [("deployment_pin_absent", True), ("hpa_pin_absent", True)]
+
+
+def test_what_the_session_never_pinned_is_left_held_and_said() -> None:
+    """Only an isolation was applied: a pause of the owner's is not ours, but it is declared."""
+    spy = Cluster()
+    for path in (DEPLOY_PATH, HPA_PATH):
+        del spy.metadata(path)["annotations"][KEY]
+    outcome = released(spy, OrderRelease(True))
+    assert outcome.ok
+    assert steps(outcome)[3:] == [("deployment_pin_absent", True), ("hpa_pin_absent", True)]
+    assert {"deployment_still_paused", "hpa_still_disabled"} <= set(outcome.notes)
+    assert spy.spec(DEPLOY_PATH)["paused"] is True
+
+
+def test_a_record_somebody_deleted_has_its_own_code_and_the_evidence_rules() -> None:
+    """M-7: whoever paused the object since would lose that pause, so a person must see it."""
+    spy = Cluster()
+    for path in (DEPLOY_PATH, HPA_PATH):
+        del spy.metadata(path)["annotations"][KEY]
+    outcome = released(spy)
+    assert outcome.ok
+    assert {"deployment_record_missing", "hpa_record_missing"} <= set(outcome.notes)
+    assert not {"deployment_record_differs", "hpa_record_differs"} & set(outcome.notes)
+    assert spy.spec(DEPLOY_PATH)["paused"] is False
+
+
+def test_with_no_record_what_was_held_before_the_session_is_left_so_and_said() -> None:
+    spy = Cluster()
+    for path in (DEPLOY_PATH, HPA_PATH):
+        del spy.metadata(path)["annotations"][KEY]
+    both = "hpa_prior_up_disabled_down_disabled"
+    outcome = released(spy, OrderRelease(True, "deployment_prior_paused", both))
+    assert outcome.ok
+    assert steps(outcome)[3:] == [("deployment_left_paused", True), ("hpa_left_disabled", True)]
+    assert spy.spec(DEPLOY_PATH)["paused"] is True
+
+
+def test_a_release_says_the_scale_it_finds_and_leaves_it() -> None:
+    spy = Cluster()
+    spy.spec(DEPLOY_PATH)["replicas"] = 50
+    spy.spec(HPA_PATH).update({"minReplicas": 9, "maxReplicas": 99})
+    outcome = released(spy)
+    assert outcome.ok
+    assert {"deployment_replicas_50", "hpa_bounds_9_99"} <= set(outcome.notes)
+    assert spy.spec(DEPLOY_PATH)["replicas"] == 50
+    assert (spy.spec(HPA_PATH)["minReplicas"], spy.spec(HPA_PATH)["maxReplicas"]) == (9, 99)
+
+
+@pytest.mark.parametrize(
+    "uncertain", [("pod",), ("hpa", "deployment"), ("hpa", "hpa"), "hpa", ["hpa"]]
+)
+def test_an_order_names_the_uncertain_pins_once_and_in_order(uncertain: Any) -> None:
+    with pytest.raises(ValueError, match="malformed release"):
+        OrderRelease(True, uncertain=uncertain)
 
 
 # --- the whole ------------------------------------------------------------------------------------

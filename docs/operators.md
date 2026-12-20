@@ -93,6 +93,9 @@ bladerunner approve promote.json --key ~/.ssh/carol_ed25519
 cat promote.json promote.json.sig | ctl hunt promote SESSION --actor carol --signed
 ctl hunt status [SESSION]
 ctl hunt abort SESSION --actor alice     # stops everything now; it does not revert a containment
+ctl hunt release SESSION --actor carol --request > release.json         # undo a containment: signed
+bladerunner approve release.json --key ~/.ssh/carol_ed25519
+cat release.json release.json.sig | ctl hunt release SESSION --actor carol --signed
 ctl hunt close SESSION --actor alice     # an idle session, or one whose containment held
 ctl hunt extend SESSION --seconds 600 --actor carol --request > extend.json
 bladerunner approve extend.json --key ~/.ssh/carol_ed25519
@@ -121,8 +124,9 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   for an abort, so a burst of signed commands (each may take up to 30 seconds) cannot fill it.
   If the controller does not answer at all, use the emergency-shutdown runbook.
 - `hunt close` refuses a session with an action in progress or a containment that was not
-  verified, that was lost since, or that the last look could not verify whole (`not_closable`): wait
-  for the next look if a source was silent, or use `hunt abort`. A suspension takes about a minute
+  verified (`not_closable`), that was lost since (`containment_lost`), or that the last look could
+  not verify whole (`containment_in_doubt`): wait for the next look if a source was silent, release
+  it, or use `hunt abort`. An accepted close answers how each containment stands (`containment`). A suspension takes about a minute
   to be verified. `containment_verified` says the rung reached, with `suspension_reason` when
   only the isolation held; one that nobody could read is `containment_unverified`, and the session
   closes at its verifying deadline.
@@ -131,6 +135,25 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   `containment_lost` (something does not hold any more) and `containment_rechecked` (a source went
   silent, or came back) in the evidence. Once the session closes, or the engine restarts, nobody
   watches it.
+- After an engine restart, look at `orphans` in `bladerunner-ctl hunt status`: the sessions it found
+  open. Their rights are revoked, what they contained is still contained and unwatched, and their
+  evidence ends in `engine_restarted`, unsealed. Look at each target and decide by hand.
+- `extension_sensor_delayed` after `hunt extend`: the target's container was restarting when the next
+  sensor was due, or ended when it came. It is tried again for 6 minutes; then
+  `extension_sensor_not_attached`, or `sensor_left_attached`, says that the session goes on without a
+  sensor: nothing it sees from there is "clean".
+- `sensor_left_attached` as the answer of `hunt start`: the sensor is in the pod, and the controller
+  could not confirm in 30 s who runs beside it, so nobody reads it and the session was aborted. The
+  controller's log says why (`target_identity_unknown`: a container that keeps ending, or whose image
+  changed; `target_runs_as_sensor_uid`: one that now has the sensor's uid or group). **An agent that
+  ends its process when it sees the sensor gets this result: treat it as a sign.** Another `hunt start` on that pod is
+  refused (`sensor_running`) until the sensor ends, 4 hours at most. To hunt sooner, the pod must be
+  made again, which loses what it holds: first take what you need from it, and if the agent is
+  suspected isolate it by hand (a network policy on its label), then delete the pod and start the hunt
+  on the one that takes its place. `attach_unconfirmed` is the same with a sensor that may not be
+  there: look at the pod's `ephemeralContainers`.
+- `events_shed`: the target starts processes or connections faster than the hunt takes them. The
+  heartbeats and inventories still come; the missing events are not "nothing happened".
 - A loss does not lower the ladder. Before you sign the next rung, read `containment` in the answer
   of `proposals show`: each entry has its `status` and, if any, what was `lost` and what is in
   `doubt`.
@@ -146,8 +169,9 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
 - M1 hunts **one session per namespace at a time**. A `hunt start` in a namespace that already has
   one, also on another pod, is refused with `attach_invalid`: nothing is attached, the new session
   is aborted on the record and the open one goes on. Close or abort that one first. The same refusal
-  can follow an engine that restarted with a session open, until the granter's reaper deletes
-  what is left of it.
+  can follow an engine that restarted with a session open, until its revoke is acknowledged
+  (`revoke: revoked` in `orphans`); if the whole pod was made again, until the granter's reaper
+  deletes what is left of it.
 - Nothing checks while a session lives that `bladerunner-reserved-exec`, which keeps everybody out
   of the sensor's container, is still in place. Before a hunt, and after any change to the admission
   policies or to the huntable namespaces, run:
@@ -184,6 +208,30 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   marked as promoted. On the local kind cluster the key `deploy/kind/up.sh` makes under
   `.tools/` signs for `kind-operator@operator`; it is a test key and a real deployment never
   lists it.
+- `hunt release` undoes what the session contained, with a signature of a role allowed to
+  (`release_containment`: `operator` and `security` in the default policy; no other right implies
+  it). The bytes name the contained pod by its UID, the decisions applied, a checkpoint and the
+  session's expiry. A signature that expired, was used, or is of another session or containment is
+  refused (`release_rejected`; the reason is in the evidence), and every new attempt, also after a
+  partial one, needs a new signature. It works in `observing` and `proposal`, so a containment
+  that held leaves the session hunting; `nothing_applied` means there is nothing to undo.
+  The actuator resumes the agent, deletes the isolation policy, removes the quarantine label and
+  puts the Deployment and the HPA back to the values in the evidence, in that order, and stops at
+  the first step whose effect it does not see. A Deployment paused before the session stays
+  paused. If the pod was replaced, the steps that need it are `*_not_applicable`.
+  Where the record of a pin was deleted the evidence's value is restored all the same, with
+  `*_record_missing`: that may remove a pause the owner put there since on purpose. A pin whose
+  answer was lost, on an object still held, is never taken for absent: the release is partial.
+  A containment in `verifying` gives no bytes to sign (`not_releasable`). It stays there with no
+  verdict while an earlier Calico policy lives in the namespace (`earlier_policy_present`), or after
+  a single reading that failed: the verification is not repeated in M1. Its way out is the abort and
+  the runbook. A release that could not start (`release_not_started`) spent its signature: sign
+  again.
+  `hunt status` shows it under `release`: `released`, or `partial` with the steps done and the
+  code that stopped it (what to do with each is in the
+  [runbook](runbooks/emergency-shutdown.md)). `resume_unverified` means the signal was sent and
+  nobody has seen the agent run yet: the sensor says so later, in `release_rechecked`. A release
+  with a dead sensor is not blocked, and stays `resume_unverified`.
 - There is no `decide` or `execute` command: the engine decides, and acts only on what a person
   signed.
 

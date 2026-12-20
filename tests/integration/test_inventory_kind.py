@@ -87,7 +87,7 @@ def test_a_suspended_pod_counts_zero_and_the_inventory_precedes_authorize(
         return _of(found.events(session_id), "heartbeat")
 
     try:
-        assert sensors.attach(opened) == "probe"
+        assert sensors.attach(opened).target_container == "probe"
         sensors.start(session_id)
         until(
             lambda: bool(beats()) and bool(_of(found.events(session_id), "inventory")),
