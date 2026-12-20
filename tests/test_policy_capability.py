@@ -6,6 +6,7 @@ the expiry, the single use of the nonce and that it executes that kind of order 
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import logging
 import pickle
@@ -437,6 +438,7 @@ def test_an_act_order_carries_its_scope_its_isolation_and_when_it_was_issued(
         "replicaset": {"name": "agent-7d9f", "uid": "1111-aaaa"},
         "deployment": {"name": "agent", "uid": "2222-bbbb"},
         "hpa": {"name": "agent-hpa", "uid": "3333-cccc"},
+        "gitops": [],
     }
     assert fields["isolation"] == {"form": isolation.form, "hash": isolation.hash}
     assert _verifier().verify(sign_order(K_ACT, order)) == order
@@ -449,6 +451,7 @@ def test_an_owner_that_does_not_exist_is_named_as_null() -> None:
         "replicaset": None,
         "deployment": None,
         "hpa": None,
+        "gitops": [],
     }
     assert _verifier().verify(sign_order(K_ACT, order)) == order
 
@@ -608,6 +611,7 @@ def test_a_release_order_carries_what_the_evidence_says_was_applied() -> None:
         "hpa": "hpa_prior_up_max_down_min",
         "uncertain": [],
         "gitops": [],
+        "gitops_uncertain": [],
     }
     unsure = _order(action="release_containment", release=OrderRelease(True, uncertain=("hpa",)))
     assert _releasing().verify(sign_order(K_ACT, unsure)) == unsure
@@ -618,9 +622,21 @@ def test_a_release_order_carries_what_the_evidence_says_was_applied() -> None:
 
 
 @pytest.mark.parametrize(
+    "flux", [["hpa"], ("deployment", "hpa"), ("deployment", "deployment"), ("pod",)]
+)
+def test_only_the_pinned_owners_of_the_scope_are_said_to_be_flux_s(flux: object) -> None:
+    owners = dataclasses.replace(SCOPE, hpa=None)
+    with pytest.raises(ValueError):
+        dataclasses.replace(owners, gitops=flux)
+    order = _order(scope=dataclasses.replace(SCOPE, gitops=("deployment", "hpa")))
+    assert order.fields()["scope"]["gitops"] == ["deployment", "hpa"]  # type: ignore[index]
+    assert _verifier().verify(sign_order(K_ACT, order)) == order
+
+
+@pytest.mark.parametrize(
     "value", [None, "hpa", ["pod"], ["hpa", "deployment"], ["hpa", "hpa"], [["hpa"]]]
 )
-@pytest.mark.parametrize("field", ["uncertain", "gitops"])
+@pytest.mark.parametrize("field", ["uncertain", "gitops", "gitops_uncertain"])
 def test_a_release_order_with_another_list_of_pins_is_refused(field: str, value: object) -> None:
     from bladerunner.hunt.canonical import canonical
 

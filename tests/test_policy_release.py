@@ -211,6 +211,7 @@ def test_the_order_carries_what_the_evidence_says_was_there_before() -> None:
         "hpa": "hpa_prior_up_max_down_min",
         "uncertain": [],
         "gitops": [],
+        "gitops_uncertain": [],
     }
     assert order["exp"] - order["issued_at"] == capability.SUSPEND_ORDER_TTL_S
     (written,) = held.written("containment_released")
@@ -604,6 +605,7 @@ def test_the_order_names_the_pins_nobody_answered_for() -> None:
         "hpa": None,
         "uncertain": ["deployment", "hpa"],
         "gitops": [],
+        "gitops_uncertain": ["deployment", "hpa"],
     }
 
 

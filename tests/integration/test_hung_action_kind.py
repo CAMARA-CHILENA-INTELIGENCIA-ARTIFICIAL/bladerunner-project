@@ -8,8 +8,9 @@ fails, and the suspension as a whole would need more than its deadline. Two ways
 
 * left alone, it ends by its own deadline (``partial_deadline_exceeded``: the pins were written),
   with an answer the engine still waits for, and the session then closes by its TTL;
-* with the TTL expiring while it hangs, the session closes at once, without waiting for it, and the
-  actuator stops at its next call instead of going on to its deadline."""
+* with the TTL expiring while it hangs, its first pin already written, the session closes at once,
+  without waiting for it, and the actuator stops at its next call instead of going on to its
+  deadline: what it wrote stays, and it isolates and stops nothing."""
 
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ from typing import Any
 import pytest
 
 from bladerunner.hunt.lifecycle import State
-from bladerunner.k8s.client import KubeClient
+from bladerunner.k8s.client import ApiConfig, KubeClient
 from bladerunner.policy.capability import ACTUATOR_CLIENT_TIMEOUT_S, SUSPEND_DEADLINE_S
 from bladerunner.policy.remote import SUSPEND_WAIT_S
 from tests.integration.cluster import AGENTS, SYSTEM, Cluster
@@ -50,10 +51,19 @@ class _Slow(KubeClient):
 
     calls = 0
 
+    def __init__(self, config: ApiConfig) -> None:
+        super().__init__(config)
+        self.wrote = threading.Event()
+
     def _request(self, *args: Any, **kwargs: Any) -> Any:
         self.calls += 1
         time.sleep(SLOW_S)
         return super()._request(*args, **kwargs)
+
+    def patch(self, *args: Any, **kwargs: Any) -> Any:
+        answer = super().patch(*args, **kwargs)
+        self.wrote.set()
+        return answer
 
 
 @pytest.fixture
@@ -94,7 +104,7 @@ def test_a_session_whose_ttl_expires_under_a_hung_action_closes_at_once(
     cluster: Cluster, slow_desk: tuple[Desk, _Slow], scene: Scene
 ) -> None:
     desk, client = slow_desk
-    session, _, pod = _hunted(cluster, desk, scene)
+    session, name, pod = _hunted(cluster, desk, scene)
     session_id, metadata = session.info.session_id, pod["metadata"]
     errors: list[str] = []
 
@@ -106,7 +116,8 @@ def test_a_session_whose_ttl_expires_under_a_hung_action_closes_at_once(
 
     thread = threading.Thread(target=hang)
     thread.start()
-    until(lambda: client.calls >= 2, 30, "the action to hang")
+    assert client.wrote.wait(SUSPEND_DEADLINE_S), client.calls
+    assert thread.is_alive()
     expired = time.monotonic()
     session._expires_at = datetime.now(timezone.utc)
     until(lambda: bool(_events(desk, session_id, "containment_active")), 5, "the close")
@@ -121,3 +132,5 @@ def test_a_session_whose_ttl_expires_under_a_hung_action_closes_at_once(
     time.sleep(2 * SLOW_S)
     assert client.calls == calls  # the cancel reached the actuator: it made no other call
     assert not _policy_there(cluster, session_id)
+    assert cluster.get("deployment", name, "-n", AGENTS)["spec"]["paused"] is True
+    assert "behavior" not in cluster.get("hpa", name, "-n", AGENTS)["spec"]

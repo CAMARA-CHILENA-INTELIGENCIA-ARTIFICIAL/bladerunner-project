@@ -137,6 +137,7 @@ def test_the_most_a_suspend_can_say_leaves_room_under_the_limit() -> None:
     spy = _spy()
     for name in BOTH:
         _labelled(spy, name)
+    _obj(spy, HPA_PATH)["spec"].update(minReplicas=1, maxReplicas=3)
     real = spy.patch
 
     def forgetful(path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
@@ -148,7 +149,7 @@ def test_the_most_a_suspend_can_say_leaves_room_under_the_limit() -> None:
     spy.patch = forgetful  # type: ignore[method-assign]
     order = suspend_order(gitops=BOTH)
     cluster = ScopedCluster(spy, order, lambda _write: None, lambda: None, lambda _exc: None)
-    notes = _pins(cluster, order)
+    notes = _pins(order, cluster)
     assert len(notes) == len(set(notes)) == 10, notes
     isolation, stop = 5, 3
     assert len(notes) + isolation + stop < MAX_NOTES
@@ -326,6 +327,8 @@ def test_a_doubt_of_whose_it_is_outlives_a_second_suspension(
     bench.propose()
     bench.authorize()
     bench.finish_action(detail="suspended_and_isolated", notes=second, signal=True)
+    bench.driver.verified()
+    bench.driver.continue_hunt()
     plan = start_release(bench)
     assert (plan.uncertain, plan.gitops, plan.gitops_uncertain) == ((), ours, doubt)
     (started,) = bench.events("release_started")

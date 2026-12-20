@@ -875,7 +875,11 @@ def test_the_codes_are_identifier_codes_and_each_is_classified() -> None:
     one of the four classes or among those the module declares as neither."""
     from bladerunner.k8s.actuator import Outcome
 
-    names = {"DISABLED", "PIN_ANNOTATION_PREFIX"}  # and the parts of the scope it imports
+    names = {
+        "DISABLED",
+        "FLUX_DISABLED",
+        "PIN_ANNOTATION_PREFIX",
+    }  # and the parts of the scope it imports
     codes = {
         v
         for k, v in vars(pins).items()

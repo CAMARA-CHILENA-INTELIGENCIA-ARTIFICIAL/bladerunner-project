@@ -339,7 +339,7 @@ def test_outcome_notes_are_bounded_codes() -> None:
     assert Outcome(True, "x").notes == ()
     from bladerunner.k8s.actuator import MAX_NOTES
 
-    assert MAX_NOTES == 16  # a suspend: the pins, the isolation and the stop (b9)
+    assert MAX_NOTES == 24  # a suspend: the pins, the isolation and the stop (b9)
     too_many = tuple(f"n{i}" for i in range(MAX_NOTES + 1))
     for notes in (("Bad",), ("a", "a"), too_many, ["a"]):
         with pytest.raises(ValueError):

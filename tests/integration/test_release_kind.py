@@ -152,14 +152,18 @@ def checked_desk(
     yield from _desk(cluster, urls, tmp_path, approval_keys, checked=True)
 
 
-def _hunted(cluster: Cluster, desk: Desk, scene: Scene) -> tuple[HuntSession, str, dict[str, Any]]:
-    """A Deployment with an HPA whose one pod probes the peer, under a promoted session."""
+def _hunted(
+    cluster: Cluster, desk: Desk, scene: Scene, labels: dict[str, str] | None = None
+) -> tuple[HuntSession, str, dict[str, Any]]:
+    """A Deployment with an HPA whose one pod probes the peer, under a promoted session.
+    ``labels`` go on both objects."""
     name = f"it-rk-rel-{secrets.token_hex(3)}"
     scene.names.append(name)
     workload = _deployment(
         name, cluster.image(), scene.peer_ip, replicas=1, evict=False, share=True, script=PROBE
     )
     for obj in (workload, _hpa(name, 1)):
+        obj["metadata"].setdefault("labels", {}).update(labels or {})
         done = cluster.create(obj)
         assert done.returncode == 0, done.stderr
     (pod,) = _running(cluster, name, 1)
@@ -583,14 +587,11 @@ def test_no_suspension_starts_while_a_release_runs(
     assert "T" not in _states(cluster, metadata["name"])
 
 
-def test_pins_whose_answer_was_lost_are_never_taken_for_absent(
-    cluster: Cluster, desk: Desk, scene: Scene, monkeypatch: pytest.MonkeyPatch
+def _contained_unanswered(
+    desk: Desk, session: HuntSession, pod: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """L-I1: the suspension is applied and its answer never comes; then somebody deletes the
-    records. The release is partial, and a person ends it as the runbook says."""
-    session, name, pod = _hunted(cluster, desk, scene)
-    session_id, metadata = session.info.session_id, pod["metadata"]
-    real = remote._post
+    """A suspension that is applied and whose answer never comes."""
+    metadata, real = pod["metadata"], remote._post
 
     def lost(*args: Any) -> Any:
         real(*args)
@@ -601,9 +602,19 @@ def test_pins_whose_answer_was_lost_are_never_taken_for_absent(
         result, verified = desk.hunt.suspend(session, metadata["name"], metadata["uid"])
     assert (result.ok, result.detail) == (False, remote.REMOTE_UNANSWERED)
     assert verified.held
-    engine = desk.hunt.sessions.engine(session_id)
+    engine = desk.hunt.sessions.engine(session.info.session_id)
     assert engine is not None
     engine.continue_hunt(desk.hunt.decision)
+
+
+def test_pins_whose_answer_was_lost_are_never_taken_for_absent(
+    cluster: Cluster, desk: Desk, scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L-I1: the suspension is applied and its answer never comes; then somebody deletes the
+    records. The release is partial, and a person ends it as the runbook says."""
+    session, name, pod = _hunted(cluster, desk, scene)
+    session_id = session.info.session_id
+    _contained_unanswered(desk, session, pod, monkeypatch)
     key = f"bladerunner.io/pin-{session_id}"
     for kind in ("deployment", "hpa"):
         assert key in cluster.get(kind, name, "-n", AGENTS)["metadata"]["annotations"]
