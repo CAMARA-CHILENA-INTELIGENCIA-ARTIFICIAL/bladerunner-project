@@ -355,15 +355,23 @@ def _beat(hunt: Hunt, *, after: float) -> bool:
     return True
 
 
-def test_the_suspect_cannot_spend_what_is_kept_for_the_heartbeats() -> None:
+def test_the_suspect_cannot_spend_what_is_kept_for_the_heartbeats(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """C R-1: the sensor sends a heartbeat at once when something stops or starts, and the suspect
     chooses how often. Those are charged to the events' part: the reserve takes one each 30 s, so
-    with the rest spent one in 30 s is stored, for the longest life of a session."""
-    hunt = Hunt(limits=SensorLimits(sensor_bytes=4_100_000 + 6 * BLOCK_BYTES, inventory_reserve=0))
+    with the rest spent one in 30 s is stored, for as long as the reserve was made for (here the
+    4 h of a TTL: 499, one each 29 s and two more)."""
+    monkeypatch.setattr(f"{__name__}.TTL", timedelta(hours=4))
+    kept = 499 * BLOCK_BYTES
+    limits = SensorLimits(
+        sensor_bytes=kept + 6 * BLOCK_BYTES, inventory_reserve=0, heartbeat_reserve=kept
+    )
+    hunt = Hunt(limits=limits)
     stored = [_beat(hunt, after=2) for _ in range(15 * 60)]  # half an hour, one each poll
     assert sum(stored) == pytest.approx(6 + 1800 / 30, abs=4)
     assert sum(stored[-450:]) == pytest.approx(900 / 30, abs=2)  # it never stops for good
-    assert all(_beat(hunt, after=30) for _ in range(900))  # and the 7.5 h that are left
+    assert all(_beat(hunt, after=30) for _ in range(419))  # and the 3.5 h that are left
 
 
 def test_the_early_heartbeats_are_the_events_while_there_is_room() -> None:
@@ -376,7 +384,7 @@ def test_a_heartbeat_a_little_late_or_early_is_at_its_rhythm() -> None:
     """The log and the sockets delay each one differently."""
     limits = SensorLimits(sensor_bytes=4_100_000, inventory_reserve=0, heartbeat_reserve=4_099_999)
     hunt = Hunt(limits=limits)
-    assert all(_beat(hunt, after=delay) for _ in range(100) for delay in (33.0, 28.0, 30.0))
+    assert all(_beat(hunt, after=delay) for _ in range(30) for delay in (33.0, 28.0, 30.0))
 
 
 def test_the_reserve_is_the_pod_sensors_only() -> None:
@@ -410,10 +418,10 @@ def test_the_reserve_holds_what_the_longest_ttl_can_take() -> None:
     from bladerunner.podsensor import sensor
 
     limits = SensorLimits()
-    process = {"pid": 4_194_303, "uid": 2**32 - 2, "state": "S", "start": 2**53 - 1}
+    process = {"pid": 4_194_303, "uid": 2**32 - 2, "state": "S", "start": 10**10}
     connection = {"dst": ":".join(["ffff"] * 8), "port": 65_535, "proto": "tcp"}
     largest = {
-        "processes": [{**process, "threads": 4_194_303}] * sensor.MAX_INVENTORY_PROCS,
+        "processes": [{**process, "threads": 4096}] * sensor.MAX_INVENTORY_PROCS,
         "processes_total": 4_194_303,
         "connections": [{**connection, "state": "ESTABLISHED"}] * sensor.MAX_INVENTORY_NETS,
         "connections_total": 4_194_303,

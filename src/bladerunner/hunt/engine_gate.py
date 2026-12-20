@@ -13,6 +13,7 @@ import copy
 import hmac
 import re
 from collections.abc import Callable, Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, NoReturn, TypeVar, cast
 
 from bladerunner.hunt.canonical import canonical
@@ -26,7 +27,7 @@ from bladerunner.hunt.gate import (
     new_binding,
     possibly_applied,
 )
-from bladerunner.hunt.heartbeats import HEARTBEAT, Beat, add_beat, read_beat
+from bladerunner.hunt.heartbeats import HEARTBEAT, Beat, add_beat, read_beat, with_lost
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.pre_action import (
     INVENTORY,
@@ -98,6 +99,7 @@ class _EngineGate:
     _inventory: Inventory | None = None
     _inventory_dropped = False  # one came after it and was not stored
     _beats: tuple[Beat, ...] = ()  # the pod sensor's last heartbeats, stored (``hunt.heartbeats``)
+    _beats_lost: Mapping[str | None, float] = MappingProxyType({})  # when, by sensor
 
     # The suspensions whose own last look could not verify them (``engine_rechecked``).
     _unsettled: frozenset[str] = frozenset()
@@ -418,11 +420,11 @@ class _EngineGate:
         )
 
     def engine_beats(self, binding: EngineBinding) -> tuple[Beat, ...]:
-        """The pod sensor's last heartbeats, as they were stored. No lock and no write: the
+        """The pod sensor's last heartbeats, as they were stored or lost. No lock and no write: the
         checker asks for them again and again while it waits."""
         if binding is None or binding is not self._binding:
             raise _session.TransitionRejected("the heartbeats are the bound policy engine's")
-        return self._beats
+        return with_lost(self._beats, dict(self._beats_lost))
 
     def engine_lost(
         self,
@@ -651,10 +653,13 @@ class _EngineGate:
     def _observe_noting_drops(
         self, source: str, type: str, payload: Mapping[str, object], sensor: str | None
     ) -> str:
-        """Store an observation; an inventory that is refused is remembered as dropped."""
+        """Store an observation; an inventory or a heartbeat that is refused is remembered as
+        dropped."""
         try:
             return self._observe(source, type, payload, sensor=sensor)
         except Exception:
+            if (source, type) == HEARTBEAT:
+                self._beats_lost = {**self._beats_lost, sensor: self._clock.monotonic()}
             self._inventory_dropped = self._inventory_dropped or (source, type) == INVENTORY
             raise
 

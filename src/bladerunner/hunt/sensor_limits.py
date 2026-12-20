@@ -12,14 +12,23 @@ of one source, so a suspect that starts processes without end would leave the hu
 its own suspension. Part of ``sensor_bytes`` is kept from the first kind, and the second has a
 token bucket of its own, with the same rate:
 
-* ``inventory_reserve``, 18 MB: one inventory a minute for the longest TTL (``MAX_TTL``, 4 h: 240),
-  each as large as a line of the sensor can be (64 KiB, 17 blocks): 16.7 MB;
-* ``heartbeat_reserve``, 4 MB, which inventories do not take either: a heartbeat every 30 s for the
-  longest life of an extended session (``MAX_LIFETIME``, 8 h: 960), one block each: 3.9 MB.
+* ``inventory_reserve``, 11.9 MB: one inventory a minute for the longest TTL (``MAX_TTL``, 4 h:
+  240), each with all that the sensor lists (256 processes and 128 connections, 12 blocks):
+  11.8 MB;
+* ``heartbeat_reserve``, 4.1 MB, which inventories do not take either: a heartbeat every 29 s
+  (``HEARTBEAT_EVERY_S``) for the longest life of an extended session (``MAX_LIFETIME``, 8 h: 993)
+  and ``HEARTBEATS_AT_ONCE`` more, one block each: 4.08 MB.
 
-The other 28 MB are for events, at least 6 800 of them. In a session extended past ``MAX_TTL`` the
+The other 34 MB are for events, at least 8 300 of them. In a session extended past ``MAX_TTL`` the
 inventories last only if they are smaller than the largest, which a suspect can prevent; the
 heartbeats last. The sensor's total is still ``sensor_bytes``.
+
+**Only the heartbeats at their rhythm take the reserve** (review R-1). The sensor also sends one at
+once when something stops or starts, as often as the suspect makes it. One that comes before the
+next is due is charged to the events' part, and is dropped once that is spent. What it said is not
+lost in silence: until the same sensor's next heartbeat is stored its last word is not known
+(``hunt.heartbeats.with_lost``), so a suspension is ``unverified``, and the next one's counters
+(``still_breaks``) say whether something ran between.
 """
 
 from __future__ import annotations
@@ -39,6 +48,10 @@ if TYPE_CHECKING:
 _HEARTBEAT: Final = ("pod", "heartbeat")  # ``hunt.heartbeats.HEARTBEAT``
 _INVENTORY: Final = ("pod", "inventory")  # ``hunt.pre_action.INVENTORY``
 _RESERVED: Final = (_HEARTBEAT, _INVENTORY)
+# The reserve takes one heartbeat each so many seconds: a second less than the sensor sends them
+# (``podsensor.sensor.HEARTBEAT_S``), so that what the log and the sockets delay is not early.
+HEARTBEAT_EVERY_S: Final = 29.0
+HEARTBEATS_AT_ONCE: Final = 2
 
 
 @dataclasses.dataclass(frozen=True)
@@ -56,8 +69,8 @@ class SensorLimits:
     burst: int = 200
     sensor_bytes: int = 50_000_000
     session_bytes: int = 500_000_000
-    inventory_reserve: int = 18_000_000
-    heartbeat_reserve: int = 4_000_000
+    inventory_reserve: int = 11_900_000
+    heartbeat_reserve: int = 4_100_000
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
@@ -68,9 +81,10 @@ class SensorLimits:
         if self.inventory_reserve + self.heartbeat_reserve >= self.sensor_bytes:
             raise ValueError("the reserve must be less than sensor_bytes")
 
-    def room(self, source: str, type: str) -> int:
-        """How far the bytes of ``source`` can go with an event of ``type``."""
-        if source != "pod" or (source, type) == _HEARTBEAT:
+    def room(self, source: str, type: str, due: bool = True) -> int:
+        """How far the bytes of ``source`` can go with an event of ``type``; for a heartbeat,
+        whether one was ``due``."""
+        if source != "pod" or ((source, type) == _HEARTBEAT and due):
             return self.sensor_bytes
         left = self.sensor_bytes - self.heartbeat_reserve
         return left if (source, type) == _INVENTORY else left - self.inventory_reserve
@@ -83,12 +97,14 @@ class _Bucket:
     tokens: float
     refilled: float  # time of the last refill
 
-    def take(self, now: float, limits: SensorLimits) -> bool:
+    def has(self, now: float, rate: float, burst: int) -> bool:
         if now > self.refilled:  # a clock that goes back adds nothing
-            refill = (now - self.refilled) * limits.rate
-            self.tokens = min(float(limits.burst), self.tokens + refill)
+            self.tokens = min(float(burst), self.tokens + (now - self.refilled) * rate)
             self.refilled = now
-        if self.tokens < 1:
+        return self.tokens >= 1
+
+    def take(self, now: float, rate: float, burst: int) -> bool:
+        if not self.has(now, rate, burst):
             return False
         self.tokens -= 1
         return True
@@ -99,6 +115,9 @@ class _SensorUse:
     """What one sensor has used of its limits, and what was dropped. Changed under the lock."""
 
     since: float  # monotonic time of its first observation
+    beats: _Bucket = dataclasses.field(
+        default_factory=lambda: _Bucket(float(HEARTBEATS_AT_ONCE), float("-inf"))
+    )  # the heartbeats that were due, and did not come yet
     buckets: dict[bool, _Bucket] = dataclasses.field(default_factory=dict)
     bytes: int = 0
     signals: int = 0
@@ -115,6 +134,10 @@ class _SensorUse:
     def bucket(self, reserved: bool, limits: SensorLimits) -> _Bucket:
         """The bucket of the reserved events (the module's reserve), or of the rest."""
         return self.buckets.setdefault(reserved, _Bucket(float(limits.burst), self.since))
+
+    def due(self, now: float) -> bool:
+        """Whether a heartbeat that comes now is at the sensor's rhythm, or before it."""
+        return self.beats.has(now, 1 / HEARTBEAT_EVERY_S, HEARTBEATS_AT_ONCE)
 
 
 class _SensorLimits:
@@ -153,12 +176,13 @@ class _SensorLimits:
             self._sources += 1
             use = self._uses[source] = _SensorUse(now)
         # Any event has some bytes: a full counter drops it before it is normalized.
-        if use.bytes >= self._limits.room(source, type):
+        if use.bytes >= self._limits.room(source, type, use.due(now)):
             self._drop(source, use, _session._SENSOR_BYTES, now)
         if self._bytes >= self._limits.session_bytes:
             self._drop(source, use, _session._SESSION_BYTES, now)
         reserved = (source, type) in _RESERVED
-        if not use.bucket(reserved, self._limits).take(now, self._limits):
+        bucket = use.bucket(reserved, self._limits)
+        if not bucket.take(now, self._limits.rate, self._limits.burst):
             self._drop(source, use, _session._RATE, now)
         if use.pending_since is not None and self._report_due(use, now):
             self._report(source, use, now, use.pending_since)
@@ -185,12 +209,15 @@ class _SensorLimits:
             }
         size = stored_bytes(_session._size(event))
         now = self._clock.monotonic()
-        if use.bytes + size > self._limits.room(source, type):
+        due = use.due(now)
+        if use.bytes + size > self._limits.room(source, type, due):
             self._observing.pop(ticket)
             self._drop(source, use, _session._SENSOR_BYTES, now)
         if self._bytes + size > self._limits.session_bytes:
             self._observing.pop(ticket)
             self._drop(source, use, _session._SESSION_BYTES, now)
+        if due and (source, type) == _HEARTBEAT:
+            use.beats.tokens -= 1
         use.bytes += size
         self._bytes += size
         use.signals += len(signals)
