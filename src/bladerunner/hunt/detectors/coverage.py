@@ -14,8 +14,9 @@ came after it (the tail) voids nothing, and a ``not_detected`` claims nothing of
 
 A heartbeat is the pod sensor's ``(pod, heartbeat)``, under the name the session gave its sensor
 (the event's ``sensor``, never a field of the pod's). It proves only if it can be read
-(``hunt.heartbeats``), was stored whole, its scan was whole, and its generation is the current one
-and AVAILABLE.
+(``hunt.heartbeats``), was stored whole, its scan was whole and began within
+``HEARTBEAT_TIMEOUT_S`` of its acceptance (it counted what was there then), and its generation is
+the current one and AVAILABLE.
 
 A generation is one sensor name (``br-sensor-<session>[-<n>]``), started only by the session's
 word: the ``sensors_ready`` transition names the open's sensor, and an ``AVAILABLE`` of source
@@ -139,10 +140,10 @@ def assess(
         coverage = Coverage(ordered[0].seq, ordered[-1].seq, head_seq, head_sha256)
     except VerdictError as error:
         raise CoverageError(str(error)) from None
-    state = _State()
+    state = _State(heartbeat_timeout_s * 1_000_000)
     for event in ordered:
         state.see(event)
-    state.prove(ordered[0], heartbeat_timeout_s * 1_000_000)
+    state.prove(ordered[0])
     assessed = tuple((event.seq, event.sha256) for event in ordered)
     proven = state.proven[-1].seq if state.proven else None
     return CoverageReport(coverage, tuple(sorted(state.gaps)), state.citations(), assessed, proven)
@@ -161,7 +162,8 @@ def ready_sensor(event: ReadEvent) -> tuple[str, str | None] | None:
 
 
 class _State:
-    def __init__(self) -> None:
+    def __init__(self, timeout_us: int) -> None:
+        self.timeout_us = timeout_us
         self.gaps: dict[str, list[ReadEvent]] = {}
         self.generations: dict[str, str] = {}
         self.current: str | None = None
@@ -214,8 +216,11 @@ class _State:
             self.gap("heartbeat_invalid", event)
         elif not beat.complete:
             self.gap("scan_incomplete", event)
-        elif event.sensor == self.current and self.generations.get(event.sensor or "") == (
-            _AVAILABLE
+        elif (
+            event.sensor == self.current
+            and self.generations.get(event.sensor or "") == _AVAILABLE
+            and event.accepted_at is not None
+            and abs(event.accepted_at - beat.scan_start * 1_000_000) <= self.timeout_us
         ):
             self.proofs.append(event)
             self.beat = event
@@ -255,7 +260,8 @@ class _State:
             if said != _AVAILABLE:
                 self.gap("sensor_unavailable" if said == _UNAVAILABLE else "sensor_degraded", event)
 
-    def prove(self, first: ReadEvent, timeout_us: int) -> None:
+    def prove(self, first: ReadEvent) -> None:
+        timeout_us = self.timeout_us
         if not self.generations:
             self.gap("no_sensor_attached", first)
         chain, beat, last = self.proofs, self.beat, self.last

@@ -3,7 +3,7 @@
 """The hash of a proposal's verdicts that a signed approval carries (ADR-012).
 
 A verdict in a proposal is a claim of the proposer, recorded with ``declared_by: "proposer"``,
-unless it cites the event that the detector it names wrote (source ``detectors``, TASK-026) and
+unless it cites only the event that the detector it names wrote (source ``detectors``, TASK-026) and
 that event says ``detected``: it is then ``declared_by: "detectors"`` (``declared_by``). One that
 cites such an event and says otherwise is refused. What was not detected supports nothing,
 whoever says it (``corroborates``). On rungs 3 and 4 the operator sees each
@@ -34,10 +34,12 @@ def declared_by(
 ) -> str | None:
     """Who declared a verdict, or None if it contradicts an event of a detector that it cites.
     ``written``: by citation, the detector and the outcome of each verdict event."""
+    refs = list(refs)
     cited = [written[ref] for ref in refs if ref in written]
     if any(said != (detector, verdict) for said in cited):
         return None
-    return DETECTORS if cited and verdict == DETECTED else PROPOSER
+    # With anything else cited, the verdict is more than what the detector wrote.
+    return DETECTORS if cited and len(cited) == len(refs) and verdict == DETECTED else PROPOSER
 
 
 def corroborates(verdict: str) -> bool:

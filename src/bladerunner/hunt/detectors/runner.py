@@ -11,8 +11,9 @@ the sensors' events and the heartbeats), the commands and connections of the las
 ``correlation_s`` and the events of the batch. Everything else is dropped once it was looked at,
 and what it showed stays: a gap of one batch is a gap of every later ``no_evidence``. So the
 memory of a runner is bounded (``MAX_CONTEXT``, ``MAX_CARRY`` and one batch), whatever the suspect
-does, and so is the work of a turn: one batch of ``BATCH_EVENTS`` events and ``BATCH_BYTES``. If
-the context itself overflows, its start is lost and the detectors say ``no_evidence``.
+does, and so is what a turn reads and looks at: one batch of ``BATCH_EVENTS`` events and
+``BATCH_BYTES``, however many wait. Every thirtieth turn also reads again all that was read, to
+see that nobody changed it. If the context itself overflows, its start is lost and the detectors say ``no_evidence``.
 
 **What it says.** ``detected`` once per finding (detector, rule and pattern), at most
 ``MAX_DETECTED`` a session. The same finding is said again only for what was observed since, with
@@ -27,11 +28,12 @@ engine knew while it hunted, each up to its own ``to_seq``.
 session is ``observing`` and no containment is in place. After a signed release only what was
 observed since is proposed: what was detected before it is on the record, and shown. The target carries the uid that
 ``sensors_ready`` named: the engine refuses it if the pod is another by now. An answer that says
-no is final; with no answer it asks again, ``MAX_ASKS`` times.
+no is final; with no answer, or if asking fails, it asks again, ``MAX_ASKS`` times in all.
 
 **When it fails.** It never raises. The session goes on, and its evidence says so
 (``detectors_failed``, once per code): a detector that could not look at something never says
-``not_detected`` again, and evidence that is not an intact chain stops the runner.
+``not_detected`` again, and evidence that is not an intact chain stops the runner. A turn that does
+not end is said by whoever started it (``late``).
 """
 
 from __future__ import annotations
@@ -71,6 +73,7 @@ MAX_CITED: Final = 32  # of what the rules hit, in a proposal
 EVIDENCE_NOT_READ: Final = "evidence_not_read"
 NOT_PROPOSED: Final = "not_proposed"
 RUNNER_ERROR: Final = "runner_error"
+TURN_LATE: Final = "turn_late"
 DETECTIONS_CAPPED: Final = "detections_capped"
 _JOINED = frozenset({("pod", "exec"), ("pod", "net")})
 # Recomputed from the context at each turn: a silence that ended inside the limit is not a gap.
@@ -138,6 +141,7 @@ class DetectorRunner:
             head=lambda: session.detectors_head(self._binding),
             max_events=BATCH_EVENTS,
             max_bytes=BATCH_BYTES,
+            follow=False,
         )
         self._now: Callable[[], float] = time.monotonic
         self._turning = threading.Lock()
@@ -177,6 +181,10 @@ class DetectorRunner:
             self._fail(RUNNER_ERROR)
         finally:
             self._turning.release()
+
+    def late(self) -> None:
+        """Say that a turn is taking too long. From another thread: the turn may never end."""
+        self._fail(TURN_LATE)
 
     @property
     def _id(self) -> str:
@@ -344,10 +352,12 @@ class DetectorRunner:
         observed = dict.fromkeys(ref for found in self._waiting for ref in found.observed)
         said = tuple((found.detector, found.citation) for found in self._waiting)
         refs = (*list(observed)[:MAX_CITED], *(citation for _, citation in said))
-        answer = self._propose(self._pod, refs, said)
-        self._asked += 1
-        if answer == "ask_again" and self._asked < MAX_ASKS:
-            return
-        self._waiting, self._asked = [], 0
-        if answer == "ask_again":
-            self._fail(NOT_PROPOSED)
+        self._asked += 1  # before: an attempt that fails is one too
+        answer: Answer = "ask_again"
+        try:
+            answer = self._propose(self._pod, refs, said)
+        finally:
+            if answer != "ask_again" or self._asked >= MAX_ASKS:
+                self._waiting, self._asked = [], 0
+                if answer == "ask_again":
+                    self._fail(NOT_PROPOSED)

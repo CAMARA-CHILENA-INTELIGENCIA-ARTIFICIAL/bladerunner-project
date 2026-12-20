@@ -118,27 +118,29 @@ _LOOP_HEADER = re.compile(r"for [A-Za-z_][A-Za-z0-9_]*( in( .*)?)?")
 
 def _shell_words(words: list[str]) -> list[str]:
     """The words of the command a simple shell command runs, past keywords and builtins."""
-    while words:
-        head = words[0]
+    at = 0  # never a copy per word: a line may hold tens of thousands
+    while at < len(words):
+        head = words[at]
+        following = words[at + 1] if at + 1 < len(words) else ""
         if _assignment(head) or head in _SHELL_SKIP:
-            words = words[1:]
+            at += 1
         elif head == "time":
-            words = words[2:] if words[1:2] == ["-p"] else words[1:]
+            at += 2 if following == "-p" else 1
         elif head in ("exec", "command"):
-            words = words[1:]
-            if head == "command" and words[:1] == ["-p"]:
-                words = words[1:]
-            elif words and words[0].startswith("-"):
+            at += 1
+            if head == "command" and following == "-p":
+                at += 1
+            elif following.startswith("-"):
                 raise _Unresolved  # exec -a, command -v: not read here
-        elif head in _SHELL_ENDS and len(words) == 1:
+        elif head in _SHELL_ENDS and at + 1 == len(words):
             return []
-        elif head == "for" and _LOOP_HEADER.fullmatch(" ".join(words)):
+        elif head == "for" and _LOOP_HEADER.fullmatch(" ".join(words[at:])):
             return []  # the loop's words: its body is the next part
         elif head in _SHELL_REFUSED or head in _SHELL_ENDS or head == "for":
             raise _Unresolved
         else:
             break
-    return words
+    return words[at:]
 
 
 class _Walk:

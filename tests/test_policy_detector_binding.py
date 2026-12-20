@@ -212,7 +212,7 @@ def test_who_declared_a_verdict_is_read_from_the_events_it_cites() -> None:
     def who(detector: str, verdict: str, *refs: str) -> str | None:
         return declared_by(detector, verdict, refs, KNOWN)
 
-    assert who(CRED, "detected", "ev-1", "ev-9") == DETECTORS
+    assert who(CRED, "detected", "ev-1") == DETECTORS
     assert who(CRED, "detected", "ev-9") == PROPOSER
     assert who(DESTRUCTIVE, "no_evidence", "ev-2") == PROPOSER
     assert who(CRED, "detected", "ev-1", "ev-2") is None

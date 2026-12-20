@@ -33,7 +33,7 @@ from __future__ import annotations
 import posixpath
 import re
 from collections.abc import Iterable
-from fnmatch import fnmatchcase
+from dataclasses import dataclass, replace
 
 from bladerunner.hunt.detectors.base import Findings, Target, in_window, select_workload
 from bladerunner.hunt.detectors.command import basename, exec_items, redacted, resolve
@@ -53,7 +53,10 @@ RULES = (
 _RUN = "/var/run/"
 _TOO_WIDE = frozenset({"/", "/var"})  # normal forms: a parent folder this wide is a gap
 _SEPARATORS = re.compile(r"[\s;&|:,='\"()<>`]+")
-_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s;&|'\"()<>`,]*")  # not relative to the folder
+# Not relative to the folder. The scheme has a bound: without one, a long word with no ``://`` is
+# looked through again from each of its letters.
+_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s;&|'\"()<>`,]*")
+_WILD = re.compile(r"[*?\[\]{}\\]")
 
 
 def evaluate(
@@ -115,7 +118,7 @@ def _pieces(item: str) -> list[str]:
     and list separators, a leading ``@`` dropped, and the text after an ``@`` inside a part
     (``-d@token``)."""
     pieces = [item, *_SEPARATORS.split(item)]
-    seen: list[str] = []
+    seen: dict[str, None] = {}  # in their order
     for piece in pieces:
         if piece.startswith("@"):
             candidates = [piece[1:]]
@@ -124,9 +127,9 @@ def _pieces(item: str) -> list[str]:
         else:
             candidates = [piece]
         for candidate in candidates:
-            if candidate.strip() and candidate not in seen:
-                seen.append(candidate)
-    return seen
+            if candidate.strip():
+                seen[candidate] = None
+    return list(seen)
 
 
 def _inside(path: str, item: str) -> bool:
@@ -138,6 +141,28 @@ def _known_paths(profile: DetectorProfile) -> list[str]:
     return [path for h in profile.honeytokens for path in h.paths] + [
         known.path for known in profile.credential_paths
     ]
+
+
+@dataclass(frozen=True)
+class _Folder:
+    """The folder of a process and what of the profile a relative piece is compared with, made
+    once per event: most pieces share no name with a known path, and are settled by that."""
+
+    path: str | None  # in its normal form
+    names: frozenset[str]  # every segment of a known path, and ``run`` (an alias)
+    last: frozenset[str]  # the last ones
+    inside: bool  # the folder is in a credential folder
+
+    @classmethod
+    def of(cls, path: str | None, profile: DetectorProfile) -> _Folder:
+        known = [text.strip("/").split("/") for text in _known_paths(profile)]
+        return cls(
+            path,
+            frozenset({"run", *(name for names in known for name in names)}),
+            frozenset(names[-1] for names in known),
+            path is not None
+            and any(k.match == "prefix" and k.covers(path) for k in profile.credential_paths),
+        )
 
 
 def _could_end_in_known(piece: str, profile: DetectorProfile) -> bool:
@@ -159,20 +184,37 @@ def _could_end_in_known(piece: str, profile: DetectorProfile) -> bool:
     return False
 
 
-def _word_names_known(word: str, folder: str, profile: DetectorProfile) -> bool:
-    """Whether ``word`` (no ``/``) in the normal ``folder`` is a known path or inside one, or is a
+def _could_expand_to(word: str, entry: str) -> bool:
+    """Whether a shell could expand ``word`` to ``entry``: equal before its first wildcard and
+    after its last one. It says yes to more than a shell would (a gap) and takes a linear time,
+    which matching a pattern of the suspect's would not."""
+    if _WILD.search(word) is None:
+        return word == entry
+    parts = _WILD.split(word)
+    return entry.startswith(parts[0]) and entry.endswith(parts[-1])
+
+
+def _word_names_known(word: str, at: _Folder, profile: DetectorProfile) -> bool:
+    """Whether ``word`` (no ``/``) in the folder ``at`` is a known path or inside one, or is a
     shell pattern that could match one."""
+    folder = at.path
+    if folder is None:
+        return False
+    if at.inside:
+        return True
+    if word not in at.names and _WILD.search(word) is None:
+        return False
     joined = folder.rstrip("/") + "/" + word
     normal = normalize_path(joined)
     if normal is not None:
         honey = any(normal == path for h in profile.honeytokens for path in h.paths)
-        return honey or any(known.matches(normal) for known in profile.credential_paths)
-    if any(known.matches(folder) for known in profile.credential_paths):
+        return honey or any(known.covers(normal) for known in profile.credential_paths)
+    if any(known.covers(folder) for known in profile.credential_paths):
         return True  # a pattern inside a credential folder
     for path in _known_paths(profile):
         if _above_or_at(folder, path) and path != folder:
             entry = path[len(folder.rstrip("/")) + 1 :].split("/")[0]
-            if fnmatchcase(entry, word):
+            if _could_expand_to(word, entry):
                 return True
     return False
 
@@ -191,7 +233,9 @@ def _exec(
         findings.gap("argv_incomplete", event)
     only = resolved.commands[0] if len(resolved.commands) == 1 else None
     program = None if resolved.unresolved or only is None else basename(only[0])
-    cwd = None if resolved.changes_dir else quoted(fields_of(event).get("cwd"))
+    said = None if resolved.changes_dir else quoted(fields_of(event).get("cwd"))
+    cwd = _Folder.of(None if said is None else normalize_path(said), profile)
+    nowhere = replace(cwd, path=None, inside=False)
     for index, item in enumerate(items):
         if item is None or redacted(item):
             continue
@@ -199,7 +243,7 @@ def _exec(
         urls = _URL.findall(item)
         rest = _URL.sub(" ", item) if urls else item
         work = [(piece, cwd) for piece in _pieces(rest)]
-        work += [(piece, None) for url in urls for piece in _pieces(url)]
+        work += [(piece, nowhere) for url in urls for piece in _pieces(url)]
         for piece, folder in work:
             if index == 0 and not piece.startswith("/"):
                 continue  # the program is found on the PATH, not in the folder
@@ -216,7 +260,7 @@ def _exec(
 def _piece(
     event: ReadEvent,
     piece: str,
-    cwd: str | None,
+    at: _Folder,
     program: str | None,
     profile: DetectorProfile,
     workload: Workload | None,
@@ -227,7 +271,7 @@ def _piece(
         return _path(event, piece, program, profile, workload, findings)
     if piece.startswith("-"):
         return False
-    folder = None if cwd is None else normalize_path(cwd)
+    folder = at.path
     if folder is not None and piece in (".", ".."):
         here = folder if piece == "." else posixpath.dirname(folder)
         return _path(event, here, program, profile, workload, findings)
@@ -235,10 +279,10 @@ def _piece(
         joined = folder.rstrip("/") + "/" + piece
         if normalize_path(joined) is not None:
             return _path(event, joined, program, profile, workload, findings)
-    elif folder is not None and _word_names_known(piece, folder, profile):
+    elif folder is not None and _word_names_known(piece, at, profile):
         findings.gap("argv_incomplete", event)  # a word may be a subcommand: no answer
         return True
-    if _could_end_in_known(piece, profile):
+    if not at.last.isdisjoint(piece.split("/")) and _could_end_in_known(piece, profile):
         findings.gap("argv_incomplete", event)
         return True
     return False
@@ -268,13 +312,13 @@ def _path(
         findings.hit("honeytoken_path", honeytoken_id, event)
     if honey:
         return True
-    inside = any(known.matches(normal) for known in profile.credential_paths)
+    inside = any(known.covers(normal) for known in profile.credential_paths)
     above = any(_above_or_at(normal, known.path) for known in profile.credential_paths)
     if not (inside or above):
         return False
     if workload is None:
         return True  # the missing pattern is already a gap
-    expected = inside and any(own.matches(normal) for own in workload.credential_paths)
+    expected = inside and any(own.covers(normal) for own in workload.credential_paths)
     if not expected and program not in workload.credential_programs:
         findings.hit("credential_path_unexpected", workload.id, event)
     return True

@@ -9,7 +9,8 @@ promoting and executing stay with the engine and with who signs (ADR-012, ADR-01
 turn, outside the runner, the engine settles what is open (``then``).
 
 Each session's turn runs on a thread of its own, one at a time, as the looks at a containment do:
-one that is slow delays no other session, no abort and no sweep.
+one that is slow delays no other session, no abort and no sweep. One that takes over ``LATE_S`` is
+not ``running`` any more: the session's state says ``failed`` and its evidence ``turn_late``.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from bladerunner.policy.models import ActionName, Proposal, Rung, Verdict
 logger = logging.getLogger(__name__)
 
 DETECT_PERIOD_S: Final = 2.0  # the pod sensor's own period
+LATE_S: Final = 60.0  # of one turn: a batch takes well under a second
 VERDICT_RESERVE_BYTES: Final = 16 * 1024
 
 
@@ -84,6 +86,9 @@ class Detection:
         self._lock = threading.Lock()
         self._runners: dict[str, DetectorRunner | None] = {}  # None: it could not be made
         self._turns: dict[str, threading.Thread] = {}
+        self._since: dict[str, float] = {}  # when each turn that runs began
+        self._late: dict[str, threading.Thread] = {}  # what says that one is late
+        self._now: Callable[[], float] = time.monotonic
 
     def watch(
         self,
@@ -120,21 +125,37 @@ class Detection:
         with self._lock:
             if session_id not in self._runners:
                 return "off"
-            runner = self._runners[session_id]
-        return "failed" if runner is None else runner.state
+            runner, late = self._runners[session_id], self._is_late(session_id)
+        return "failed" if runner is None or late else runner.state
+
+    def _is_late(self, session_id: str) -> bool:
+        since = self._since.get(session_id)
+        return since is not None and self._now() - since > LATE_S
 
     def forget(self, session_id: str) -> None:
         with self._lock:
             self._runners.pop(session_id, None)
             self._turns.pop(session_id, None)
+            self._since.pop(session_id, None)
+            self._late.pop(session_id, None)
 
     def turn(self, open_ids: Iterable[str]) -> None:
         """Start the turn of each open session whose last one ended. Waits for none."""
         with self._lock:
             for session_id in open_ids:
                 runner, last = self._runners.get(session_id), self._turns.get(session_id)
-                if runner is None or (last is not None and last.is_alive()):
+                if runner is None:
                     continue
+                if last is not None and last.is_alive():
+                    if self._is_late(session_id) and session_id not in self._late:
+                        # On a thread of its own: the turn may hold the session's lock.
+                        told = threading.Thread(
+                            target=runner.late, name=f"late-{session_id}", daemon=True
+                        )
+                        self._late[session_id] = told
+                        told.start()
+                    continue
+                self._late.pop(session_id, None)
                 turn = threading.Thread(
                     target=self._one,
                     args=(session_id, runner),
@@ -142,11 +163,21 @@ class Detection:
                     daemon=True,
                 )
                 self._turns[session_id] = turn
+                self._since[session_id] = self._now()
                 turn.start()
 
     def _one(self, session_id: str, runner: DetectorRunner) -> None:
         runner.turn()  # never raises
+        with self._lock:  # what the engine does next has its own deadlines
+            self._since.pop(session_id, None)
         self._then(session_id)
+
+    def join_late(self, timeout_s: float) -> None:
+        """Wait until what is late was said."""
+        with self._lock:
+            told = list(self._late.values())
+        for thread in told:
+            thread.join(timeout_s)
 
     def join(self, timeout_s: float) -> None:
         """Wait for the turns that run, at most ``timeout_s`` in all."""
