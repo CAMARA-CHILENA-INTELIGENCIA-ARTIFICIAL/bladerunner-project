@@ -59,7 +59,9 @@ def load_driver() -> ModuleType:
 
 
 class FakeCluster:
-    """What ``kubectl`` answers the driver. ``calls`` are its arguments, in order.
+    """What ``kubectl`` answers the driver. ``unreachable``: words of a command that the engine
+    carries out and whose answer the controller never gets. ``retry_s``: how long after a
+    containment that failed the next action comes. ``calls`` are its arguments, in order.
 
     ``proposer``: play the detectors' proposals. An action is applied and only ``verify_s`` later
     verified, as the product's checker does; the first ``fails`` of them do not hold. Without
@@ -84,6 +86,8 @@ class FakeCluster:
         shared: bool = True,
         jumps: bool = False,
         cut: tuple[str, ...] = (),
+        unreachable: tuple[str, ...] = (),
+        retry_s: float = 0.0,
     ) -> None:
         self.clock = ManualClock(datetime.now(timezone.utc), 1000.0)
         self.rig = OperatorRig(
@@ -96,6 +100,7 @@ class FakeCluster:
         self.proposer, self.cchia, self.broken = proposer, cchia, broken
         self.tamper = tamper or (lambda args, data: data)
         self.verify_s, self.fails, self.cut = verify_s, fails, cut
+        self.unreachable, self.retry_s, self._not_before = unreachable, retry_s, 0.0
         self.shared, self.jumps = shared, jumps
         self.applied: tuple[Any, float] | None = None  # the action not verified yet, and when it is
         self.calls: list[list[str]] = []
@@ -198,6 +203,10 @@ class FakeCluster:
                 self.applied = None
                 if engine.verify(decision).held:
                     engine.continue_hunt(decision)
+                else:
+                    self._not_before = self.clock.monotonic() + self.retry_s
+        elif self.clock.monotonic() < self._not_before:
+            return
         elif session.state is State.PROPOSAL and session.mode.value == "enforce":
             decision = engine.decide(self.proposal)
             if self.fails:
@@ -310,6 +319,8 @@ class FakeCluster:
                 result = {"session_id": self.session_id, **result}
         except RequestRefused as refused:
             return 1, b"", f"bladerunner-ctl: refused: {refused.code}\n"
+        if self.unreachable and all(word in args for word in self.unreachable):
+            return 1, b"", "bladerunner-ctl: refused: engine_unreachable\n"
         if getattr(parsed, "request", False):
             return 0, self.tamper(args, str(result["request"]).encode()), ""
         return 0, self.tamper(args, json.dumps(result).encode() + b"\n"), ""

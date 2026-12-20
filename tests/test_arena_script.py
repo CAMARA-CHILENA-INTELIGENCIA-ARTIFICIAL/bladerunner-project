@@ -216,3 +216,10 @@ def test_both_scripts_load_an_image_with_the_same_function() -> None:
         assert holders == ["lib.sh"], name
     for name in ("up.sh", "arena.sh"):
         assert '"$(load_by_digest "' in (KIND_DIR / name).read_text(encoding="utf-8")
+
+
+def test_the_credentials_go_even_if_the_pods_do_not_go_in_time(checkout: Path) -> None:
+    ran = _run(checkout, "down", FAKE_FAIL="delete deployment")
+    assert ran.code != 0  # and it is said
+    gone = ran.calls[ran.index("delete secret")]
+    assert all(name in gone for name in SECRETS)

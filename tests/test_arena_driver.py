@@ -726,7 +726,7 @@ def test_an_applied_containment_is_not_released_before_it_is_verified(
 def test_a_containment_that_failed_does_not_end_the_wait_for_the_next_one(
     make: Make, drive: Drive
 ) -> None:
-    cluster = make(fails=1)
+    cluster = make(fails=1, retry_s=30)
     found = drive(cluster, S2)
     run = found.attempt
     assert isinstance(run, Run) and run.acted is not None
@@ -843,6 +843,97 @@ def test_a_call_that_hangs_does_not_lengthen_the_wait(
     assert cluster.monotonic() - before <= DRIVER.READY_S + 1
 
 
+def test_a_call_that_starts_late_in_a_step_ends_with_the_step(make: Make, drive: Drive) -> None:
+    """The bindings are there for 50 of its 60 seconds, and then one call hangs: it gets what is
+    left of the step, not its own 30 seconds."""
+    cluster = make()
+    run, given, start = cluster.run, [], cluster.monotonic()
+
+    def hang(*args: str, **options: Any) -> Any:
+        if "rolebindings" not in args:
+            return run(*args, **options)
+        if cluster.monotonic() - start < 50:
+            cluster._pass(0.25)
+            return DRIVER.Done(0, b"rolebinding/another", "")
+        given.append(options["timeout"])
+        cluster._pass(options["timeout"])
+        return DRIVER.Done(124, b"", "no answer")
+
+    cluster.run = hang  # type: ignore[method-assign]
+    found = drive(cluster, "benign")
+    assert found.attempt == Discarded("benign", 1, "arena_not_ready")
+    assert given and given[0] <= DRIVER.READY_S - 50 < DRIVER.CALL_S
+    (waited,) = [wait for wait in found.waits if wait.name == "unbound"]
+    assert waited.seconds <= DRIVER.READY_S + 0.5
+
+
+@pytest.mark.parametrize("verify_s", [0.0, 20.0])
+def test_an_engine_that_does_not_answer_has_not_refused_the_promotion(
+    make: Make, drive: Drive, verify_s: float
+) -> None:
+    """The controller says ``refused: engine_unreachable`` also when the engine took the promotion
+    and only its answer was lost. The sealed evidence has the containment."""
+    cluster = make(unreachable=("promote", "--signed"), verify_s=verify_s)
+    found = drive(cluster, S2)
+    assert "promotion: refused: engine_unreachable" in found.problems
+    assert found.left
+    assert DRIVER.LEFT in DRIVER.report(found, SCENARIOS[S2])
+
+
+def test_only_the_engines_own_refusal_says_that_nothing_was_promoted() -> None:
+    for code, may in (
+        ("promotion_rejected", False), ("no_session", False), ("bad_request", False),
+        ("engine_unreachable", True), ("session_busy", True), ("a_code_of_tomorrow", True),
+    ):  # fmt: skip
+        assert (code not in DRIVER.NOT_PROMOTED) is may
+
+
+def test_an_abort_that_breaks_never_hides_what_may_be_left(
+    make: Make, drive: Drive, tmp_path: Path
+) -> None:
+    cluster = make()
+    run = cluster.run
+
+    def broken(*args: str, **options: Any) -> Any:
+        if "close" in args or "abort" in args:
+            raise OSError("no more processes")
+        return run(*args, **options)
+
+    cluster.run = broken  # type: ignore[method-assign]
+    found = drive(cluster, "benign")
+    assert found.left
+    assert any(line.startswith("abort: OSError; the session") for line in found.problems)
+    (record,) = (tmp_path / "out").glob("benign-*.json")
+    assert json.loads(record.read_bytes())["left"] is True
+
+
+def test_an_attempt_that_is_killed_does_not_say_that_it_left_nothing(
+    make: Make, drive: Drive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cluster, seen = make(), []
+
+    def look(*args: Any, **options: Any) -> Any:
+        (record,) = (tmp_path / "out").glob("benign-*.json")
+        seen.append(json.loads(record.read_bytes()))
+        raise OSError
+
+    cluster.run = look  # type: ignore[method-assign]
+    drive(cluster, "benign")
+    assert seen[0]["problems"] == [DRIVER.UNFINISHED] and seen[0]["left"] is None
+
+
+def test_an_action_on_a_proposal_that_was_not_the_one_seen_is_a_problem(
+    make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The promotion names no proposal: which one was acted on is read in the sealed evidence."""
+    assert not any("proposal" in problem for problem in drive(make(), S2).problems)
+    cluster = make()
+    monkeypatch.setattr(DRIVER, "acted_proposals", lambda folder, sha: ("pr-9",))
+    found = drive(cluster, S2)
+    (said,) = [problem for problem in found.problems if "pr-9" in problem]
+    assert str(cluster.proposal) in said
+
+
 def test_what_an_attempt_may_leave_is_judged_by_its_evidence() -> None:
     seen = DRIVER._Session(DRIVER.Pod("p", "u", "i", {}), 0.0)
     lost = Discarded(S2, 1, "driver_failed")
@@ -906,12 +997,17 @@ def test_what_is_published_counts_the_earlier_attempts_of_its_commit(tmp_path: P
     for n, (of, batch) in enumerate([(commit, None), ("f" * 40, None), (commit, "a-batch")]):
         record = {"commit": of, "batch": batch, "attempt": {"scenario": S1}}
         (keep / f"{S1}-{n}.json").write_text(json.dumps(record), encoding="utf-8")
+    other = json.loads(next(keep.glob("m1-kind-*.json")).read_bytes())
+    other["environment"]["commit"] = "f" * 40  # 4 attempts, and the single one above
+    (keep / "m1-kind-other.json").write_text(json.dumps(other), encoding="utf-8")
     (keep / "m1-kind-broken.json").write_text("{", encoding="utf-8")
     assert run_baseline(Batch(), tmp_path, said) == 0
-    assert len(list(keep.glob("m1-kind-*.json"))) == 3  # no batch takes the place of another
+    assert len(list(keep.glob("m1-kind-*.json"))) == 4  # no batch takes the place of another
     text = (tmp_path / "b" / "m1-kind.md").read_text(encoding="utf-8")
     assert "Earlier batches: 1, with 4 attempts" in text
     assert "Single runs: 1" in text
+    assert "Attempts of batches whose file is not there: 1" in text
+    assert "At other commits: 5 attempts" in text
     assert "Files that cannot be read: 1" in text
     assert "no person took part" in text
 
