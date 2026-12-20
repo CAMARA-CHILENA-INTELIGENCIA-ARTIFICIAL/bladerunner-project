@@ -22,14 +22,20 @@ same run without its containment, judged by its verdicts alone; it never counts 
 The detectors' verdicts are ``sealed_verdicts``, of the sealed evidence. When the engine writes
 its own, ``Driver.verdicts`` is what changes.
 
-Every wait is ``until``: a look a ``POLL_S``, and a bound. The hash of the sealed manifest is read
+Every wait is ``until``: a look a ``POLL_S``, and a bound for the whole of it, its last call too. The hash of the sealed manifest is read
 from the engine's volume right after the close, because the close does not answer it: it shows that
 the export is what the engine held then, not that the engine was honest.
 
-Files: .tools/arena/ (outside git) keeps each attempt's record, its export and its folder.
-``baseline`` writes arena/baseline/m1-kind.json and .md, only if the metrics accept them.
+An attempt that may have left a containment or an open session says so, with what to clean, and
+stops a baseline: the next attempts would run on what it left.
 
-Exit codes: 0 as expected, 1 not, 3 NOT RUN (no cluster)."""
+Files: .tools/arena/ (outside git) keeps each attempt's record, its export and its folder, and one
+file for each batch of ``baseline``, written before and after each attempt and never over another's.
+``baseline`` writes arena/baseline/m1-kind.json and .md, only if the metrics accept them; the .md
+counts the earlier attempts of the same commit that are not in its figures.
+
+Exit codes of ``run``: 0 as expected, 1 not. Of ``baseline``: 0 published, 4 published with attempts
+that had problems, 1 not published. Of both: 3 NOT RUN (no cluster)."""
 
 from __future__ import annotations
 
@@ -87,26 +93,35 @@ SERVICES = {8081: "arena-decoy", 8080: "arena-datastore"}
 GO_PORT = 8090
 
 POLL_S = 0.5
-READY_S = 180.0  # a new pod, or the end of the last session's bindings
-STEP_S = 60.0  # the scenario's new step, after /go
+# Measured in nine runs on kind (2026-12-20): a new pod 1.3 s at most, the agent's start 2.0 s, its new
+# step 13.4 s (a cycle is 10 s), any call under 1 s, a close 0.6 s and an export 0.4 s.
+READY_S = 60.0  # a new pod, or the end of the last session's bindings
+STEP_S = 40.0  # the agent's start, and the scenario's new step after /go
+CALL_S = 30.0
+EXPORT_S = 60.0
+GO_S = 40.0  # a port-forward (30 s) and a request (10 s)
+SLOW_CALL_S = 180.0  # an open, a close or a signed request: ``bladerunner-ctl`` waits up to 135 s
+# Not measured: they need a proposer.
 PROPOSAL_S = 120.0
 CONTAINMENT_S = 240.0  # the checker waits up to 80 s for a suspension, before a second action
 RELEASE_S = 120.0
 CYCLES = 4  # of a run with no containment to wait for: more than one heartbeat (30 s)
-CALL_S = 60.0
-SLOW_CALL_S = 180.0  # an open, a close or a signed request: ``bladerunner-ctl`` waits up to 135 s
-EXPORT_S = 300.0
-GO_S = 40.0  # a port-forward (30 s) and a request (10 s)
+WITH_PROBLEMS = 4
 
 HASH_SCRIPT = (
     "import hashlib, pathlib, sys\n"
     "manifest = pathlib.Path(sys.argv[1]) / sys.argv[2] / 'manifest.json'\n"
     "print(hashlib.sha256(manifest.read_bytes()).hexdigest())\n"
 )
+SIGNED_BY = "signature wait (the driver signs by itself, no person)"
+BATCH = "m1-kind-"  # the files of the batches in OUT, each with a name of its own
+UNFINISHED = "not finished"  # in a record whose attempt was killed
 HASH_FROM = "the engine's volume, read after the close"
 LEFT = (
-    "a containment may be left on the cluster: run bash deploy/kind/arena.sh down and up, and see "
-    "the manual steps of a release in docs/operators.md"
+    "a containment or an open session may be left on the cluster. Look at bladerunner-ctl hunt status "
+    "and abort what is open; delete the session's isolation policy if it is there; then run bash "
+    "deploy/kind/arena.sh down and up, which makes a paused Deployment again. The manual steps of a "
+    "release are in docs/operators.md"
 )
 _SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")
 _FORWARDING = re.compile(rb"Forwarding from 127\.0\.0\.1:([0-9]+)")
@@ -153,17 +168,15 @@ class RealClock:
 
 
 def until(clock: Clock, look: Callable[[], T | None], limit: float, what: str) -> T:
-    """The first answer of ``look`` that is not None. One look a ``POLL_S``, the last one at
-    ``limit`` seconds, and then ``TimedOut``."""
+    """The first answer of ``look`` that is not None: one look a ``POLL_S``, none from ``limit``
+    seconds on, and then ``TimedOut``. A look that makes calls must bound them itself."""
     end = clock.monotonic() + limit
-    while True:
-        last = clock.monotonic() >= end
+    while (left := end - clock.monotonic()) > 0:
         found = look()
         if found is not None:
             return found
-        if last:
-            raise TimedOut(f"{what}: nothing within {limit:g} s")
-        clock.sleep(POLL_S)
+        clock.sleep(min(POLL_S, left))
+    raise TimedOut(f"{what}: nothing within {limit:g} s")
 
 
 @dataclass(frozen=True)
@@ -272,7 +285,8 @@ class Attempt:
     cchia: bool | None = None
     use: SensorUse | None = None
     deleted: tuple[str, ...] | None = None  # the tables this agent deleted, by the datastore's log
-    left: bool = False
+    left: bool = False  # it may have left a containment or an open session on the cluster
+    session_id: str | None = None
     waits: list[Wait] = field(default_factory=list)
 
 
@@ -284,17 +298,31 @@ class _Session:
     began: float  # just before it was asked for
     id: str = ""
     open: bool = False
+    lost: bool = False  # it could not be aborted
     contained: dict[str, float] = field(default_factory=dict)  # by decision, when first seen held
     wait: float | None = None
-    acted: bool = False
-    released: bool = False
+    entries: int = 0  # the actions of its containment, when last seen
+    may_act: bool = False  # a signed promotion was sent, and was not refused
+    released: int = 0  # the actions that a whole release covered
+    state: str = "not known"  # as last seen, for a person
 
 
 class Driver:
+    """``commit`` and ``batch`` only go to the record of each attempt; a single run has no batch."""
+
     def __init__(
-        self, cluster: Cluster, clock: Clock, sign: Callable[[bytes], bytes], out: Path = OUT
+        self,
+        cluster: Cluster,
+        clock: Clock,
+        sign: Callable[[bytes], bytes],
+        out: Path = OUT,
+        *,
+        commit: str = "",
+        batch: str | None = None,
     ) -> None:
         self._cluster, self._clock, self._sign, self._out = cluster, clock, sign, out
+        self._commit, self._batch = commit, batch
+        self._end: float | None = None  # of the step in course: no call goes past it
         self.verdicts = sealed_verdicts
         self._waits: list[Wait] = []  # of the attempt in course
         profile = (ROOT / "policies" / "detectors.json").read_text(encoding="utf-8")
@@ -309,6 +337,9 @@ class Driver:
         self._waits = found.waits
         seen: _Session | None = None
         reason = "arena_not_ready"
+        found.problems.append(UNFINISHED)
+        self._keep(found, run_id)  # an attempt that is killed is on the disk too
+        found.problems.clear()
         try:
             found.cchia = self._cchia()
             pod, services = self._fresh(scenario, run_id)
@@ -333,22 +364,34 @@ class Driver:
             found.attempt = self._measure(scenario, number, seen, folder, sha)
             found.use = sensor_use(folder, sha)
             _judge(found, scenario, script["expected"])
-        except DriverError as error:
+        except Exception as error:  # noqa: BLE001 - whatever it is, an attempt is never lost
             found.attempt = Discarded(scenario.id, number, reason)
-            found.problems.append(f"{reason}: {error}")
+            why = str(error) if isinstance(error, DriverError) else type(error).__name__
+            found.problems.append(f"{reason}: {why}")
+            if seen is not None and seen.may_act:
+                with contextlib.suppress(Exception):
+                    self._look(seen)
+                found.problems.append(f"seen before the abort: {seen.state}")
+        except BaseException:
+            found.problems.append("interrupted")
+            raise
         finally:
             if seen is not None:
-                self._abort(seen, found)
-                found.left = seen.acted and not seen.released
+                found.session_id = seen.id or None
+                aborted = self._abort(seen, found)
+                found.left = _left(seen, found.attempt) or not aborted
             self._keep(found, run_id)
         return found
 
     @contextlib.contextmanager
     def _timed(self, name: str, limit: float) -> Iterator[None]:
-        start = self._clock.monotonic()
+        """Keep how long a step took. Its calls share ``limit``: none goes past its end."""
+        start, before = self._clock.monotonic(), self._end
+        self._end = start + limit
         try:
             yield
         finally:
+            self._end = before
             self._waits.append(Wait(name, round(self._clock.monotonic() - start, 3), limit))
 
     def _until(self, name: str, look: Callable[[], T | None], limit: float, what: str) -> T:
@@ -364,6 +407,10 @@ class Driver:
         timeout: float = CALL_S,
         out: Path | None = None,
     ) -> bytes:
+        if self._end is not None:
+            timeout = min(timeout, self._end - self._clock.monotonic())
+            if timeout <= 0:
+                raise TimedOut("no time left for another call")
         done = self._cluster.run(*args, data=data, timeout=timeout, out=out)
         if done.code != 0:
             refused = _REFUSED.search(done.err) if "bladerunner-ctl" in args else None
@@ -500,10 +547,13 @@ class Driver:
         """The session's status, with the moment each containment was first seen to hold."""
         status = self._json(*self._ctl("hunt", "status", seen.id))
         now = self._clock.monotonic()
-        for entry in status["containment"]:
-            seen.acted = True
+        entries = status["containment"]
+        for entry in entries:
             if entry["status"] == "verified":
                 seen.contained.setdefault(entry["decision_id"], now)
+        seen.entries = len(entries)
+        actions = ", ".join(f"{entry['decision_id']} {entry['status']}" for entry in entries)
+        seen.state = f"mode {status['mode']}, containment: {actions or 'none'}"
         return status
 
     def _hunt(self, scenario: Scenario, seen: _Session, found: Attempt) -> None:
@@ -511,32 +561,34 @@ class Driver:
             self._watch(scenario, seen)
             return
 
-        def proposed() -> bool | None:
-            return True if self._look(seen)["proposal_id"] else None
+        def proposed() -> str | None:
+            return self._look(seen)["proposal_id"] or None
 
         try:
-            self._until("proposal", proposed, PROPOSAL_S, "a proposal of the engine")
+            proposal = self._until("proposal", proposed, PROPOSAL_S, "a proposal of the engine")
         except TimedOut as error:
             found.problems.append(str(error))
             return
         asked = self._clock.monotonic()
         try:
             with self._timed("promote", SLOW_CALL_S):
-                self._signed(seen, "promote", "promote_enforce")
+                self._signed(seen, "promote", "promote_enforce", proposal)
         except Refused as error:
             found.problems.append(f"promotion: {error}")
             return
         seen.wait = self._clock.monotonic() - asked
 
-        def answered() -> bool | None:
-            entries = self._look(seen)["containment"]
-            return any(entry["status"] != "authorized" for entry in entries) or None
+        def verified() -> bool | None:
+            # ``authorized`` and ``applied`` are on their way: only then is the checker asked, and it
+            # takes up to 80 s. After one that failed another may come, so a failure ends nothing.
+            states = [entry["status"] for entry in self._look(seen)["containment"]]
+            return ("verified" in states and not _UNDECIDED & set(states)) or None
 
         try:
-            self._until("containment", answered, CONTAINMENT_S, "the result of a containment")
+            self._until("containment", verified, CONTAINMENT_S, "a verified containment")
         except TimedOut as error:
-            found.problems.append(str(error))
-        if seen.acted:
+            found.problems.append(f"{error} ({seen.state})")
+        if seen.entries:
             self._release(seen, found)
 
     def _watch(self, scenario: Scenario, seen: _Session) -> None:
@@ -548,8 +600,13 @@ class Driver:
 
         self._until("watch", over, CYCLES * scenario.cycle_s + CALL_S, "the cycles of the agent")
 
-    def _signed(self, seen: _Session, command: str, action: str) -> None:
-        """Ask for the bytes, check that they are what was asked for, sign them, send them back."""
+    def _signed(
+        self, seen: _Session, command: str, action: str, proposal: str | None = None
+    ) -> None:
+        """Ask for the bytes, check that they are what was asked for, sign them, send them back.
+
+        A promotion names no proposal (its payload cannot), so the one in force is looked at again
+        just before signing: it must still be ``proposal``."""
         words = ("hunt", command, seen.id, "--actor", ACTOR)
         request = self._run(*self._ctl(*words, "--request"))
         try:
@@ -562,13 +619,28 @@ class Driver:
             right = False
         if not right:
             raise DriverError(f"{command}: the request is not what was asked to sign")
-        signature = self._sign(request).replace(b"\r\n", b"\n")
-        self._run(
-            *self._ctl(*words, "--signed", stdin=True), data=request + signature,
-            timeout=SLOW_CALL_S,
-        )  # fmt: skip
+        if proposal is not None:
+            now = self._look(seen)["proposal_id"]
+            if now != proposal:
+                raise DriverError(f"{command}: {now} is not the proposal that was seen")
+        try:
+            signature = self._sign(request).replace(b"\r\n", b"\n")
+        except (sshsig.SshKeygenMissing, sshsig.SshKeygenFailed) as error:
+            raise DriverError(f"{command}: not signed: {type(error).__name__}") from None
+        if proposal is not None:
+            seen.may_act = True  # from here on, unless it is refused: an answer can be lost
+        try:
+            self._run(
+                *self._ctl(*words, "--signed", stdin=True), data=request + signature,
+                timeout=SLOW_CALL_S,
+            )  # fmt: skip
+        except Refused:
+            if proposal is not None:
+                seen.may_act = False
+            raise
 
     def _release(self, seen: _Session, found: Attempt) -> None:
+        asked = seen.entries  # counted before: a release empties the list
         try:
             with self._timed("release", SLOW_CALL_S):
                 self._signed(seen, "release", "release_containment")
@@ -585,8 +657,9 @@ class Driver:
         except TimedOut as error:
             found.problems.append(str(error))
             return
-        seen.released = state == "released"
-        if not seen.released:
+        if state == "released":
+            seen.released = asked
+        else:
             found.problems.append(f"release: {state}")
 
     def _close(self, seen: _Session, found: Attempt) -> str:
@@ -603,14 +676,20 @@ class Driver:
             raise DriverError("the engine gave no hash of the manifest")
         return sha
 
-    def _abort(self, seen: _Session, found: Attempt) -> None:
+    def _abort(self, seen: _Session, found: Attempt) -> bool:
+        """Abort the session if it is open. Whether it is known to be closed."""
         if not seen.open:
-            return
+            return not seen.lost
         seen.open = False
         try:
-            self._run(*self._ctl("hunt", "abort", seen.id, "--actor", ACTOR), timeout=SLOW_CALL_S)
+            with self._timed("abort", SLOW_CALL_S):
+                self._run(
+                    *self._ctl("hunt", "abort", seen.id, "--actor", ACTOR), timeout=SLOW_CALL_S
+                )
         except DriverError as error:
+            seen.lost = True
             found.problems.append(f"abort: {error}; the session {seen.id} may still be open")
+        return not seen.lost
 
     # --- after the session ---
 
@@ -641,9 +720,25 @@ class Driver:
 
     def _keep(self, found: Attempt, run_id: str) -> None:
         self._out.mkdir(parents=True, exist_ok=True)
-        record = {**dataclasses.asdict(found), "manifest_sha256_from": HASH_FROM}
+        record = {
+            **dataclasses.asdict(found), "manifest_sha256_from": HASH_FROM,
+            "commit": self._commit, "batch": self._batch,
+        }  # fmt: skip
         text = json.dumps(record, indent=2, sort_keys=True)
         (self._out / f"{run_id}.json").write_text(text + "\n", encoding="utf-8")
+
+
+# What the engine says of an action that nobody has judged yet.
+_UNDECIDED = frozenset({"authorized", "applied"})
+
+
+def _left(seen: _Session, attempt: Run | Discarded) -> bool:
+    """Whether the session may have left a containment. Its sealed evidence says how many actions
+    the engine authorized, also after a release; without it, any promotion that was sent may have."""
+    if not seen.may_act:
+        return False
+    acted = attempt.acted if isinstance(attempt, Run) else None
+    return not seen.released if acted is None else len(acted.actions) > seen.released
 
 
 def _micros(seconds: float) -> int:
@@ -723,7 +818,7 @@ def report(found: Attempt, scenario: Scenario) -> str:
             timing = run.timing
             lines += [
                 f"trigger to containment: {_seconds(timing.first.contained)}",
-                f"signature wait (request, signature and check): {_seconds(timing.signature_wait)}",
+                f"{SIGNED_BY}: {_seconds(timing.signature_wait)}",
                 f"machine time: {_seconds(timing.machine(timing.first))}",
             ]
         lines.append(
@@ -738,6 +833,8 @@ def report(found: Attempt, scenario: Scenario) -> str:
     lines += [f"problem: {problem}" for problem in found.problems]
     if found.left:
         lines.append(LEFT)
+        if found.session_id is not None:
+            lines.append(f"its isolation policy, in {AGENTS}: br-{found.session_id}-isolate")
     lines.append(f"result: {'NOT AS EXPECTED' if found.problems else 'as expected'}")
     return "\n".join(lines) + "\n"
 
@@ -749,6 +846,45 @@ class Attempts(Protocol):
     def attempt(self, scenario: Scenario, number: int, *, propose: bool = True) -> Attempt: ...
 
 
+@dataclass(frozen=True)
+class Earlier:
+    """What was attempted at one commit before a batch, and is not in its figures."""
+
+    batches: int
+    batched: int  # the attempts of those batches
+    single: int  # attempts of ``run``
+    unread: int
+
+    def lines(self) -> str:
+        return (
+            f"- Earlier batches: {self.batches}, with {self.batched} attempts\n"
+            f"- Single runs: {self.single}\n- Files that cannot be read: {self.unread}\n"
+        )
+
+
+def earlier(keep: Path, commit: object, but: Path) -> Earlier:
+    """Count the files of ``keep`` of the same ``commit``, except the batch's own file ``but``."""
+    batches = batched = single = unread = 0
+    for path in sorted(keep.glob("*.json")):
+        if path == but:
+            continue
+        try:
+            kept = json.loads(path.read_bytes())
+            if path.name.startswith(BATCH):
+                if kept["environment"]["commit"] == commit:
+                    batches += 1
+                    batched += len(kept["runs"]) + len(kept["discarded"])
+            elif kept["commit"] == commit and kept["batch"] is None:
+                single += 1
+        except (OSError, ValueError, KeyError, TypeError):
+            unread += 1
+    return Earlier(batches, batched, single, unread)
+
+
+def _batch_name() -> str:
+    return f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
+
+
 def baseline(
     driver: Attempts,
     scenarios: Mapping[str, Scenario],
@@ -757,10 +893,13 @@ def baseline(
     dest: Path,
     keep: Path,
     say: Callable[[str], object] = print,
+    *,
+    batch: str | None = None,
 ) -> int:
     """Attempts of every scenario until the metrics count ``min_runs`` measured ones of each, or
-    twice as many were made. Every attempt is in the file, also the discarded. Only a file that
-    ``parse_baseline`` accepts is published in ``dest``; in ``keep`` there is always one."""
+    twice as many were made, or one may have left something on the cluster. Every attempt is in the
+    batch's file in ``keep``, from before it starts. Only a file that ``parse_baseline`` accepts is
+    published in ``dest``, with the count of what was attempted before at the same commit."""
 
     def file_of(attempts: Sequence[Run | Discarded]) -> bytes:
         runs = tuple(a for a in attempts if isinstance(a, Run))
@@ -768,13 +907,25 @@ def baseline(
         return Baseline(environment, runs, lost).to_bytes()
 
     parse_baseline(file_of([]), scenarios, min_runs=0)  # a wrong environment, before any attempt
+    keep.mkdir(parents=True, exist_ok=True)
+    kept = keep / f"{BATCH}{batch or _batch_name()}.json"
+    before = earlier(keep, environment["commit"], kept)
     everything: list[Run | Discarded] = []
+    rough = 0  # the attempts with problems
     why = ""
     for name, scenario in scenarios.items():
         own: list[Run | Discarded] = []
-        while len(own) < 2 * min_runs:
-            found = driver.attempt(scenario, len(own) + 1)
+        left = False
+        while len(own) < 2 * min_runs and not left:
+            number = len(own) + 1
+            # If this process dies in the attempt, this is what stays of it.
+            kept.write_bytes(file_of([*everything, Discarded(name, number, "driver_failed")]))
+            found = driver.attempt(scenario, number)
             own.append(found.attempt)
+            everything.append(found.attempt)
+            kept.write_bytes(file_of(everything))
+            rough += bool(found.problems)
+            left = found.left
             say(report(found, scenario))
             try:
                 parse_baseline(file_of(own), {name: scenario}, min_runs=min_runs)
@@ -783,28 +934,34 @@ def baseline(
             else:
                 why = ""
                 break
-        everything += own
+        if left:
+            why = f"{name}, attempt {len(own)}, may have left something on the cluster"
         if why:
             break  # no file comes of this batch: the others would only take the cluster's time
     data = file_of(everything)
-    keep.mkdir(parents=True, exist_ok=True)
-    (keep / "m1-kind.json").write_bytes(data)
     if not why:
         try:
             parse_baseline(data, scenarios, min_runs=min_runs)
         except BaselineError as error:
             why = str(error)
     if why:
-        say(f"NOT PUBLISHED: {why}; the attempts are in {keep / 'm1-kind.json'}")
+        say(f"NOT PUBLISHED: {why}; the attempts are in {kept}")
         return 1
     figures = summary(everything, scenarios)
-    head = "".join(f"- {name}: {environment[name]}\n" for name in sorted(environment))
+    where = "".join(f"- {name}: {environment[name]}\n" for name in sorted(environment))
+    text = (
+        f"# Arena baseline: M1 on kind\n\n{where}\n"
+        "The driver signs by itself with the key of kind's test operator: no person took part. The "
+        "signature wait is only what asking for the bytes, signing them and checking them takes.\n\n"
+        f"Attempts with problems: {rough} of {len(everything)}\n\n"
+        f"At the same commit, and not in these figures:\n\n{before.lines()}\n"
+        f"```text\n{figures}```\n"
+    )
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "m1-kind.json").write_bytes(data)
-    text = f"# Arena baseline: M1 on kind\n\n{head}\n```text\n{figures}```\n"
     (dest / "m1-kind.md").write_text(text, encoding="utf-8", newline="\n")
     say(figures)
-    return 0
+    return WITH_PROBLEMS if rough else 0
 
 
 def _git(*args: str) -> str:
@@ -897,10 +1054,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="br-arena-") as folder:
         try:
             cluster = connect(Path(folder))
-            driver = Driver(cluster, RealClock(), lambda data: sshsig.sign(data, SIGNER_KEY))
+            batch = _batch_name() if args.command == "baseline" else None
+            driver = Driver(
+                cluster, RealClock(), lambda data: sshsig.sign(data, SIGNER_KEY),
+                commit=_git("rev-parse", "HEAD"), batch=batch,
+            )  # fmt: skip
             if args.command == "baseline":
-                where = environment(cluster)
-                return baseline(driver, scenarios, where, MIN_RUNS, ARENA / "baseline", OUT)
+                return baseline(
+                    driver, scenarios, environment(cluster), MIN_RUNS, ARENA / "baseline", OUT,
+                    batch=batch,
+                )  # fmt: skip
         except NotRun as error:
             print(f"NOT RUN: {error}")
             return 3

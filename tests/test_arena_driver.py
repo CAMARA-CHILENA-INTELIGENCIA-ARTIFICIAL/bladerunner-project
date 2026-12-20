@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import http.server
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -387,7 +388,7 @@ class Batch:
 def test_the_baseline_numbers_every_attempt_also_the_lost_ones(tmp_path: Path) -> None:
     batch, said = Batch(lose=1), []
     code = DRIVER.baseline(batch, SCENARIOS, ENVIRONMENT, 2, tmp_path / "b", tmp_path, said.append)
-    assert code == 0, said
+    assert code == DRIVER.WITH_PROBLEMS, said  # the lost one is a problem
     first = next(iter(SCENARIOS))
     assert [number for name, number in batch.numbers if name == first] == [1, 2, 3]
     written = json.loads((tmp_path / "b" / "m1-kind.json").read_text(encoding="utf-8"))
@@ -433,7 +434,7 @@ def test_the_exit_code_says_whether_the_run_was_as_expected(
             return DRIVER.Attempt(Discarded(scenario.id, number, "driver_failed"), problems)
 
     monkeypatch.setattr(DRIVER, "connect", lambda folder: None)
-    monkeypatch.setattr(DRIVER, "Driver", lambda *args: Once())
+    monkeypatch.setattr(DRIVER, "Driver", lambda *args, **_: Once())
     assert DRIVER.main(["run", "benign", "--without-proposer"]) == code
 
 
@@ -613,7 +614,7 @@ def test_the_baseline_command_publishes_under_the_arena(monkeypatch: pytest.Monk
     given: list[Any] = []
     monkeypatch.setattr(DRIVER, "connect", lambda folder: None)
     monkeypatch.setattr(DRIVER, "environment", lambda cluster: ENVIRONMENT)
-    monkeypatch.setattr(DRIVER, "baseline", lambda *args: given.extend(args) or 0)
+    monkeypatch.setattr(DRIVER, "baseline", lambda *args, **_: given.extend(args) or 0)
     assert DRIVER.main(["baseline"]) == 0
     assert given[2:] == [ENVIRONMENT, 10, ROOT / "arena" / "baseline", DRIVER.OUT]
 
@@ -668,7 +669,7 @@ def test_a_containment_without_an_answer_ends_the_wait(
     monkeypatch.setattr(cluster, "_act", lambda: act() if cluster.proposal is None else None)
     before = cluster.monotonic()
     found = drive(cluster, S2)
-    assert any("the result of a containment: nothing within" in line for line in found.problems)
+    assert any("a verified containment: nothing within" in line for line in found.problems)
     assert cluster.monotonic() - before < DRIVER.CONTAINMENT_S + 120
     assert events(cluster, "transition")[-1]["to"] == "closed"
 
@@ -739,7 +740,8 @@ def test_a_containment_that_never_holds_is_said_with_how_it_stands(
     monkeypatch.setattr(DRIVER, "CONTAINMENT_S", 60.0)
     found = drive(make(verify_s=500), S2)
     assert any("a verified containment: nothing within 60 s" in p for p in found.problems)
-    assert any("dc-1 applied" in p for p in found.problems)
+    assert any(re.search(r"containment: dc-\d+ applied", p) for p in found.problems)
+    assert found.left
 
 
 def test_a_promotion_cut_on_its_way_leaves_an_unknown_state_that_is_said(
@@ -747,10 +749,11 @@ def test_a_promotion_cut_on_its_way_leaves_an_unknown_state_that_is_said(
 ) -> None:
     cluster = make(cut=("promote", "--signed"), verify_s=0)
     found = drive(cluster, S2)
-    assert cluster.session.containment  # the engine took it, and contained
     assert found.attempt == Discarded(S2, 1, "driver_failed")
     assert found.left
-    assert any("seen before the abort: mode enforce" in p for p in found.problems)
+    # The engine took it, and contained.
+    state = r"seen before the abort: mode enforce, containment: dc-\d+ applied"
+    assert any(re.fullmatch(state, p) for p in found.problems)
     said = DRIVER.report(found, SCENARIOS[S2])
     assert DRIVER.LEFT in said
     assert f"br-{cluster.session_id}-isolate" in said

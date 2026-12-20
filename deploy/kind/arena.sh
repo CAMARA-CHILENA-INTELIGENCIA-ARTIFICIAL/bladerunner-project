@@ -22,7 +22,7 @@ DEPLOYMENTS=(deploy/arena-agent deploy/arena-agent-shared deploy/arena-decoy dep
 
 if [ "$verb" = down ]; then
   k -n agents delete deployment,service,horizontalpodautoscaler,networkpolicy,serviceaccount \
-    -l bladerunner.io/arena=m1 --ignore-not-found --wait=true
+    -l bladerunner.io/arena=m1 --ignore-not-found --cascade=foreground --wait=true --timeout=120s
   k -n agents delete secret "${SECRETS[@]}" --ignore-not-found
   rm -f "$KEPT_ARENA"
   echo "the arena is down (context $CONTEXT)"
