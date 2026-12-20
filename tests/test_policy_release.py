@@ -18,10 +18,11 @@ from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.proposals import ApprovalRequest
 from bladerunner.hunt.release import RELEASE_STEPS, ReleaseRejected
 from bladerunner.policy import capability, release, release_turn, remote
-from bladerunner.policy.capability import OrderKey
+from bladerunner.policy.capability import WIDE, OrderKey
 from bladerunner.policy.checker import HELD, NOT_HELD, Answer, ContainmentCheck
 from bladerunner.policy.doubles import make_spies
 from bladerunner.policy.engine import CancelSender, PolicyEngine
+from bladerunner.policy.isolation import IsolationChoice
 from bladerunner.policy.models import ActionName, Rung
 from bladerunner.policy.remote import REMOTE_UNANSWERED, NotSent, RemoteReleaser
 from tests.test_policy_containment_engine import BASELINE, IN_PLACE, READING, STILL
@@ -419,7 +420,8 @@ def test_an_answer_that_is_not_whole_is_never_a_release(
     (written,) = held.written("release_partial")
     assert written["known"] is False
     assert held.session.applied == ("dc-1",)
-    assert held.engine._watch is None  # any of it may be undone: nothing is said to be in place
+    assert held.engine._watch is None  # any of it may be undone: none of it can be said lost
+    assert held.engine.watching  # but it is looked at, for as long as the session lives
     release_state = held.session.release
     assert release_state is not None
     assert release_state["state"] == "unknown"
@@ -532,7 +534,93 @@ def test_an_answered_release_is_not_watched_any_more() -> None:
     assert sender.watched() == 0
 
 
+def test_an_earlier_action_with_no_answer_is_canceled_before_the_release() -> None:
+    """M-4: the pins of a suspension that still runs would come after their release."""
+    order: list[str] = []
+
+    class Sender(CancelSender):
+        def cancel_unanswered(self, session_id: str) -> Any:
+            order.append(f"cancel {session_id}")
+            return super().cancel_unanswered(session_id)
+
+    held = Held()
+    held.engine._cancel_sender = Sender(
+        KEY, "http://actuator:8443", post=lambda *a: (True, "canceled_late")
+    )
+    held.releaser.act = lambda: order.append("release")
+    held.release()
+    assert order == [f"cancel {held.session.info.session_id}", "release"]
+
+
+def test_a_retry_after_a_partial_release_names_the_same_form() -> None:
+    """M-4: with another form the actuator would find ``isolation_policy_differs``, for ever."""
+    notes = ("resume_sent", "resume_unverified", "isolation_policy_release_failed")
+    held = Held(Releaser(False, "partial_release_not_complete", notes))
+
+    class Owned(Grants):
+        def contain_scope(self, session_id: str) -> dict[str, object] | None:
+            found = super().contain_scope(session_id)
+            assert found is not None
+            return found | {"replicaset": {"name": "suspect-7c9d8f6b5d", "uid": UID}}
+
+    held.engine._grant_sender = Owned()  # type: ignore[assignment]
+    held.engine._fixed = IsolationChoice(WIDE, "7c9d8f6b5d", None)
+    held.release()
+    held.releaser.answer = (True, "containment_released", ("resume_not_needed", *ALL[2:]))
+    held.release()
+    first, second = held.releaser.orders
+    assert first["isolation"] == second["isolation"]
+    assert second["isolation"]["form"] == WIDE
+    assert held.engine._fixed is None
+
+
+def test_a_release_that_never_started_ends_as_not_done() -> None:
+    """M-3: its thread could not start, and the signature is spent: another may be signed."""
+    held, grants = Held(), Grants()
+    held.engine._grant_sender = grants  # type: ignore[assignment]
+    plan = held.engine.authorize_release(held.request(), actor="carol")
+    held.engine.abandon_release(plan)
+    (written,) = held.written("release_partial")
+    assert (written["detail"], written["known"], written["steps"]) == (
+        "release_not_started",
+        True,
+        [],
+    )
+    assert (held.releaser.orders, held.engine._acting, len(grants.ended)) == ([], 0, 1)
+    assert held.session._highest_verified == 1
+    assert held.release().complete
+
+
+def test_the_order_names_the_pins_nobody_answered_for() -> None:
+    held = Held(notes=STOPPED)
+    held.release()
+    assert held.releaser.orders[0]["release"] == {
+        "signal": True,
+        "deployment": None,
+        "hpa": None,
+        "uncertain": ["deployment", "hpa"],
+    }
+
+
 # --- what is seen afterwards ----------------------------------------------------------------------
+
+
+def test_after_an_unanswered_release_what_may_be_in_place_is_still_looked_at() -> None:
+    """M-2: unknown until something is read, then the four parts, for as long as it lasts."""
+    held = Held(Releaser(False, REMOTE_UNANSWERED, ()))
+    held.release()
+    held.checker.now = ContainmentCheck(Answer("unverified", "api_unreachable"))
+    held.engine.recheck()
+    assert held.written("release_rechecked")[-1]["in_place"] is None
+    held.checker.now = ContainmentCheck(IN_PLACE, None, READING)
+    held.engine.recheck()
+    everything = ["deployment", "hpa", "label", "policy"]
+    assert held.written("release_rechecked")[-1]["in_place"] == everything
+    _after(held, 2 * release_turn.FOLLOW_S)
+    held.engine.recheck()
+    held.checker.now = GONE
+    held.engine.recheck()
+    assert held.written("release_rechecked")[-1]["in_place"] == []
 
 
 def _after(held: Held, seconds: float = 30.0) -> None:

@@ -5,6 +5,7 @@ evidence, partial is said with its steps, and nothing undone is still said to be
 
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,7 @@ import pytest
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.release import RELEASE_STEPS, ReleasePlan
 from bladerunner.hunt.session import TransitionRejected
-from tests.release_bench import Contained, done
+from tests.release_bench import PINNED, Contained, done
 
 Keys = dict[str, Path]
 NETWORK = frozenset({"isolation", "suspension"})
@@ -183,11 +184,20 @@ def test_a_later_attempt_has_only_what_is_left(bench: Contained) -> None:
     assert entry(bench)["lifted"] == ["isolation", "suspension"]  # it does not come back
 
 
-def test_an_abort_during_a_release_says_it_had_started(bench: Contained) -> None:
+def test_an_abort_during_a_release_writes_that_its_end_is_unknown(bench: Contained) -> None:
     plan = released(bench)
     bench.session.apply(Event.ABORT, actor="alice")
     (active,) = bench.events("containment_active")
-    assert active["rungs"][0]["release"] == "started"
+    # L-m2: any of it may be undone by now: nothing is still said to be verified.
+    rung = active["rungs"][0]
+    assert (rung["release"], rung["status"]) == ("unknown", "release_partial")
+    (cut,) = bench.events("release_partial")
+    assert (cut["release_id"], cut["known"], cut["detail"], cut["steps"]) == (
+        plan.release_id,
+        False,
+        "session_closed",
+        [],
+    )
     with pytest.raises(TransitionRejected):
         bench.finish(plan, done(*RELEASE_STEPS))
     with pytest.raises(TransitionRejected):
@@ -262,3 +272,127 @@ def test_a_release_is_refused_while_an_action_is_in_course(bench: Contained) -> 
         if bench.session.state is State.CONTAINING:
             bench.finish_action(detail="isolated", notes=(), signal=None)
     assert bench.session.state is State.VERIFYING
+
+
+def test_a_ttl_during_a_release_writes_that_its_end_is_unknown(bench: Contained) -> None:
+    released(bench)
+    bench.clock.advance(timedelta(days=1))
+    assert bench.session.state is State.CLOSED
+    (cut,) = bench.events("release_partial")
+    assert (cut["known"], cut["detail"]) == (False, "session_closed")
+    (active,) = bench.events("containment_active")
+    assert active["rungs"][0]["status"] == "release_partial"
+    assert bench.events("containment_released") == []
+
+
+def test_a_close_with_no_release_in_course_writes_no_end_of_one(bench: Contained) -> None:
+    bench.session.apply(Event.ABORT, actor="alice")
+    assert bench.events("release_partial") == []
+    (active,) = bench.events("containment_active")
+    assert active["rungs"][0]["status"] == "verified"
+
+
+LOST = {"ok": False, "detail": "partial_remote_unanswered", "notes": ()}
+
+
+def test_a_suspension_with_no_answer_may_have_pinned(tmp_path: Path, approval_keys: Keys) -> None:
+    plan = released(Contained(tmp_path, approval_keys, **LOST))  # type: ignore[arg-type]
+    assert (plan.deployment, plan.hpa, plan.uncertain) == (None, None, ("deployment", "hpa"))
+
+
+@pytest.mark.parametrize(
+    ("notes", "uncertain"),
+    [
+        (PINNED, ()),
+        (("deployment_pinned", "deployment_prior_unpaused"), ("hpa",)),
+        (("deployment_pin_failed", "hpa_pin_refused"), ("deployment",)),  # its answer was lost
+        (("deployment_pin_present", "hpa_pin_not_applicable"), ("deployment",)),
+        (("deployment_pin_reverted", "hpa_pin_unreadable"), ("hpa",)),
+    ],
+)
+def test_a_pin_is_uncertain_unless_its_answer_says_what_it_did(
+    tmp_path: Path, approval_keys: Keys, notes: tuple[str, ...], uncertain: tuple[str, ...]
+) -> None:
+    bench = Contained(tmp_path, approval_keys, notes=notes)
+    assert released(bench).uncertain == uncertain
+    (started,) = bench.events("release_started")
+    assert started["uncertain"] == list(uncertain)
+
+
+def test_an_isolation_pins_nothing(tmp_path: Path, approval_keys: Keys) -> None:
+    bench = Contained(tmp_path, approval_keys, contained=False)
+    bench.propose("isolate_network", 2)
+    bench.authorize()
+    bench.finish_action(detail="isolated", notes=(), signal=None)
+    bench.driver.verified()
+    bench.driver.continue_hunt()
+    assert released(bench).uncertain == ()
+
+
+def test_a_held_object_is_no_prior_value_after_a_pin_nobody_answered_for(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    """The pins were applied and their answer lost; the records were deleted and a second
+    suspension pinned again: "paused before" is our own pause."""
+    bench = Contained(tmp_path, approval_keys, **LOST)  # type: ignore[arg-type]
+    bench.propose()
+    bench.authorize()
+    notes = (
+        "deployment_pinned",
+        "deployment_prior_paused",
+        "hpa_pinned",
+        "hpa_prior_up_disabled_down_disabled",
+    )
+    bench.finish_action(detail="suspended_and_isolated", notes=notes, signal=True)
+    bench.driver.verified()
+    bench.driver.continue_hunt()
+    plan = released(bench)
+    assert (plan.deployment, plan.hpa, plan.uncertain) == (None, None, ("deployment", "hpa"))
+
+
+def test_a_later_pin_that_found_it_free_settles_the_doubt(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Contained(tmp_path, approval_keys, **LOST)  # type: ignore[arg-type]
+    bench.propose()
+    bench.authorize()
+    bench.finish_action(detail="suspended_and_isolated", notes=PINNED, signal=True)
+    bench.driver.verified()
+    bench.driver.continue_hunt()
+    plan = released(bench)
+    assert (plan.deployment, plan.uncertain) == ("deployment_prior_unpaused", ())
+
+
+def test_a_pin_that_was_released_is_not_uncertain_any_more(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    bench = Contained(tmp_path, approval_keys, **LOST)  # type: ignore[arg-type]
+    steps = [*done("resume", "policy", "label", "deployment")]
+    steps.append({"step": "hpa", "code": "hpa_release_prior_unknown", "done": False})
+    bench.finish(released(bench), steps, lifted={"isolation", "suspension", "pin"})
+    assert released(bench).uncertain == ("hpa",)
+
+
+def test_the_prior_values_outlive_an_answer_that_is_not_whole(bench: Contained) -> None:
+    """M-4: it says the pins were released, but nothing it says is known."""
+    bench.finish(released(bench), done(*RELEASE_STEPS), known=False)
+    plan = released(bench)
+    assert (plan.signal, plan.deployment, plan.hpa) == (
+        True,
+        "deployment_prior_unpaused",
+        "hpa_prior_up_max_down_min",
+    )
+
+
+def test_a_scale_that_changed_during_the_containment_is_said(
+    tmp_path: Path, approval_keys: Keys
+) -> None:
+    pinned = (*PINNED, "deployment_replicas_2", "hpa_bounds_2_5")
+    bench = Contained(tmp_path, approval_keys, notes=pinned)
+    plan = released(bench)
+    found = ("deployment_replicas_50", "hpa_bounds_2_5")
+    bench.finish(plan, done(*RELEASE_STEPS), detail="containment_released", notes=found)
+    (written,) = bench.events("containment_released")
+    assert written["notes"] == [*found, "deployment_replicas_changed"]
+    (started,) = bench.events("release_started")
+    assert started["scales"] == {"deployment": "deployment_replicas_2", "hpa": "hpa_bounds_2_5"}
