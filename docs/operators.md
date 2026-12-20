@@ -134,6 +134,12 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   `containment_lost` (something does not hold any more) and `containment_rechecked` (a source went
   silent, or came back) in the evidence. Once the session closes, or the engine restarts, nobody
   watches it.
+- The engine's detectors propose rung 1 when they detect something (TASK-026). `hunt status` shows
+  them under `detectors`: `running`; `failed`, when they could not look at something (the evidence
+  has `detectors_failed` with the code); `off`, when the session has no named sensor. None of them
+  says that the workload is clean: read the verdicts (`source` `detectors` in the evidence) with
+  their `gaps` and `coverage`. A proposal stays open until you promote, abort or close the session,
+  and what is detected meanwhile waits for it.
 - After an engine restart, look at `orphans` in `bladerunner-ctl hunt status`: the sessions it found
   open. Their rights are revoked, what they contained is still contained and unwatched, and their
   evidence ends in `engine_restarted`, unsealed. Look at each target and decide by hand.

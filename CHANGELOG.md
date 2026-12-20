@@ -187,6 +187,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
   voids nothing and is not claimed, and a partial scan is a gap. The open's sensor is the one that
   `sensors_ready` names, and `(pod, sensor_report)` is a registered pair.
   `SECURITY.md` lists what they cover and their remaining risks.
+- The engine runs the detectors on each session (TASK-026, ADR-012 amendment). Their verdicts are
+  events of the reserved source `detectors`, which only their runner's capability writes; a
+  corroboration that cites one must say the same (`detector_verdict_mismatch`) and is recorded
+  `declared_by: "detectors"`; `no_evidence` and `not_detected` never corroborate. The runner
+  proposes rung 1 for what was detected, on the pod whose uid `sensors_ready` named, and decides
+  and executes nothing. `session.sensors_ready` takes the pod's `labels`, `hunt status` shows
+  `detectors` (`running`, `failed` or `off`), and `bladerunner approve` says which verdicts a
+  detector wrote. `tests/integration/test_detectors_kind.py` is written and has not been run yet.
 - The pins of rung 1 (TASK-016, `k8s/pins.py`; ADR-013 items 1 and 5, ADR-016 items 5 and 9):
   `pin_deployment` (`spec.paused: true`) and `pin_hpa` (`selectPolicy: Disabled` in both
   directions) record the prior value in the annotation `bladerunner.io/pin-<session>`, in the

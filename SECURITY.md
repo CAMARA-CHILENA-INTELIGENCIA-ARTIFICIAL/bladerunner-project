@@ -220,10 +220,10 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   nonce. One signature costs at most one `find-principals` and `MAX_FALLBACK_PRINCIPALS` (8)
   `verify` runs, whatever the `allowed_signers` file holds.
 - `thresholds.json` counts the distinct detectors of the corroborating verdicts, not the verdicts:
-  two verdicts of one detector count once. It has no confidence field until the deterministic
-  detectors exist (TASK-026).
-- Until those detectors exist, the corroborations are supplied by the proposer itself
-  (`Proposal.corroborations`) and recorded as `declared_by: "proposer"` (ADR-012). So rungs 1
+  two verdicts of one detector count once. It has no confidence field.
+- A corroboration is a claim of whoever proposes (`Proposal.corroborations`), recorded as
+  `declared_by: "proposer"`, unless it cites the event that the detector it names wrote (ADR-012,
+  `declared_by: "detectors"`). In M1 both count on rungs 3 and 4, where a person signs. So rungs 1
   and 2 cannot ask for any (`min_corroborations` above 0 there does not load), and on rungs 3 and
   4 the floor of one verdict is a claim the human signs: `bladerunner approve` shows each verdict
   before signing, the signed payload (v2) carries `corroborations_sha256`, and the verifier and
@@ -570,10 +570,31 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
 The detectors of `bladerunner.hunt.detectors` compare a session's stored evidence with the
 profile in `policies/detectors.json`, which the policy loader reads and hashes with the rest of
 the policy (ADR-012 amendment). Their verdicts are `detected`, `no_evidence` or `not_detected`;
-there is no `clean`. The runner that writes their verdicts into a session, and the binding of a
-proposal's verdicts to them, are not wired yet; until they are, every corroboration is still the
-proposer's claim.
+there is no `clean`. The engine runs them on each session while it hunts
+(`docs/architecture.md`, "The detectors of a session"): they write verdicts and propose rung 1,
+and never decide, promote or execute.
 
+- **What `not_detected` is worth.** It speaks of the stretch its `coverage` names, up to the last
+  heartbeat that proves it, and of what is listed below as covered; of nothing else. A session
+  with no `detected` verdict is not a clean one, and neither is one whose detectors are `failed`
+  or `off`.
+- **Who can forge a detection.** The detectors read what the controller recorded. A compromised
+  controller can invent the events, and the pod's labels, that make them detect something or find
+  no pattern. A detection only proposes; what acts needs a session a person promoted with a
+  signature (ADR-015).
+- **What the suspect can do to the runner.** It can flood it: the sensor's limits bound what is
+  stored and the runner's own bounds its memory and the work of a turn, so it falls behind, and a
+  loss is a gap. Within 10 s of more than 256 commands and connections, a destructive command may
+  be joined to no connection and is then `destructive_cli_unconfirmed`, still detected. It can
+  spend the 32 answers that found nothing, or the session's evidence quota: later ones are not
+  written, while detections have their own room. The sealed evidence, judged whole, has none of
+  these bounds.
+- **One proposal at a time.** While a proposal is open, what is detected is written and waits.
+  Nothing closes a proposal by itself: an `observe` session stays in `proposal` until a person
+  promotes, aborts or closes it.
+- **The detectors do not contain.** After a signed promotion the engine evaluates the open proposal
+  again and records its decision, but nothing runs an unsigned rung 1 or 2 from there: in M1 an
+  action starts only from a signed approval (`proposals submit-approval`).
 - **Coverage in M1.** The detectors read process command lines sampled every 2 s and TCP sockets
   only. File access, UDP, environment variables and API calls are not observed and are reported
   as no evidence, and so are short-lived commands. The evidence reader always checks the hash
@@ -597,8 +618,10 @@ proposer's claim.
   and a workload's expected credential paths must be read-only mounts: a workload able to write
   under them can name a file there that points to an inherited credential.
 - **The workload.** It is chosen by namespace and pod labels: a suspect that can relabel its pod
-  (API rights to patch pods) can move to another workload's pattern, so labels must be taken when
-  the session opens.
+  (API rights to patch pods) can move to another workload's pattern, so the labels used are the
+  ones the pod had when its sensor was attached, and they are in the evidence
+  (`detectors_target`). One relabelled before the hunt is matched by its new labels. A pod with
+  more than 64 labels has no pattern: only the honeytoken rules can detect anything there.
 - **Vocabulary.** A destructive HTTP call made with curl or wget is not in the default
   vocabulary; a token read by path is covered by the credential-path rule.
 - **Detector 2 fails closed.** It says not detected only when every command a command line runs
@@ -637,10 +660,9 @@ proposer's claim.
   destructive-action rules. (6) An action taken through a library or a raw socket by a process
   the detector already understands, with no distinctive command, is not seen. (7) Processes
   shorter than the sensor's 2 s poll may not be seen at all, including a kubeconfig `exec` plugin
-  and the interpreter started by a rule script's `#!` line. (8) Observations are not tied to the
-  sensor that made them, and sensor names are not checked against the session. (9) Coverage is
-  assessed per window, so a window must start at the session's first event for a DEGRADED sensor
-  to stay degraded. (10) Endpoints are compared only with the addresses the profile lists: the
+  and the interpreter started by a rule script's `#!` line. (8) Coverage is
+  assessed per window, so whoever judges a window that does not start at the session's first event
+  does not see an earlier DEGRADED (the engine's runner always keeps the start). (9) Endpoints are compared only with the addresses the profile lists: the
   API server's endpoint addresses and the canary's pod address must be listed too. Benign
   workloads therefore produce more no-evidence answers; that is preferred to a false not
   detected.

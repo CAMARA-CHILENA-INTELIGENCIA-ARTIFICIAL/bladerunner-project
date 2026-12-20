@@ -7,9 +7,9 @@ A policy is a directory of plain files, all of them read here and nowhere else:
 * ``policy.json``: rung to action table, who may sign what, validity and deadlines;
 * ``namespaces.json``: the namespaces a hunt may be opened in;
 * ``thresholds.json``: how many distinct corroborating detectors each rung needs (verdicts from
-  one detector count once). There is no confidence field: a ``Verdict`` carries none until the
-  deterministic detectors (TASK-026) exist. Until then a verdict is the proposer's claim
-  (ADR-012), so rungs 1 and 2, which run without a signature, must ask for none;
+  one detector count once). There is no confidence field: a ``Verdict`` carries none. Rungs 1 and
+  2, which run without a signature, must ask for none: a verdict can be the proposer's claim, and
+  the detectors that propose rung 1 would corroborate themselves (ADR-012);
 * ``detectors.json``: the pattern the deterministic detectors compare evidence with (TASK-026,
   ADR-012 amendment): honeytokens by path and endpoint, credential paths, expected behaviour per
   workload, destructive commands. ``parse_profile`` checks in code what the schema cannot say;
@@ -304,8 +304,8 @@ def _thresholds(document: Any, name: str) -> dict[Rung, int]:
         ceiling = MAX_DECLARED_CORROBORATIONS.get(rung)
         if ceiling is not None and count > ceiling:
             raise PolicyError(
-                f"{name}: rung {int(rung)} takes min_corroborations of at most {ceiling}: until"
-                " the deterministic detectors exist, a verdict is the proposer's claim (ADR-012)"
+                f"{name}: rung {int(rung)} takes min_corroborations of at most {ceiling}: no"
+                " verdict stands in for a signature on a rung that runs without one (ADR-012)"
             )
         result[rung] = count
     return result

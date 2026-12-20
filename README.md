@@ -114,7 +114,7 @@ bladerunner approve request.json --key ~/.ssh/id_ed25519 --evidence <session fol
 
 It prints what is being signed and writes `request.json.sig`. For a proposal it reads the session
 folder given with `--evidence`, shows each verdict the proposer cites (detector, verdict, evidence
-references), and refuses to sign if they do not match the request's `corroborations_sha256`. How
+references, and whether one of the engine's detectors wrote it), and refuses to sign if they do not match the request's `corroborations_sha256`. How
 the request is built and verified is in
 [docs/architecture.md](docs/architecture.md#signed-approval). Rung 4 needs two
 signatures: see [Rung 4: two signatures](docs/operators.md#rung-4-two-signatures). The policy engine

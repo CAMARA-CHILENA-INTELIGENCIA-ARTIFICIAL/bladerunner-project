@@ -115,15 +115,18 @@
   3–4 require and the baseline against which the hunter model is measured:
   the tool must be useful without the model.
 - **Acceptance criteria:**
-  - [ ] M1 covers at least: credential used out of pattern (including
+  - [x] M1 covers at least: credential used out of pattern (including
         honeytoken use) and destructive action with an inherited
         credential.
-  - [ ] Each detector emits a verdict that cites evidence present in the
+  - [x] Each detector emits a verdict that cites evidence present in the
         manifest.
-  - [ ] Missing sensor data yields "no evidence", never "clean".
+  - [x] Missing sensor data yields "no evidence", never "clean".
   - [ ] Precision, recall and false positives per scenario are reported
         from the arena (TASK-027) and stored as the baseline.
   - [ ] The remaining six behaviors are covered before TASK-029 starts.
+- **Still to do in M1:** run `tests/integration/test_detectors_kind.py` (written, not run yet). After
+  a promotion the open proposal of rung 1 is evaluated again, and nothing executes it: an action
+  starts only from a signed approval, and rungs 1 and 2 ask for none. Who starts it is undecided.
 - **Known limits (carried from the M1-C V1 review, code I-2 and I-3, security M1, M2, M4):**
   - **Resolved:** sensor statuses carry the sensor's generation and an unavailable or degraded
     sensor stays declared in every later window until a later sensor is attached. As it stood:
