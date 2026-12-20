@@ -753,10 +753,10 @@ it too for a `Policy` built by hand. So no policy edit can put an irreversible a
 that runs unsigned.
 
 A rung that needs a signature, or a skip to it, can only be signed by a role whose grants in
-`signer_roles` include that rung. The shipped roles grant rungs 3 and 4 only, so a signed skip to
-rung 2 cannot be signed (`role_not_allowed`), and an adopter who adds rung 1 or 2 to
-`signature_required_rungs` must also grant it to a role, or nobody can sign it. Both fail closed;
-`load_policy` does not warn about them.
+`signer_roles` include that rung. The shipped roles grant `operator` rungs 1 to 3 and `security` 1 to
+4: rungs 1 and 2 are signed after a release (ADR-016, amendment of 2026-12-20) and for a skip to rung
+2. An adopter who takes rungs 1 and 2 from every role leaves both with nobody who can sign them
+(`role_not_allowed`). It fails closed; `load_policy` does not warn about it.
 
 Every session needs a policy, `observe` included. Opening a session in a scope outside `huntable`
 fails before its evidence directory exists.
@@ -820,6 +820,15 @@ written since its last turn, checking the chain, and runs both detectors on it.
   is another by now the engine rejects it (`target_uid_mismatch`) and it is not asked again.
 - **It can do nothing else.** It is handed a function that proposes, not the engine. It decides,
   promotes and executes nothing, in `observe` or in `enforce`.
+- **The engine settles what is open** (`Operations.settle`), after a promotion whose contain grant was
+  answered and after each turn of a promoted session: it decides the proposal and, if the decision is
+  to execute and needs no signature (rungs 1 and 2, ADR-007), runs the same path as a signed action
+  (execute, verify, `continue_hunt`) on its own thread. Each proposal is taken once, so a promotion
+  and a turn that come together start one action. With no contain grant nothing is tried. A refusal
+  with nothing authorized is written (`automatic_not_started`) and decided again at the next turn, at
+  most 5 times. After a signed release the decision needs a signature (`signature_required_after_release`).
+- **The notice of an action** has its place (`Operations(notice=...)`): it is called when the action is
+  authorized, before the actuator, and when it was verified. Nothing is wired to it yet.
 - **When it fails** the hunt goes on. The evidence says so (`detectors_failed`, with a fixed code)
   and so does `hunt status` (`detectors`: `running`, `failed`, or `off` with no sensor). A detector
   that could not look at something never says `not_detected` after that.

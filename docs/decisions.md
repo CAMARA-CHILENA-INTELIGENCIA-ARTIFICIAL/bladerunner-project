@@ -2062,6 +2062,40 @@ before.
 - The global policies, and the tiers the granter cannot read, stay a declared
   limit: its rights are not widened for them.
 
+### Amendment (2026-12-20): after a signed release, rungs 1 and 2 need a signature
+
+- **Status:** accepted (2026-12-20, decided by delegation of the lead maintainer,
+  after the security review of TASK-026)
+- **Tasks:** TASK-016, TASK-026
+
+**Context.** ADR-007 makes rungs 1 and 2 automatic by policy in `enforce`, and
+the detectors propose them. A suspect that goes on doing what it was contained
+for is detected again seconds after a person signed its release, and the engine
+would undo what that person signed. Stopping rungs 1 and 2 for good left no way
+out in M1: another session on the same pod is refused while the sensor of the
+first one lives (`sensor_running`, up to 4 h), and rungs 3 and 4 have no actuator.
+
+**Decision (item 9).** From the moment a signed `release_containment` is
+accepted, whether it ends complete, partial, not started or with no answer, rungs
+1 and 2 need a signature in that session, which ADR-007 already allows. What is
+detected is still written and proposed. The decision is `propose_only`, with
+`signature_required_after_release` and `signature_missing`, and a signed approval
+runs it by the same path and with the same checks as rungs 3 and 4. One
+signature is one containment: it does not make the rungs automatic again.
+`release_started` and `hunt status` say so in `automatic`. A release that is
+refused changes nothing.
+
+**Policy.** The default `signer_roles` give `operator` and `security` the right
+to rungs 1 and 2, one person. The thresholds and the ceiling on declared verdicts
+of those rungs do not change (ADR-012).
+
+**Consequences.**
+
+- A released suspect that attacks again runs until a person signs. The person who
+  released it must look at `hunt status` and at the proposals.
+- The right also lets a role sign a skip from rung 0 to rung 2, which the default
+  policy had left to nobody.
+
 ## ADR-017: CCHIA inside deployed sessions
 
 - **Date:** 2026-12-19

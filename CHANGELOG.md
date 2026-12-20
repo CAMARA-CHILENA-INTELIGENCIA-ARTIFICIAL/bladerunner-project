@@ -187,6 +187,15 @@ Versioning: [Semantic Versioning](https://semver.org/).
   voids nothing and is not claimed, and a partial scan is a gap. The open's sensor is the one that
   `sensors_ready` names, and `(pod, sensor_report)` is a registered pair.
   `SECURITY.md` lists what they cover and their remaining risks.
+- Rungs 1 and 2 run by policy in `enforce` (TASK-026, ADR-007). The engine decides the open proposal
+  after a signed promotion, and each new one, and carries out what needs no signature, once per
+  proposal, with its verification; never in `observe` nor without the contain grant
+  (`automatic_not_started` says why). `hunt status` gains `automatic`. A signed release, complete or
+  not, makes them need a signature for the rest of the session, one per containment
+  (`signature_required_after_release`, ADR-016 amendment), and the default policy lets `operator` and
+  `security` sign them. `hunt promote --request` says which proposal promoting would run at once. The
+  engine's checkpoint after a promotion is
+  no longer charged to the controller's 128.
 - The engine runs the detectors on each session (TASK-026, ADR-012 amendment). Their verdicts are
   events of the reserved source `detectors`, which only their runner's capability writes; a
   corroboration that cites one must say the same (`detector_verdict_mismatch`) and is recorded

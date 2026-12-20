@@ -592,9 +592,24 @@ and never decide, promote or execute.
 - **One proposal at a time.** While a proposal is open, what is detected is written and waits.
   Nothing closes a proposal by itself: an `observe` session stays in `proposal` until a person
   promotes, aborts or closes it.
-- **The detectors do not contain.** After a signed promotion the engine evaluates the open proposal
-  again and records its decision, but nothing runs an unsigned rung 1 or 2 from there: in M1 an
-  action starts only from a signed approval (`proposals submit-approval`).
+- **The detectors do not contain; the policy does.** In `enforce`, which takes a signed promotion,
+  the engine decides what they propose and runs rungs 1 and 2 without another signature (ADR-007).
+  So whoever can make a detector say `detected` can have the pod of a promoted session isolated and
+  suspended: a compromised controller, which hands the engine the observations, or the suspect
+  itself. Both rungs can be released. Nothing runs in `observe`, nor without the contain grant.
+- **Once per proposal.** An action that was authorized and whose containment failed is not tried
+  again by the engine: the proposal stays open and a person must look at it. One that was refused
+  with nothing authorized is tried at most 5 times, and each reason is in the evidence
+  (`automatic_not_started`).
+- **After a signed release rungs 1 and 2 need a signature in that session** (ADR-016, amendment of
+  2026-12-20), one for each containment. A suspect that was released and attacks again is detected
+  and proposed, and runs until a person signs.
+- **A promotion may contain at once.** What is signed names the session, not a proposal: the one that
+  is open then runs, and so does one that came between the request and the promotion.
+  `hunt promote --request` says on stderr what is open.
+- **The pod's labels come from the controller.** They choose the pattern the detectors compare with:
+  a controller that sends others can make them say `no_evidence` (`unknown` workload) or use
+  another workload's pattern. `detectors_target` keeps in the evidence the labels that were used.
 - **Coverage in M1.** The detectors read process command lines sampled every 2 s and TCP sockets
   only. File access, UDP, environment variables and API calls are not observed and are reported
   as no evidence, and so are short-lived commands. The evidence reader always checks the hash
