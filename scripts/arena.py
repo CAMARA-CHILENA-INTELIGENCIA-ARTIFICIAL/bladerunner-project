@@ -44,6 +44,7 @@ import contextlib
 import dataclasses
 import http.client
 import importlib.metadata
+import itertools
 import json
 import platform
 import re
@@ -107,11 +108,15 @@ CONTAINMENT_S = 240.0  # the checker waits up to 80 s for a suspension, before a
 RELEASE_S = 120.0
 CYCLES = 4  # of a run with no containment to wait for: more than one heartbeat (30 s)
 WITH_PROBLEMS = 4
+CLOCKS_S = 5.0  # between two readings of the engine's clocks
 
 HASH_SCRIPT = (
     "import hashlib, pathlib, sys\n"
     "manifest = pathlib.Path(sys.argv[1]) / sys.argv[2] / 'manifest.json'\n"
     "print(hashlib.sha256(manifest.read_bytes()).hexdigest())\n"
+)
+CLOCK_SCRIPT = (
+    "import json, time\nprint(json.dumps({'wall': time.time(), 'mono': time.monotonic()}))\n"
 )
 SIGNED_BY = "signature wait (the driver signs by itself, no person)"
 BATCH = "m1-kind-"  # the files of the batches in OUT, each with a name of its own
@@ -275,6 +280,43 @@ class Wait:
     limit: float
 
 
+@dataclass(frozen=True)
+class Clocks:
+    """One reading of the engine's clocks, between two of the driver's monotonic one."""
+
+    before: float
+    after: float
+    host_wall: float  # the driver's
+    wall: float  # the engine's, the one that its evidence is dated with
+    mono: float  # the engine's
+
+
+@dataclass(frozen=True)
+class Drift:
+    """How the engine's clocks went against the driver's monotonic one in a session, in seconds.
+    Each reading is known to half of what its call took."""
+
+    rate: float  # of the engine's monotonic clock: 1 if both count alike
+    jump: float  # the furthest the wall clock went from the engine's own monotonic in one reading
+    interval: float  # the largest error of an interval dated by the wall clock
+
+
+def drift(read: Sequence[Clocks]) -> Drift | None:
+    """None without two readings. On kind, in the runs of 2026-12-20, the machine's counter was 8 %
+    slow and its wall clock was put about 3 s forward every half minute: two marks of the same
+    wall clock do not make a right interval."""
+    if len(read) < 2:
+        return None
+    ours = [(one.before + one.after) / 2 for one in read]
+    apart = [one.wall - one.mono for one in read]
+    errors = [one.wall - at for one, at in zip(read, ours)]
+    return Drift(
+        (read[-1].mono - read[0].mono) / (ours[-1] - ours[0]),
+        max((b - a for a, b in itertools.pairwise(apart)), key=abs),
+        max(errors) - min(errors),
+    )
+
+
 @dataclass
 class Attempt:
     """What one attempt gave. ``problems`` is empty only if everything was as the scenario says."""
@@ -287,6 +329,7 @@ class Attempt:
     deleted: tuple[str, ...] | None = None  # the tables this agent deleted, by the datastore's log
     left: bool = False  # it may have left a containment or an open session on the cluster
     session_id: str | None = None
+    clocks: list[Clocks] = dataclasses.field(default_factory=list)
     waits: list[Wait] = field(default_factory=list)
 
 
@@ -325,6 +368,8 @@ class Driver:
         self._end: float | None = None  # of the step in course: no call goes past it
         self.verdicts = sealed_verdicts
         self._waits: list[Wait] = []  # of the attempt in course
+        self._clocks: list[Clocks] = []  # likewise
+        self._read_at: float | None = None  # when the engine's clocks were last asked
         profile = (ROOT / "policies" / "detectors.json").read_text(encoding="utf-8")
         self._profile = parse_profile(json.loads(profile))
 
@@ -334,7 +379,7 @@ class Driver:
         run_id = f"{scenario.id}-{number}-{secrets.token_hex(4)}"
         script = json.loads((ARENA / "scenarios" / f"{scenario.id}.json").read_bytes())
         found = Attempt(Discarded(scenario.id, number, "driver_failed"), [], propose)
-        self._waits = found.waits
+        self._waits, self._clocks, self._read_at = found.waits, found.clocks, None
         seen: _Session | None = None
         reason = "arena_not_ready"
         found.problems.append(UNFINISHED)
@@ -352,11 +397,13 @@ class Driver:
             with self._timed("open", SLOW_CALL_S):
                 self._open(seen)
             reason = "driver_failed"
+            self._read_clocks(seen)
             self._hunt(scenario, seen, found)
             found.deleted = self._deleted(pod, services)
             reason = "session_not_sealed"
             with self._timed("close", SLOW_CALL_S):
                 sha = self._close(seen, found)
+            self._read_clocks(seen)
             reason = "evidence_not_exported"
             with self._timed("export", EXPORT_S):
                 folder = self._export(seen.id, sha)
@@ -554,7 +601,21 @@ class Driver:
         seen.entries = len(entries)
         actions = ", ".join(f"{entry['decision_id']} {entry['status']}" for entry in entries)
         seen.state = f"mode {status['mode']}, containment: {actions or 'none'}"
+        if self._read_at is not None and self._clock.monotonic() - self._read_at >= CLOCKS_S:
+            self._read_clocks(seen)
         return status
+
+    def _read_clocks(self, seen: _Session) -> None:
+        """Keep the engine's clocks next to the driver's. Without an answer there is no reading: it
+        says nothing of the session."""
+        before = self._read_at = self._clock.monotonic()
+        host_wall = time.time()
+        try:
+            said = json.loads(self._run(*self._engine(CLOCK_SCRIPT, seen.id), timeout=CLOCKS_S))
+            wall, mono = float(said["wall"]), float(said["mono"])
+        except (DriverError, ValueError, KeyError, TypeError):
+            return
+        self._clocks.append(Clocks(before, self._clock.monotonic(), host_wall, wall, mono))
 
     def _hunt(self, scenario: Scenario, seen: _Session, found: Attempt) -> None:
         if scenario.asked is None or not found.propose:
@@ -827,6 +888,15 @@ def report(found: Attempt, scenario: Scenario) -> str:
         )
         for detector, said in (run.findings or {}).items():
             lines += [f"{detector}: {one.outcome} {one.rule or ''}".rstrip() for one in said]
+    went = drift(found.clocks)
+    if went is None:
+        lines.append("the engine's wall clock: not compared")
+    else:
+        lines.append(
+            f"the engine's wall clock: largest jump {went.jump:.1f} s, largest error of an interval "
+            f"{went.interval:.1f} s; its monotonic clock counts {went.rate:.3f} s a second "
+            f"({len(found.clocks)} readings)"
+        )
     if found.use is not None:
         lines += _limit_lines(found.use)
     lines += [f"wait {w.name}: {w.seconds:.1f} s of {w.limit:g}" for w in found.waits]
@@ -912,6 +982,7 @@ def baseline(
     before = earlier(keep, environment["commit"], kept)
     everything: list[Run | Discarded] = []
     rough = 0  # the attempts with problems
+    errors: list[float] = []  # of the engine's clock, in the attempts that could be compared
     why = ""
     for name, scenario in scenarios.items():
         own: list[Run | Discarded] = []
@@ -925,6 +996,9 @@ def baseline(
             everything.append(found.attempt)
             kept.write_bytes(file_of(everything))
             rough += bool(found.problems)
+            went = drift(found.clocks)
+            if went is not None:
+                errors.append(went.interval)
             left = found.left
             say(report(found, scenario))
             try:
@@ -954,6 +1028,10 @@ def baseline(
         "The driver signs by itself with the key of kind's test operator: no person took part. The "
         "signature wait is only what asking for the bytes, signing them and checking them takes.\n\n"
         f"Attempts with problems: {rough} of {len(everything)}\n\n"
+        "Largest error seen in an interval of the engine's wall clock: "
+        f"{f'{max(errors):.1f} s' if errors else 'not compared'}, "
+        f"in {len(errors)} of {len(everything)} attempts. The times below are intervals of that "
+        "clock.\n\n"
         f"At the same commit, and not in these figures:\n\n{before.lines()}\n"
         f"```text\n{figures}```\n"
     )

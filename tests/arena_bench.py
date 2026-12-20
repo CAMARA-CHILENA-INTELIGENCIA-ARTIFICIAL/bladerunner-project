@@ -326,7 +326,7 @@ class FakeCluster:
             jumps = 3.0 * int(real // 30) if self.jumps else 0.0
             wall, mono = (0.9 * real + jumps, 0.9 * real) if self.jumps else (real, real)
             answer = json.dumps({"wall": 1_800_000_000 + wall, "mono": 500 + mono}).encode()
-            return 0, self.tamper(["clocks"], answer), ""
+            return 0, self.tamper(["engine", "clocks"], answer), ""
         assert script == DRIVER.HASH_SCRIPT
         text, argv = io.StringIO(), sys.argv
         sys.argv = ["-c", str(self.rig.root), session_id]

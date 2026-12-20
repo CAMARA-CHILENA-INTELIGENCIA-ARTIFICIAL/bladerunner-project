@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import http.server
+import itertools
 import json
 import re
 import subprocess
@@ -948,7 +949,7 @@ def test_the_engines_clocks_are_read_next_to_the_drivers_through_the_session(
     ours = [(one.before, one.after) for one in found.clocks]
     assert all(before <= after for before, after in ours) and ours == sorted(ours)
     assert ours[-1][1] - ours[0][0] >= 40  # from the opening to the close
-    assert max(b[0] - a[0] for a, b in zip(ours, ours[1:])) < DRIVER.CLOCKS_S + 2
+    assert max(b[0] - a[0] for a, b in itertools.pairwise(ours)) < DRIVER.CLOCKS_S + 2
     drift = DRIVER.drift(found.clocks)
     assert drift.rate == pytest.approx(0.9, abs=0.02)
     assert drift.jump == pytest.approx(3.0, abs=0.01)
@@ -980,7 +981,7 @@ def test_the_largest_error_of_an_interval_can_be_between_any_two_readings() -> N
 def test_clocks_that_cannot_be_read_do_not_spoil_the_attempt(
     make: Make, drive: Drive, answer: bytes
 ) -> None:
-    cluster = make(tamper=lambda args, data: answer if args == ["clocks"] else data)
+    cluster = make(tamper=lambda args, data: answer if args == ["engine", "clocks"] else data)
     found = drive(cluster, "benign")
     assert isinstance(found.attempt, Run)
     assert found.clocks == []
