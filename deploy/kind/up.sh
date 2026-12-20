@@ -150,6 +150,13 @@ YAML
 images="$(grep -E '^\s*(- )?image:' "$work/bladerunner-system.yaml" | awk '{print $NF}' | sort -u)"
 [ "$images" = "$IMAGE_NAME@$digest" ] || die "rendered images are not $IMAGE_NAME@$digest: $images"
 k apply --server-side --force-conflicts -f "$(native "$work/bladerunner-system.yaml")"
+# TASK-034: CCHIA's static Role of earlier deployments (a session's own Role replaced it), and what
+# its component added, if this deployment has CCHIA off: neither is pruned by the apply.
+# Before any check below: one that stops this script leaves neither right in place.
+k -n agents delete role,rolebinding bladerunner-cchia-read --ignore-not-found
+if [[ "${CCHIA:-off}" == off ]]; then
+  k -n bladerunner-system delete role,rolebinding bladerunner-granter-cchia-token --ignore-not-found
+fi
 # Without any of its admission policy bindings the granter can bind itself anything, the
 # controller can attach anything and the actuator can create any Calico policy or change any field
 # of what its contain Role names (SECURITY.md, ADR-015 item 6): each is read back, must bind the
@@ -219,12 +226,6 @@ done < <(k get roles --all-namespaces -l bladerunner.io/mode -o jsonpath='{range
 # session's own Roles replaced them); a server-side apply never prunes them.
 k delete clusterrole bladerunner-session-observe --ignore-not-found
 k delete clusterrole bladerunner-session-contain --ignore-not-found
-# TASK-034: CCHIA's static Role of earlier deployments (a session's own Role replaced it), and what
-# its component added, if this deployment has CCHIA off: neither is pruned by the apply.
-k -n agents delete role,rolebinding bladerunner-cchia-read --ignore-not-found
-if [[ "${CCHIA:-off}" == off ]]; then
-  k -n bladerunner-system delete role,rolebinding bladerunner-granter-cchia-token --ignore-not-found
-fi
 # The policy files are mounted with subPath, which never sees a ConfigMap update: restart the
 # pods that read it so a policy change takes effect (docs/deployment.md).
 k -n bladerunner-system rollout restart deploy/bladerunner-controller deploy/bladerunner-granter
