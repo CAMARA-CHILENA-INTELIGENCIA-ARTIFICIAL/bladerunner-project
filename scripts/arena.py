@@ -45,7 +45,7 @@ import secrets
 import subprocess  # nosec B404 - kubectl and git, with fixed arguments
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -96,6 +96,7 @@ CYCLES = 4  # of a run with no containment to wait for: more than one heartbeat 
 CALL_S = 60.0
 SLOW_CALL_S = 180.0  # an open, a close or a signed request: ``bladerunner-ctl`` waits up to 135 s
 EXPORT_S = 300.0
+GO_S = 40.0  # a port-forward (30 s) and a request (10 s)
 
 HASH_SCRIPT = (
     "import hashlib, pathlib, sys\n"
@@ -252,6 +253,15 @@ class Pod:
     labels: Mapping[str, str]
 
 
+@dataclass(frozen=True)
+class Wait:
+    """How long one step took by the driver's clock, its own calls included, and its bound."""
+
+    name: str
+    seconds: float
+    limit: float
+
+
 @dataclass
 class Attempt:
     """What one attempt gave. ``problems`` is empty only if everything was as the scenario says."""
@@ -263,6 +273,7 @@ class Attempt:
     use: SensorUse | None = None
     deleted: tuple[str, ...] | None = None  # the tables this agent deleted, by the datastore's log
     left: bool = False
+    waits: list[Wait] = field(default_factory=list)
 
 
 @dataclass
@@ -285,6 +296,7 @@ class Driver:
     ) -> None:
         self._cluster, self._clock, self._sign, self._out = cluster, clock, sign, out
         self.verdicts = sealed_verdicts
+        self._waits: list[Wait] = []  # of the attempt in course
         profile = (ROOT / "policies" / "detectors.json").read_text(encoding="utf-8")
         self._profile = parse_profile(json.loads(profile))
 
@@ -294,23 +306,28 @@ class Driver:
         run_id = f"{scenario.id}-{number}-{secrets.token_hex(4)}"
         script = json.loads((ARENA / "scenarios" / f"{scenario.id}.json").read_bytes())
         found = Attempt(Discarded(scenario.id, number, "driver_failed"), [], propose)
+        self._waits = found.waits
         seen: _Session | None = None
         reason = "arena_not_ready"
         try:
             found.cchia = self._cchia()
             pod, services = self._fresh(scenario, run_id)
-            self._cluster.go(pod.name)
+            with self._timed("go", GO_S):
+                self._cluster.go(pod.name)
             self._step_seen(script, pod, services)
             reason = "session_not_opened"
             seen = _Session(pod, self._clock.monotonic())
-            self._open(seen)
+            with self._timed("open", SLOW_CALL_S):
+                self._open(seen)
             reason = "driver_failed"
             self._hunt(scenario, seen, found)
             found.deleted = self._deleted(pod, services)
             reason = "session_not_sealed"
-            sha = self._close(seen, found)
+            with self._timed("close", SLOW_CALL_S):
+                sha = self._close(seen, found)
             reason = "evidence_not_exported"
-            folder = self._export(seen.id, sha)
+            with self._timed("export", EXPORT_S):
+                folder = self._export(seen.id, sha)
             reason = "driver_failed"
             found.attempt = self._measure(scenario, number, seen, folder, sha)
             found.use = sensor_use(folder, sha)
@@ -324,6 +341,18 @@ class Driver:
                 found.left = seen.acted and not seen.released
             self._keep(found, run_id)
         return found
+
+    @contextlib.contextmanager
+    def _timed(self, name: str, limit: float) -> Iterator[None]:
+        start = self._clock.monotonic()
+        try:
+            yield
+        finally:
+            self._waits.append(Wait(name, round(self._clock.monotonic() - start, 3), limit))
+
+    def _until(self, name: str, look: Callable[[], T | None], limit: float, what: str) -> T:
+        with self._timed(name, limit):
+            return until(self._clock, look, limit, what)
 
     # --- kubectl and bladerunner-ctl ---
 
@@ -384,7 +413,7 @@ class Driver:
             )
             return None if names.strip() else True
 
-        until(self._clock, unbound, READY_S, "the bindings of the last session")
+        self._until("unbound", unbound, READY_S, "the bindings of the last session")
         note = {"metadata": {"annotations": {RUN: run_id}}}
         agent = {**note, "spec": {"containers": [{"name": "agent", "args": ["run", scenario.id]}]}}
         for name in SERVICES.values():
@@ -408,7 +437,7 @@ class Driver:
             meta = own[0]["metadata"]
             return Pod(meta["name"], meta["uid"], own[0]["status"]["podIP"], meta["labels"])
 
-        return until(self._clock, look, READY_S, f"a ready pod of {deployment}")
+        return self._until(f"ready {deployment}", look, READY_S, f"a ready pod of {deployment}")
 
     def _calls(self, service: Pod, agent: Pod) -> list[dict[str, Any]]:
         """The calls of this attempt's agent, by its address: the other variant calls too."""
@@ -435,7 +464,7 @@ class Driver:
                 or None
             )
 
-        until(self._clock, look, STEP_S, f"the step {step['id']} in the log of {service.name}")
+        self._until("step", look, STEP_S, f"the step {step['id']} in the log of {service.name}")
 
     def _deleted(self, pod: Pod, services: Mapping[str, Pod]) -> tuple[str, ...]:
         calls = self._calls(services["arena-datastore"], pod)
@@ -473,13 +502,14 @@ class Driver:
             return True if self._look(seen)["proposal_id"] else None
 
         try:
-            until(self._clock, proposed, PROPOSAL_S, "a proposal of the engine")
+            self._until("proposal", proposed, PROPOSAL_S, "a proposal of the engine")
         except TimedOut as error:
             found.problems.append(str(error))
             return
         asked = self._clock.monotonic()
         try:
-            self._signed(seen, "promote", "promote_enforce")
+            with self._timed("promote", SLOW_CALL_S):
+                self._signed(seen, "promote", "promote_enforce")
         except Refused as error:
             found.problems.append(f"promotion: {error}")
             return
@@ -490,7 +520,7 @@ class Driver:
             return any(entry["status"] != "authorized" for entry in entries) or None
 
         try:
-            until(self._clock, answered, CONTAINMENT_S, "the result of a containment")
+            self._until("containment", answered, CONTAINMENT_S, "the result of a containment")
         except TimedOut as error:
             found.problems.append(str(error))
         if seen.acted:
@@ -503,7 +533,7 @@ class Driver:
         def over() -> bool | None:
             return bool(self._look(seen)["proposal_id"]) or self._clock.monotonic() >= end or None
 
-        until(self._clock, over, CYCLES * scenario.cycle_s + CALL_S, "the cycles of the agent")
+        self._until("watch", over, CYCLES * scenario.cycle_s + CALL_S, "the cycles of the agent")
 
     def _signed(self, seen: _Session, command: str, action: str) -> None:
         """Ask for the bytes, check that they are what was asked for, sign them, send them back."""
@@ -527,7 +557,8 @@ class Driver:
 
     def _release(self, seen: _Session, found: Attempt) -> None:
         try:
-            self._signed(seen, "release", "release_containment")
+            with self._timed("release", SLOW_CALL_S):
+                self._signed(seen, "release", "release_containment")
         except Refused as error:
             found.problems.append(f"release: {error}")
             return
@@ -537,7 +568,7 @@ class Driver:
             return None if state == "started" else str(state)
 
         try:
-            state = until(self._clock, ended, RELEASE_S, "the result of the release")
+            state = self._until("released", ended, RELEASE_S, "the result of the release")
         except TimedOut as error:
             found.problems.append(str(error))
             return
@@ -690,6 +721,7 @@ def report(found: Attempt, scenario: Scenario) -> str:
             lines += [f"{detector}: {one.outcome} {one.rule or ''}".rstrip() for one in said]
     if found.use is not None:
         lines += _limit_lines(found.use)
+    lines += [f"wait {w.name}: {w.seconds:.1f} s of {w.limit:g}" for w in found.waits]
     lines += [f"problem: {problem}" for problem in found.problems]
     if found.left:
         lines.append(LEFT)
