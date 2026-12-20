@@ -11,8 +11,10 @@ import dataclasses
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable, Iterator
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -22,13 +24,13 @@ from bladerunner.hunt import notices
 from bladerunner.hunt.detectors.runner import DetectorRunner
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.session import HuntSession
-from bladerunner.policy import engine, log_lines, watch
+from bladerunner.log_lines import LINES, LogLines, installed
+from bladerunner.policy import engine, watch
 from bladerunner.policy import notices as policy_notices
 from bladerunner.policy.actuators import ActionResult
 from bladerunner.policy.checker import HELD, NOT_HELD, UNVERIFIED, Answer, ContainmentCheck
 from bladerunner.policy.engine import PolicyEngine
 from bladerunner.policy.isolation import NARROW, IsolationChoice
-from bladerunner.policy.log_lines import LINES, LogLines
 from bladerunner.policy.models import ActionName
 from bladerunner.policy.notices import MAX_SENSORS_TOLD
 from bladerunner.policy.watch import Cited, Loss, Watch
@@ -422,6 +424,42 @@ def test_the_last_doubt_there_is_room_for_says_so(
     assert said(it)[-1]["todo"] == ["look_at_the_pod"]
 
 
+def test_the_silence_is_said_again_for_the_containment_that_follows(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-m1: the room for changes is the session's, so the next containment has none."""
+    monkeypatch.setattr(watch, "MAX_CHANGES", 2)
+    it = contained(make)
+    for _ in range(3):
+        look(it, HOLDS)
+        look(it, DOUBT)
+    assert abouts(it).count("doubts_not_told") == 1
+    it.rig.propose(it.id, 1)
+    it.turn()
+    second = it.decisions()[-1]["decision_id"]
+    for _ in range(3):
+        look(it, DOUBT)
+    silences = [n for n in said(it) if n["about"] == "doubts_not_told"]
+    assert len(silences) == 2 and silences[-1]["decision_id"] == second
+    assert said(it)[-1] == silences[-1]
+
+
+def test_with_no_room_left_a_loss_that_comes_back_stays_lost_and_is_told_once(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-m2: nothing else would bound what a suspect that flaps makes the engine write."""
+    monkeypatch.setattr(watch, "MAX_CHANGES", 2)
+    it = contained(make)
+    for _ in range(3):
+        look(it, HOLDS)
+        look(it, DOUBT)
+    for _ in range(3):
+        look(it, LOSS)
+        look(it, HOLDS)
+    assert abouts(it).count("containment_lost") == 1
+    assert [entry["status"] for entry in it.status()["containment"]] == ["lost"]
+
+
 def test_the_last_notice_written_says_so(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(notices, "MAX_NOTICES", 2)
     it = contained(make)
@@ -523,7 +561,8 @@ def test_without_the_contain_right_nobody_is_told_to_release_or_sign(
     it.detected()
     monkeypatch.setattr(it.rig.grants, "contain_answer", lambda session_id: "refused")
     policy_engine: Any = it.rig.sessions.engine(it.id)
-    assert policy_engine._todo(held=True) == ["undo_by_the_runbook"]
+    later = ["look_at_the_pod", "undo_by_the_runbook_when_the_incident_is_over"]
+    assert policy_engine._todo(held=True) == later
     it.hunt.session._automatic_over = it.hunt.session.current_proposal.proposal_id  # type: ignore[union-attr]
     assert policy_engine._todo(held=False) == ["look_at_the_pod", "hunt_again"]
 
@@ -594,6 +633,27 @@ def _held(it: Contain, patched: pytest.MonkeyPatch) -> None:
     it.promote()
 
 
+def _ends_the_grant(it: Contain, stands: Any, name: str) -> None:
+    """The contain grant reaches its end while ``stands.name`` answers, and stays ended."""
+    real, grants = getattr(stands, name), cast("Any", it.rig.grants)
+
+    def answer(asked: Any) -> Any:
+        grants.contain_answer = lambda session_id: "refused"
+        return real(asked)
+
+    setattr(stands, name, answer)
+
+
+def _held_and_the_grant_ended(it: Contain, patched: pytest.MonkeyPatch) -> None:
+    _ends_the_grant(it, it.rig.checker, "check")
+    _held(it, patched)
+
+
+def _released_and_the_grant_ended(it: Contain, patched: pytest.MonkeyPatch) -> None:
+    _ends_the_grant(it, it.rig.releaser, "release")
+    _released(it, patched)
+
+
 def _released(it: Contain, patched: pytest.MonkeyPatch) -> None:
     _held(it, patched)
     send(it.rig, it.id, ask(it.rig, it.id)["request"])
@@ -640,6 +700,14 @@ SITUATIONS: dict[str, tuple[Ends, dict[str, Any], list[str]]] = {
     "no contain grant": (
         _no_right, {"granted": lambda action: (action != "grant_contain", "no")},
         ["look_at_the_pod", "hunt_again"],
+    ),
+    "it held, and the grant ended": (
+        _held_and_the_grant_ended, {},
+        ["look_at_the_pod", "undo_by_the_runbook_when_the_incident_is_over"],
+    ),
+    "released in part, and the grant ended": (
+        _released_and_the_grant_ended, {"releaser": Releaser(HALF)},
+        ["look_at_the_pod", "undo_by_the_runbook"],
     ),
     "a loss": (_looked(LOSS), {}, ["look_at_the_pod"]),
     "a loss with a proposal open": (_lost_with_one_open, {}, ["look_at_the_pod"]),
@@ -691,9 +759,33 @@ def _hunt_again(it: Contain) -> None:
     before = it.suspended
     _approve(it)
     assert it.suspended == before
+    _another_hunt(it)
+
+
+def _another_hunt(it: Contain) -> None:
+    """On the pod that runs now, with a grant of its own: it contains."""
     it.rig.call("session.abort", session_id=it.id, actor="carol")
     assert it.hunt.session.state is State.CLOSED
-    assert it.rig.start(mode="observe") != it.id
+    it.rig.granted = lambda action: (True, "revoked" if action == "revoke" else "granted")
+    ends = time.monotonic() + 10  # of the first one's right, in the granter: no promotion till then
+    while it.rig.grants.contain_live_in("agents", besides="") and time.monotonic() < ends:
+        time.sleep(0.01)
+    before, new = it.suspended, it.rig.start(mode="observe")
+    it.rig.propose(new, 1)
+    it.rig.promote(new)
+    assert it.suspended == before + 1
+    last = it.rig.events(new, "operator_notice")[-1]
+    assert (last["about"], last["contained"]) == ("ended", True)
+
+
+def _by_the_runbook(it: Contain) -> None:
+    """Nothing in the session undoes it, and the runbook's words for it exist. The commands
+    themselves run in ``test_runbook_kind.py``."""
+    _nothing_else_works(it)
+    (entry,) = it.status()["containment"]
+    assert entry["decision_id"]
+    runbook = Path("docs/runbooks/emergency-shutdown.md").read_text(encoding="utf-8")
+    assert "## What stays in place" in runbook
 
 
 DONE_BY: dict[str, Callable[[Contain], None]] = {
@@ -705,6 +797,8 @@ DONE_BY: dict[str, Callable[[Contain], None]] = {
     "abort_or_wait_for_the_deadline": _abort,
     "close": _close,
     "hunt_again": _hunt_again,
+    "undo_by_the_runbook": _by_the_runbook,
+    "undo_by_the_runbook_when_the_incident_is_over": _by_the_runbook,
 }
 
 
@@ -727,8 +821,7 @@ def test_what_a_notice_asks_for_can_be_done_and_works(
     if "look_at_the_earlier_policies" in expected:
         assert last["earlier_policies"]
     if situation in ("below the threshold", "another pod"):
-        it.rig.call("session.abort", session_id=it.id, actor="carol")
-        assert it.rig.start(mode="observe") != it.id
+        _another_hunt(it)
         return
     for step in expected:
         DONE_BY[step](it)
@@ -754,59 +847,76 @@ def test_a_containment_whose_session_closed_goes_to_the_runbook(
         logged()
     lines = [r.getMessage() for r in caplog.records if "operator notice" in r.getMessage()]
     last = json.loads(lines[-1].split("operator notice: ", 1)[1])
-    assert (last["about"], last["todo"]) == ("ended", ["look_at_the_pod", "undo_by_the_runbook"])
+    assert (last["about"], last["todo"]) == (
+        "ended",
+        ["look_at_the_pod", "undo_by_the_runbook_when_the_incident_is_over"],
+    )
     assert it.events("containment_active")[-1]["rungs"]
 
 
 # --- a log that does not answer -------------------------------------------------------------------
 
 
-class _Stuck(logging.Handler):
-    """The node stopped reading what the container writes."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.go = threading.Event()
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.go.wait(60)
-
-
 @pytest.fixture
-def stuck() -> Iterator[_Stuck]:
-    handler = _Stuck()
-    logging.getLogger().addHandler(handler)
-    try:
-        yield handler
-    finally:
-        handler.go.set()
-        logging.getLogger().removeHandler(handler)
+def stuck() -> Iterator[None]:
+    """The engine's process, and the node stopped reading what its container writes."""
+    go = threading.Event()
+    with installed(lambda level, line: (go.wait(60), None)[1]):
+        yield
+        go.set()
         assert LINES.drain(10)
 
 
-def test_a_log_that_never_answers_does_not_stop_a_containment(make: Make, stuck: _Stuck) -> None:
-    it = make()
-    it.detected()
-    acting = threading.Thread(target=it.promote, daemon=True)
+def _in_time(do: Callable[[], Any]) -> None:
+    acting = threading.Thread(target=do, daemon=True)
     acting.start()
     acting.join(15)
     assert not acting.is_alive()
+
+
+def _flood(it: Contain) -> None:
+    """The suspect's: its sensor goes over its limits, and the session says so in the log."""
+    for _ in range(5_000):
+        said_of_it = it.hunt.say("exec", {"argv": ["true"], "pid": 9, "uid": 1})
+        if said_of_it == "dropped_limit_exceeded":
+            return
+    raise AssertionError("no limit was reached")
+
+
+def test_a_suspect_that_floods_its_sensor_is_contained_though_the_log_is_stuck(
+    make: Make, stuck: None
+) -> None:
+    """N16-4: what the suspect makes the engine say is said with the session's lock held."""
+    it = make()
+    it.detected()
+    _in_time(lambda: _flood(it))
+    assert it.rig.events(it.id, "limit_exceeded", "sensors")
+    _in_time(it.promote)
+    assert it.suspended == 1
+    assert it.hunt.session.state is State.OBSERVING
+    _in_time(lambda: it.rig.call("session.close", session_id=it.id, actor="carol"))
+    assert it.hunt.session.state is State.CLOSED
+
+
+def test_a_log_that_never_answers_does_not_stop_a_containment(make: Make, stuck: None) -> None:
+    it = make()
+    it.detected()
+    _in_time(it.promote)
     assert it.suspended == 1
     assert it.hunt.session.state is State.OBSERVING
     assert abouts(it) == ["authorized", "ended"]
 
 
 def test_lines_that_do_not_fit_are_dropped_and_it_is_written(
-    make: Make, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    make: Make, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    gate, lines = threading.Event(), LogLines(1)
-    real = log_lines.logger.log
+    gate, written = threading.Event(), list[str]()
 
-    def slow(*args: Any) -> None:
+    def slow(level: int, line: str) -> None:
         gate.wait(30)
-        real(*args)
+        written.append(line)
 
-    monkeypatch.setattr(log_lines.logger, "log", slow)
+    lines = LogLines(1, slow)
     monkeypatch.setattr(policy_notices, "LINES", lines)
     it = make()
     policy_engine: Any = it.rig.sessions.engine(it.id)
@@ -815,10 +925,9 @@ def test_lines_that_do_not_fit_are_dropped_and_it_is_written(
     failed = it.events("operator_notice_failed")
     assert failed and {e["code"] for e in failed} == {"not_logged"}
     assert len(said(it)) == 4  # the evidence has them all
-    with caplog.at_level(logging.ERROR):
-        gate.set()
-        assert lines.drain(10)
-    assert "were dropped" in caplog.text
+    gate.set()
+    assert lines.drain(10)
+    assert any("were dropped" in line for line in written)
 
 
 # --- a notice that fails --------------------------------------------------------------------------

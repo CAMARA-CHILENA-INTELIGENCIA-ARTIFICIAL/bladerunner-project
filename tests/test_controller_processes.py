@@ -41,6 +41,7 @@ from bladerunner.engine import engine_process
 from bladerunner.engine.engine_process import build_engine
 from bladerunner.engine.engine_process import main as engine_main
 from bladerunner.hunt.proposals import TargetRef
+from bladerunner.log_lines import LINES
 from bladerunner.policy.capability import (
     KIND_ACT,
     KIND_GRANT,
@@ -471,6 +472,7 @@ def test_the_engine_and_controller_serve_their_unix_sockets(tmp_path: Path) -> N
                     "orphans": [],
                     "orphans_total": 0,
                     "cchia": "off",
+                    "log_lines_dropped": LINES.dropped,
                 },
             }
         assert (os.stat(tmp_path / "control.sock").st_mode & 0o777) == 0o600
@@ -604,6 +606,7 @@ def test_the_engine_builds_each_session_engine_from_the_policy_and_its_sender(
         "orphans": [],
         "orphans_total": 0,
         "cchia": "off",
+        "log_lines_dropped": LINES.dropped,
     }
 
 

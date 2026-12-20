@@ -79,10 +79,11 @@ class OperatorRig:
         self.spies = make_spies()
         self.releaser = releaser  # what carries a signed release to the actuator
         self.nonces = MemoryNonces()
+        self.granted = granted  # what the granter answers, by action
         self.grants = GrantSender(
             K_GRANT,
             URL,
-            post=lambda url, e, t: with_scope(e, granted(json.loads(e)["order"]["action"])),
+            post=lambda url, e, t: with_scope(e, self.granted(json.loads(e)["order"]["action"])),
         )
         self.grants.start()
         self.resolver = StaticTargetResolver({("local", "agents", "Pod", "suspect-0"): UID})
