@@ -30,7 +30,12 @@ from typing import NamedTuple
 
 from bladerunner.approval import sshsig
 from bladerunner.approval.canonical import CanonicalError, canonical
-from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_payload
+from bladerunner.approval.payload import (
+    RELEASE_CONTAINMENT,
+    ApprovalPayload,
+    PayloadError,
+    parse_payload,
+)
 from bladerunner.approval.reasons import ReasonCode
 from bladerunner.approval.signers import AllowedSigners
 from bladerunner.hunt.corroborations import corroborations_sha256
@@ -38,6 +43,7 @@ from bladerunner.hunt.gate import EngineBinding, Settlement
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.promotion import PromotionVerifier
 from bladerunner.hunt.proposals import ApprovalRequest, NonceConsumer, TargetResolver
+from bladerunner.hunt.release import ReleaseVerifier
 from bladerunner.hunt.session import (
     ApprovalContext,
     EvidenceError,
@@ -60,7 +66,7 @@ MAX_SKEW = timedelta(minutes=5)
 EXTEND_TTL = "extend_ttl"
 PROMOTE_ENFORCE = "promote_enforce"
 # What a role may sign besides rungs: the session's own actions, each a right of its own.
-SESSION_RIGHTS = frozenset({EXTEND_TTL, PROMOTE_ENFORCE})
+SESSION_RIGHTS = frozenset({EXTEND_TTL, PROMOTE_ENFORCE, RELEASE_CONTAINMENT})
 # Rung 4 (terminate) always needs two distinct principals, whatever a policy lists. The policy
 # package enforces the same floor on what it loads and decides (``hunt <- approval <- policy``).
 MUST_BE_TWO_PERSON = frozenset({4})
@@ -243,7 +249,7 @@ class ApprovalVerifier:
             if info.session_id != session.info.session_id:
                 return False  # another session's: nothing is checked or written
             try:
-                self._settle_signed(request, session, expires_at)
+                self._settle_signed(request, session, expires_at, EXTEND_TTL)
             except ApprovalRejected:
                 return False
             return True
@@ -262,32 +268,52 @@ class ApprovalVerifier:
             if info.session_id != session.info.session_id:
                 return None  # another session's: nothing is checked or written
             try:
-                verified = self._settle_signed(request, session, None, promotion=True)
+                verified = self._settle_signed(request, session, None, PROMOTE_ENFORCE)
             except ApprovalRejected:
                 return None
             return verified.principals
 
         return verify_promotion
 
+    def release_verifier(self, session: HuntSession) -> ReleaseVerifier:
+        """What ``session`` calls to accept the release of its containment (ADR-016 item 9): the
+        checks of ``_verify``, for a payload ``release_containment`` on a checkpoint without
+        proposal that names exactly what the session holds applied, signed by a role with that
+        right. It returns the principals that signed, or None."""
+
+        def verify_release(
+            info: SessionInfo, actor: str, request: ApprovalRequest
+        ) -> tuple[str, ...] | None:
+            if info.session_id != session.info.session_id:
+                return None  # another session's: nothing is checked or written
+            try:
+                verified = self._settle_signed(request, session, None, RELEASE_CONTAINMENT)
+            except ApprovalRejected:
+                return None
+            return verified.principals
+
+        return verify_release
+
     def _settle_signed(
         self,
         request: ApprovalRequest,
         session: HuntSession,
         extension: datetime | None,
-        *,
-        promotion: bool = False,
+        right: str | None = None,
     ) -> VerifiedApproval:
-        """``extension`` is the expiry an extension would give, or None for an action or a
-        promotion (``promotion``)."""
+        """``right`` is the session's own action to settle (``SESSION_RIGHTS``), None for an action
+        of a proposal; ``extension``, the expiry an ``extend_ttl`` would give."""
         signed = self._signatures(request)  # ssh-keygen: outside the session's lock
         payload = signed.payload
-        uid = self._resolved(signed)  # the resolver's I/O: outside the session's lock too
+        # The resolver's I/O: outside the session's lock too. A release is of what was applied: it
+        # asks nothing of the pod that runs now, if any does.
+        uid = None if right == RELEASE_CONTAINMENT else self._resolved(signed)
         outcome: list[ReasonCode | None] = []
 
         def check(context: ApprovalContext) -> ReasonCode | None:
             reason = signed.reason
             if reason is None and payload is not None:
-                reason = self._session_checks(payload, context, extension, uid, promotion)
+                reason = self._session_checks(payload, context, extension, uid, right)
             outcome.append(reason)
             return reason
 
@@ -493,17 +519,17 @@ class ApprovalVerifier:
         context: ApprovalContext,
         extension: datetime | None,
         uid: str | ReasonCode | None,
-        promotion: bool = False,
+        right: str | None = None,
     ) -> ReasonCode | None:
         if payload.session_id != context.info.session_id:
             return ReasonCode.WRONG_SESSION
-        if (payload.action == EXTEND_TTL) != (extension is not None):
-            return ReasonCode.WRONG_ACTION  # an extension goes only through ``extend_ttl``
-        if (payload.action == PROMOTE_ENFORCE) != promotion:
-            return ReasonCode.WRONG_ACTION  # a promotion goes only through ``promote``
+        if (payload.action if payload.action in SESSION_RIGHTS else None) != right:
+            return ReasonCode.WRONG_ACTION  # each of the session's actions goes only its own way
+        if right == RELEASE_CONTAINMENT:
+            return _release(payload, context) or self._evidence(payload, context)
         if extension is not None:
             reason = _extension(payload, context, extension)
-        elif promotion:
+        elif right == PROMOTE_ENFORCE:
             reason = _promotion(payload, context)
         else:
             reason = _proposal(payload, context)
@@ -512,11 +538,15 @@ class ApprovalVerifier:
     def _object(
         self, payload: ApprovalPayload, context: ApprovalContext, uid: str | ReasonCode | None
     ) -> ReasonCode | None:
-        """Steps 4 to 7. ``uid`` was read before the lock was taken: no I/O runs under it."""
+        """Step 4, then the rest. ``uid`` was read before the lock was taken: no I/O runs under it."""
         if isinstance(uid, ReasonCode):
             return uid
         if uid is None or uid != payload.target.uid:
             return ReasonCode.TARGET_RECREATED
+        return self._evidence(payload, context)
+
+    def _evidence(self, payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode | None:
+        """Steps 5 to 7."""
         issued = _checkpoint(payload, context)
         if not isinstance(issued, _Issued):
             return issued
@@ -604,6 +634,21 @@ def _promotion(payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode
         return ReasonCode.ALREADY_PROMOTED
     if payload.target.model_dump(exclude={"uid"}) != context.info.scope.model_dump():
         return ReasonCode.WRONG_TARGET
+    if payload.session_expires_at != context.expires_at.astimezone(timezone.utc).strftime(_STAMP):
+        return ReasonCode.WRONG_SESSION_EXPIRY
+    return None
+
+
+def _release(payload: ApprovalPayload, context: ApprovalContext) -> ReasonCode | None:
+    """Steps 3 and 4 for a release: the session's scope, the pod its actions were applied to (as
+    the evidence has it, whatever runs now), exactly what is applied, and the current expiry."""
+    contained = context.contained
+    if payload.target.model_dump(exclude={"uid"}) != context.info.scope.model_dump():
+        return ReasonCode.WRONG_TARGET
+    if contained is None or payload.applied != context.applied:
+        return ReasonCode.WRONG_CONTAINMENT
+    if payload.target.uid != contained.uid:
+        return ReasonCode.TARGET_RECREATED
     if payload.session_expires_at != context.expires_at.astimezone(timezone.utc).strftime(_STAMP):
         return ReasonCode.WRONG_SESSION_EXPIRY
     return None

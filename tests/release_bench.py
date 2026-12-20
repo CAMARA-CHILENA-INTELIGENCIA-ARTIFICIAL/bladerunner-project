@@ -10,7 +10,6 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from bladerunner.approval import sshsig
 from bladerunner.approval.canonical import canonical
 from bladerunner.approval.verifier import ApprovalRequest
 from bladerunner.hunt.release import RELEASE_STEPS, ReleasePlan

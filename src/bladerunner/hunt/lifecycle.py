@@ -29,6 +29,7 @@ class Event(str, Enum):
     SENSORS_READY = "sensors_ready"
     PROPOSE = "propose"
     PROMOTE = "promote"
+    RELEASE = "release"
     REJECT = "reject"
     AUTHORIZE = "authorize"
     ACTION_FINISHED = "action_finished"
@@ -56,6 +57,9 @@ _RAW: dict[tuple[State, Event], Transition] = {
     # A signed promotion to enforce (ADR-015): the mode changes, never the state.
     (State.OBSERVING, Event.PROMOTE): Transition(State.OBSERVING),
     (State.PROPOSAL, Event.PROMOTE): Transition(State.PROPOSAL),
+    # A signed release of the containment (ADR-016 item 9): never through verifying.
+    (State.OBSERVING, Event.RELEASE): Transition(State.OBSERVING, enforce_only=True),
+    (State.PROPOSAL, Event.RELEASE): Transition(State.PROPOSAL, enforce_only=True),
     (State.PROPOSAL, Event.AUTHORIZE): Transition(State.CONTAINING, enforce_only=True),
     (State.CONTAINING, Event.ACTION_FINISHED): Transition(State.VERIFYING),
     (State.VERIFYING, Event.CONTAINMENT_HELD): Transition(State.CLOSED),
