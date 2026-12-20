@@ -144,8 +144,10 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
 - `sensor_left_attached` as the answer of `hunt start`: the sensor is in the pod, and the controller
   could not confirm in 30 s who runs beside it, so nobody reads it and the session was aborted. The
   controller's log says why (`target_identity_unknown`: a container that keeps ending, or whose image
-  changed; `target_runs_as_sensor_uid`: one that now has the sensor's uid or group). **An agent that
-  ends its process when it sees the sensor gets this result: treat it as a sign.** Another `hunt start` on that pod is
+  changed; `target_runs_as_sensor_uid`: one that now has the sensor's uid or group). **A pod that
+  changed while the sensor was attached is a sign: treat it as one.** An agent that only ends its
+  process when it sees the sensor does not stop the hunt where the kubelet goes on saying who ran
+  (measured on v1.37): look for its restarts instead. Another `hunt start` on that pod is
   refused (`sensor_running`) until the sensor ends, 4 hours at most. To hunt sooner, the pod must be
   made again, which loses what it holds: first take what you need from it, and if the agent is
   suspected isolate it by hand (a network policy on its label), then delete the pod and start the hunt

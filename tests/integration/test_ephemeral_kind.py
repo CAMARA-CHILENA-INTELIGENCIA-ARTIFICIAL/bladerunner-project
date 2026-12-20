@@ -28,6 +28,7 @@ from typing import Any
 import pytest
 
 from bladerunner.controller.sensors import PodSensors
+from bladerunner.engine.sessions import engine_handlers
 from bladerunner.hunt.events.normalizer import normalize
 from bladerunner.hunt.evidence import timeline
 from bladerunner.hunt.proposals import ApprovalRequest
@@ -580,10 +581,12 @@ def k_grant(cluster: Cluster) -> OrderKey:
 
 
 class _Ingest:
-    """The controller's ingest, in process: each event normalized into the in-process engine."""
+    """The controller's ingest, in process: each event normalized, and given to the in-process
+    engine as its socket gives it, which says a refusal in its own way (``RequestRefused``)."""
 
     def __init__(self, sessions: Any) -> None:
         self.sessions = sessions
+        self._record = engine_handlers(sessions)["session.record"]
 
     def ingest(
         self,
@@ -596,7 +599,8 @@ class _Ingest:
         sensor: str | None = None,
     ) -> str:
         event = normalize(source, kind, payload, fingerprint=lambda text: FINGERPRINT).event
-        return str(self.sessions.record(session_id, source, kind, event, sensor))
+        args = {"session_id": session_id, "source": source, "type": kind, "event": event}
+        return str(self._record({**args, "sensor": sensor} if sensor is not None else args))
 
     def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> str:
         return str(self.sessions.sensor_attached(session_id, sensor, target_container))

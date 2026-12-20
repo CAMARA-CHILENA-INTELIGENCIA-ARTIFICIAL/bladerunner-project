@@ -890,8 +890,9 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   ended before the next sensor was attached or on seeing it (that sensor is then used, never a second
   one); one that is still not running then leaves the session without a sensor, declared
   (`extension_sensor_not_attached`, or `sensor_left_attached` if the sensor is in the pod). At the
-  open a target that is not running is refused at once, and one that ends on seeing the sensor is
-  waited for within the 30 s of the attach. A pod with no memory headroom may be
+  open a target that is not running is refused at once, and one whose identity is not reported after
+  the patch is waited for within the 30 s of the attach. On the kubelet of the kind cluster (v1.37) a
+  container that ended still says who ran, so ending on seeing the sensor delays nothing there. A pod with no memory headroom may be
   OOM-killed by the sensor: a declared risk. A compromised controller is bounded to one sensor
   per pod by the same policy.
 - **The evidence has a quota.** The evidence volume is a 1 GiB `emptyDir`. The engine keeps one
