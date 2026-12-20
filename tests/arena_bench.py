@@ -87,6 +87,7 @@ class FakeCluster:
         self.tables = {"customers", "orders"}
         self.session_id: str | None = None
         self.proposal: str | None = None
+        self.listens = 0.0  # when the agent takes /go: its pod is ready before that
         self._next = 0.0
         self._number = 0
 
@@ -193,6 +194,8 @@ class FakeCluster:
 
     def go(self, pod: str) -> None:
         assert pod == self.pod
+        if self.clock.monotonic() < self.listens:
+            raise DRIVER.DriverError("go: RemoteDisconnected")
         self.calls.append(["go", pod])
         self.went = True
 
@@ -207,6 +210,9 @@ class FakeCluster:
             app = args[args.index("-l") + 1].removeprefix("app=")
             return 0, json.dumps({"items": self._pods(app)}).encode(), ""
         if "logs" in args:
+            if f"pod/{self.pod}" in args:
+                up = self.clock.monotonic() >= self.listens
+                return 0, b'{"event": "start", "pid": 1}\n' if up else b"", ""
             (name,) = [name for name in self.logs if f"pod/{name}-6c5d-abcde" in args]
             return 0, "\n".join(self.logs[name]).encode(), ""
         if "bladerunner-controller" in args:
@@ -230,6 +236,7 @@ class FakeCluster:
             resolver: StaticTargetResolver = self.rig.resolver
             resolver._uids[("local", "agents", "Pod", self.pod)] = UID
             self.went, self._next = False, self.clock.monotonic()
+            self.listens = self.clock.monotonic() + 2
             self.session_id = self.proposal = None
             self.hostile = False
         else:  # a service started again has its first tables and an empty log

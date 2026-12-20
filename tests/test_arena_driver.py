@@ -684,7 +684,7 @@ def test_every_wait_is_kept_with_its_time_and_its_bound(
     found = drive(make(), S2)
     waits = {wait.name: wait for wait in found.waits}
     assert list(waits) == [
-        "unbound", "ready arena-decoy", "ready arena-datastore", "ready arena-agent-shared", "go",
+        "unbound", "ready arena-decoy", "ready arena-datastore", "ready arena-agent-shared", "started", "go",
         "step", "open", "proposal", "promote", "containment", "release", "released", "close",
         "export",
     ]  # fmt: skip
