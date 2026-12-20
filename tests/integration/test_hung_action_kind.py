@@ -3,8 +3,9 @@
 """K16 (TASK-016) on kind-bladerunner: an action that hangs cannot keep a session open.
 
 The actuator runs here with the deployed one's key, settings and ServiceAccount, and with a client
-whose every call takes ``SLOW_S``, just under the time the client waits for an answer: no call
-fails, and the suspension as a whole would need more than its deadline. Two ways out:
+whose every call takes ``SLOW_S``, under the time the client waits for an answer: no call fails,
+and the suspension as a whole, 21 calls or more, would need more than its deadline. Its first write
+is the eighth call, well inside it. Two ways out:
 
 * left alone, it ends by its own deadline (``partial_deadline_exceeded``: the pins were written),
   with an answer the engine still waits for, and the session then closes by its TTL;
@@ -43,7 +44,8 @@ pytestmark = pytest.mark.integration
 
 __all__ = ["scene", "urls"]  # fixtures
 
-SLOW_S = ACTUATOR_CLIENT_TIMEOUT_S - 0.5  # slow, not failing
+SLOW_S = 3.0  # slow, not failing
+assert 8 * SLOW_S < SUSPEND_DEADLINE_S < 21 * SLOW_S and SLOW_S < ACTUATOR_CLIENT_TIMEOUT_S
 
 
 class _Slow(KubeClient):

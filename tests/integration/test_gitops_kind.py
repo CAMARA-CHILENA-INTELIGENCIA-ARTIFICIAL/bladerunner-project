@@ -51,13 +51,12 @@ from tests.integration.test_release_kind import (
     _as_it_was,
     _contain,
     _contained_unanswered,
-    _events,
     _hunted,
     _local_desk,
     _steps,
     desk,
 )
-from tests.integration.test_rungs_kind import Scene, scene, urls
+from tests.integration.test_rungs_kind import Scene, _finished, scene, urls
 
 __all__ = ["desk", "scene", "urls"]  # fixtures
 
@@ -270,7 +269,7 @@ def test_an_annotation_whose_answer_was_lost_is_never_said_to_be_nobodys(
     time.sleep(SUSPEND_ORDER_TTL_S + 5)  # the lost order keeps the session's turn until it expires
     if path == "second_suspension":
         _contain(desk, session, pod)
-        notes = _events(desk, session_id, "action_finished")[-1]["notes"]
+        notes = _finished(desk.hunt, session_id)["notes"]
         assert {"deployment_gitops_already_held", "hpa_gitops_already_held"} <= set(notes), notes
     found = desk.release(session_id, desk.request(session_id))
     assert found["state"] == "partial", found
@@ -317,7 +316,8 @@ def test_a_release_whose_deadline_passes_after_the_annotation_leaves_the_pins(
     scene: Scene,
 ) -> None:
     """Nothing is written past the deadline: Flux may act on the objects again, the pins and their
-    records are there, the evidence says where it stopped, and another signature ends it."""
+    records are there, the evidence says the last step seen and that the end is unknown, since the
+    next may have begun, and another signature ends it."""
     local, client = late_desk
     session, name, pod = _hunted(cluster, local, scene, LABELS)
     session_id = session.info.session_id
@@ -328,7 +328,7 @@ def test_a_release_whose_deadline_passes_after_the_annotation_leaves_the_pins(
     found = local.release(session_id, request)
     print(f"late release on kind: {found}")
     client.armed = 0.0
-    assert (found["state"], found["detail"]) == ("partial", "partial_deadline_exceeded"), found
+    assert (found["state"], found["detail"]) == ("unknown", "partial_deadline_exceeded"), found
     assert _steps(found)[3] == ("gitops_released", True), found
     assert not any(done for code, done in _steps(found)[4:]), found
     assert _annotations(cluster, name) == [None, None]
