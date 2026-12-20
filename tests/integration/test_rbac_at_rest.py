@@ -206,7 +206,7 @@ def test_the_policy_refuses_a_granter_binding_with_another_subject(cluster: Clus
     wrong = _binding(subject="bladerunner-controller", mode="contain")
     refusal = _refusal(cluster, wrong)
     assert "bladerunner-session-rolebinding" in refusal
-    assert "observe binds the controller, contain binds the actuator" in refusal
+    assert "observe binds the controller, contain the actuator" in refusal
     stranger = _binding()
     stranger["subjects"] = [{"kind": "ServiceAccount", "name": "default", "namespace": AGENTS}]
     assert "observe binds the controller" in _refusal(cluster, stranger)

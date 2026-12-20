@@ -69,7 +69,8 @@ def test_the_granter_serves_a_revoke_while_its_handlers_are_flooded(cluster: Clu
                 expires_at=None,
             )
             answer = post_grant_envelope(host, port, sign_order(key, order), 5.0)
-            assert answer == (True, "revoked", None, None)  # no scope, no isolation form
+            # No scope, no isolation form, and nothing about CCHIA's rights: it is off.
+            assert answer == (True, "revoked", None, None, None)
             assert time.monotonic() - started < READ_DEADLINE_S, "the flood may have ended"
             assert _probe(host, port) == 200
         finally:
