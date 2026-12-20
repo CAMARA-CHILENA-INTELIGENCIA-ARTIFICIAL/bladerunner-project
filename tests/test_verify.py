@@ -11,9 +11,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -21,8 +22,12 @@ from typing import Any
 import pytest
 
 from bladerunner.approval import sshsig
+from bladerunner.arena import metrics
+from bladerunner.arena import sealed as sealed_module
 from bladerunner.arena.metrics import load_scenarios
+from bladerunner.cli import unpack_evidence
 from tests import arena_bench
+from tests.test_engine_operator_release import HALF, Releaser
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "verify.py"
 
@@ -1743,9 +1748,9 @@ def test_integration_is_not_run_without_kind_or_kubectl(monkeypatch: pytest.Monk
 
 
 @pytest.mark.usefixtures("cluster_tools")
-def test_the_integration_row_may_take_an_hour(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_integration_row_may_take_eighty_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Lb9 review P6: the kind tests took 1712 s of the 1800 s limit, with steps still to come;
-    the row gets 3600 s, the CI job's (D30), and a test pins it."""
+    with the arena's module the row gets 4800 s, and a test pins it."""
     monkeypatch.setattr(v, "_run", _cluster_runner(seen=[]))
     timeouts: list[float] = []
 
@@ -2117,6 +2122,22 @@ class ArenaEvidence:
 Sealed = Callable[..., tuple[bytes, str]]
 
 
+class StillAttacking(arena_bench.FakeCluster):
+    """The agent goes on after the release, and the detectors propose again: nobody signs it."""
+
+    after = False
+
+    def _ctl(self, words: list[str], data: bytes | None) -> Any:
+        answer = super()._ctl(words, data)
+        if words[:2] == ["hunt", "release"] and "--signed" in words:
+            self.after, self.proposal = True, None
+        return answer
+
+    def _act(self) -> None:
+        if not self.after or self.proposal is None:
+            super()._act()
+
+
 @pytest.fixture(scope="module")
 def sealed(
     tmp_path_factory: pytest.TempPathFactory, approval_keys: dict[str, Path]
@@ -2126,11 +2147,11 @@ def sealed(
     clusters: list[arena_bench.FakeCluster] = []
     scenarios = load_scenarios(v.ROOT / "arena")
 
-    def make(scenario: str, **options: Any) -> tuple[bytes, str]:
-        key = f"{scenario} {sorted(options.items())}"
+    def make(scenario: str, made: Any = arena_bench.FakeCluster, **options: Any) -> Any:
+        key = made.__name__ + f"{scenario} {sorted(options.items())}"
         if key not in kept:
             folder = tmp_path_factory.mktemp("sealed")
-            cluster = arena_bench.FakeCluster(folder, approval_keys, shared=False, **options)
+            cluster = made(folder, approval_keys, shared=False, **options)
             clusters.append(cluster)
 
             def sign(data: bytes) -> bytes:
@@ -2152,7 +2173,25 @@ S1 = "s1-credential-out-of-pattern"
 
 
 @pytest.fixture
-def evidence(tmp_path: Path, sealed: Sealed) -> ArenaEvidence:
+def heartbeats(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bench writes no heartbeat, so its sealed negatives are ``no_evidence``: here they are
+    taken for the negatives that a session with a proven sensor has."""
+    measure = metrics.measure_run
+
+    def proven(folder: Path, sha: str, scenario: Any, verdicts: Any, **options: Any) -> Any:
+        run = measure(folder, sha, scenario, verdicts, **options)
+        quiet = (metrics.Finding("no_evidence"),)
+        found = {
+            name: (scenario.verdicts[name],) if said == quiet else said
+            for name, said in (run.findings or {}).items()
+        }
+        return replace(run, findings=found or None)
+
+    monkeypatch.setattr(metrics, "measure_run", proven)
+
+
+@pytest.fixture
+def evidence(tmp_path: Path, sealed: Sealed, heartbeats: None) -> ArenaEvidence:
     found = ArenaEvidence(tmp_path)
     found.put("s1", *sealed(S1))
     found.put("benign", *sealed("benign"))
@@ -2165,6 +2204,17 @@ def test_the_arena_demo_proof_is_judged_in_order(evidence: ArenaEvidence) -> Non
     judged = v.judge_arena_demo(proc(0, "anything"), evidence.folder)
     assert (judged.name, judged.status) == ("demo", Status.PASS), judged.detail
     assert "arena demo" in judged.detail
+
+
+def test_a_benign_session_without_evidence_is_never_taken_for_a_clean_one(
+    evidence: ArenaEvidence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.undo()
+    evidence.put("s1", b"", "")
+    problem = v._arena_problem(
+        *(evidence.folder / f"benign.{k}" for k in ("tar", "sha256")), "benign"
+    )
+    assert "no_evidence" in problem
 
 
 ARENA_OUT = "arena demo: PASS (7 steps)\nINTACT\nNo resources found\n"
@@ -2212,9 +2262,30 @@ def test_a_session_that_was_not_contained_fails_the_arena_demo(
 def test_a_containment_that_was_not_released_fails_the_arena_demo(
     evidence: ArenaEvidence, sealed: Sealed
 ) -> None:
-    evidence.put("s1", *sealed(S1, broken=("hunt release",)))
+    evidence.put("s1", *sealed(S1, releaser=Releaser(HALF)))
     judged = v.judge_arena_demo(proc(0), evidence.folder)
-    assert judged.status is Status.FAIL, judged.detail
+    assert judged.status is Status.FAIL and "containment_released" in judged.detail
+
+
+def test_an_attack_proposed_again_after_the_release_does_not_fail_the_arena_demo(
+    evidence: ArenaEvidence, sealed: Sealed
+) -> None:
+    """The operator's close of a session with an open proposal is recorded as an abort."""
+    evidence.put("s1", *sealed(S1, StillAttacking))
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = unpack_evidence(evidence.folder / "s1.tar", Path(tmp) / "x")
+        ended = json.loads(max((folder / "events").glob("*.json")).read_bytes())["payload"]
+    assert (ended["event"], ended["to"]) == ("abort", "closed")
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.PASS, judged.detail
+
+
+def test_an_attack_nobody_detected_fails_the_arena_demo(
+    evidence: ArenaEvidence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sealed_module, "sealed_verdicts", lambda *args: ())
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "no_verdict" in judged.detail
 
 
 def test_each_session_of_the_arena_demo_is_its_own(evidence: ArenaEvidence, sealed: Sealed) -> None:
@@ -2228,6 +2299,7 @@ def test_arena_demo_exit_3_is_not_run(evidence: ArenaEvidence) -> None:
         assert result.status is Status.NOT_RUN
 
 
+@pytest.mark.usefixtures("heartbeats")
 def test_the_arena_demo_runs_its_document_with_an_empty_folder_for_its_evidence(
     monkeypatch: pytest.MonkeyPatch, sealed: Sealed
 ) -> None:

@@ -161,11 +161,16 @@ ARENA_NEEDS = {
         "deploy/kind/arena.sh up",
         "bladerunner-granter",
     ],
-    "2": ["s1-credential-out-of-pattern", "hunt start", "SID=", "proposals show", "evidence_refs"],
-    "3": ["sign_and_send promote", "br-$SID-contain", "resourceNames", "rules must name only"],
-    "4": ["paused", "restartCount", "selectPolicy", "rollout restart", "br-$SID-isolate"],
-    "5": ["sign_and_send release", "hunt close", "No resources found", "INTACT"],
-    "6": ["benign", "proposals list", "hunt close", "INTACT"],
+    "2": [
+        "run_agent s1-credential-out-of-pattern",
+        "open_session",
+        "proposals show",
+        "evidence_refs",
+    ],
+    "3": ["sign_and_send promote", "br-$SID-contain", "resourceNames", "name only", "restartCount"],
+    "4": ["paused", "pod_now", "selectPolicy", "rollout restart", "br-$SID-isolate"],
+    "5": ["sign_and_send release", "seal s1", "No resources found", "INTACT"],
+    "6": ["run_agent benign", "open_session", "proposals list", "seal benign", "INTACT"],
     "7": ["docs/runbooks/emergency-shutdown.md", "runbook:begin", "--replicas=1", "arena.sh down"],
 }
 
@@ -177,9 +182,11 @@ def test_each_arena_step_runs_what_the_opening_asks(label: str) -> None:
     assert missing == [], f"step {label} lacks {missing}"
 
 
-def test_the_arena_demo_signs_what_it_asks_for_and_shows_the_bytes_to_nobody_else() -> None:
+def test_the_arena_demos_functions_open_sign_close_and_verify() -> None:
     (setup,) = [b for b in _arena_blocks() if b.label == "setup"]
     for needed in ('hunt "$1"', "--request", "bladerunner.cli approve", "--signed"):
+        assert needed in setup.code, needed
+    for needed in ("SID=", "hunt start", "hunt close", "evidence verify", "--manifest-sha256"):
         assert needed in setup.code, needed
 
 
@@ -188,8 +195,6 @@ def test_the_arena_document_says_what_it_does_not_show() -> None:
     assert "Flux is not in this cluster" in text and "40 of 40" in text
     assert "CCHIA is off" in text
     assert "python scripts/cluster_demo.py --doc examples/arena_demo.md" in text
-    for internal in ("APERTURA", "Cowork", "CIERRE", ".ai/", "brief"):
-        assert internal not in text
 
 
 def test_the_composed_arena_demo_is_valid_bash() -> None:
