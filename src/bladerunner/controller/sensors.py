@@ -7,8 +7,8 @@ The lifecycle hooks of the operator's commands (``controller.operator``) drive i
 * ``attach`` when the engine has opened a session: the sensor (``k8s.ephemeral.attach``, the
   image of the controller's config, the one the ``bladerunner-sensor-attach`` policy admits) goes
   to the session's target pod, as the engine's answer names it (``scope``), with the session's
-  expiry (``expires_at``); it returns the target container (the pod's first). A refusal is
-  ``AttachRefused`` with a fixed code, and nothing is kept.
+  expiry (``expires_at``); it returns the target container (the pod's first) and the uid of the
+  pod the patch tested. A refusal is ``AttachRefused`` with a fixed code, and nothing is kept.
 * ``start`` once the engine marked the sensors ready: a ``SensorStream`` that records through the
   session's ingest (normalizer, redaction worker, ``session.record``) and declares through it
   (``session.sensor_status``), read by two daemon threads: the reader (``read_sensor``, which asks
@@ -57,7 +57,7 @@ from bladerunner.controller.ingest import SensorIngest
 from bladerunner.hunt.session import SESSION_ID
 from bladerunner.k8s import ephemeral, sensor_stream
 from bladerunner.k8s.client import NotFound
-from bladerunner.k8s.ephemeral import AttachRefused
+from bladerunner.k8s.ephemeral import Attached, AttachRefused
 from bladerunner.k8s.sensor_stream import (
     CHECK_PERIOD_S,
     SensorStream,
@@ -183,9 +183,9 @@ class PodSensors:
             raise KeyError(session_id)
         return found
 
-    def attach(self, opened: Mapping[str, object]) -> str:
+    def attach(self, opened: Mapping[str, object]) -> Attached:
         """Attach the sensor of the session the engine opened (``opened``: its answer); return
-        the target container."""
+        the target container and the uid of its pod."""
         session_id, scope = opened.get("session_id"), opened.get("scope")
         expires_at = _expiry(opened.get("expires_at"))
         if (
@@ -206,19 +206,20 @@ class PodSensors:
                 raise AttachRefused(TOO_MANY)
             sensor = self._sensors[session_id] = _Sensor(namespace, pod, expires_at)
         try:
-            return ephemeral.attach(
+            attached = ephemeral.attach(
                 self._client,
                 namespace,
                 pod,
                 session_id=session_id,
                 image=self._image,
                 wait_s=self._wait_s,
-                attaching_to=functools.partial(setattr, sensor, "pod_uid"),
             )
         except BaseException:
             with self._lock:
                 self._sensors.pop(session_id, None)
             raise
+        sensor.pod_uid = attached.pod_uid
+        return attached
 
     def start(self, session_id: str) -> None:
         """Start reading the attached sensor of ``session_id`` (``KeyError`` if it is not)."""
@@ -353,7 +354,7 @@ class PodSensors:
             sensor.streams.append(stream)
         stream.degraded(handover_gap(generation))  # nothing is read until it speaks
         try:
-            target = ephemeral.attach(
+            target, stream.pod_uid = ephemeral.attach(
                 self._client,
                 sensor.namespace,
                 sensor.pod,
@@ -361,7 +362,6 @@ class PodSensors:
                 image=self._image,
                 wait_s=self._wait_s,
                 generation=generation,
-                attaching_to=functools.partial(setattr, stream, "pod_uid"),
             )
         except Exception as exc:  # noqa: BLE001 - a signed extension is never rolled back
             code = exc.code if isinstance(exc, AttachRefused) else type(exc).__name__

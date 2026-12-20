@@ -16,8 +16,8 @@ nothing, and the engine checks every argument and verifies every signature itsel
   aborted (``ingest_unavailable``); if the sensor is not attached, it is aborted with the attach's
   code (``target_runs_as_sensor_uid``, ``attach_forbidden``, ...; ``sensor_not_attached`` for
   anything else): a hunt never runs without its sensor. The engine's ``sensors_ready`` names the
-  sensor and the container whose process namespace it shares (the pod's first), so the evidence
-  records them. A start that fails after the attach (the sensors not marked ready, the reading not
+  sensor, the container whose process namespace it shares (the pod's first) and the uid of the
+  pod the attach patch tested, so the evidence records them. A start that fails after the attach (the sensors not marked ready, the reading not
   started) is aborted too (``not_started``); the sensor runs on in the pod, since an ephemeral
   container is never removed, and the evidence records it first (UNAVAILABLE
   ``sensor_left_attached``; ``sensor_unconfirmed`` for an attach whose answer was lost and that
@@ -54,7 +54,12 @@ from bladerunner.controller import sensors as pod_sensors
 from bladerunner.controller.ingest import Send, SensorIngest
 from bladerunner.controller.wire import Handler, RequestRefused, WireError
 from bladerunner.hunt.session import SESSION_ID
-from bladerunner.k8s.ephemeral import REFUSED_UNCONFIRMED, AttachRefused, sensor_name
+from bladerunner.k8s.ephemeral import (
+    REFUSED_UNCONFIRMED,
+    Attached,
+    AttachRefused,
+    sensor_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +98,7 @@ OPERATOR_COMMANDS: Final = ("session.open", *_PLAIN, *_SIGNED, *_CLOSING)
 class Sensors(Protocol):
     """The pod sensors of the sessions (``controller.sensors.PodSensors``)."""
 
-    def attach(self, opened: Mapping[str, object]) -> str | None: ...
+    def attach(self, opened: Mapping[str, object]) -> Attached | None: ...
 
     def start(self, session_id: str) -> None: ...
 
@@ -109,7 +114,7 @@ class Sensors(Protocol):
 class _NoSensors:
     """No pod sensor: the sessions run on the ingest alone (tests of the relay only)."""
 
-    def attach(self, opened: Mapping[str, object]) -> str | None:
+    def attach(self, opened: Mapping[str, object]) -> Attached | None:
         return None
 
     def start(self, session_id: str) -> None:
@@ -227,7 +232,7 @@ def operator_service(
             roll_back(session_id)
             raise RequestRefused("ingest_unavailable") from None
         try:
-            target = pods.attach(opened)
+            attached = pods.attach(opened)
         except Exception as exc:  # noqa: BLE001 - no sensor, no hunt
             code = exc.code if isinstance(exc, AttachRefused) else "sensor_not_attached"
             logger.error("%s: the sensor was not attached: %s", session_id, code)
@@ -237,20 +242,20 @@ def operator_service(
             roll_back(session_id)
             raise RequestRefused(code) from None
         ready_args: dict[str, object] = {"session_id": session_id}
-        if target is not None:
-            ready_args.update(sensor=sensor_name(session_id), target_container=target)
+        if attached is not None:
+            ready_args.update(sensor=sensor_name(session_id), **attached._asdict())
         try:
             ready = _relay(send, "session.sensors_ready", ready_args)
         except RequestRefused as refused:
             logger.error("%s: the sensors were not marked ready: %s", session_id, refused.code)
-            not_started(session_id, target, opened)
+            not_started(session_id, attached, opened)
         try:
             pods.start(session_id)
         except Exception as exc:  # noqa: BLE001 - never observing with nobody reading
             logger.error(
                 "%s: the sensor's reading did not start: %s", session_id, type(exc).__name__
             )
-            not_started(session_id, target, opened)
+            not_started(session_id, attached, opened)
         return ready
 
     def declare(session_id: str, code: str, generation: int = 0) -> bool:
@@ -261,13 +266,15 @@ def operator_service(
             return False
         return True
 
-    def not_started(session_id: str, target: str | None, opened: Mapping[str, object]) -> NoReturn:
+    def not_started(
+        session_id: str, attached: Attached | None, opened: Mapping[str, object]
+    ) -> NoReturn:
         """Undo a start past the attach: the sensor runs on in the pod (an ephemeral container
         is never removed), which the session's evidence records before its abort. If the
         session is closed already (a close raced the open, final review m-10), the record cannot
         take it: the controller's log names the sensor and its pod instead."""
         pods.stop(session_id)
-        if target is not None and not declare(session_id, SENSOR_LEFT):
+        if attached is not None and not declare(session_id, SENSOR_LEFT):
             scope = opened.get("scope")
             where = (
                 f"{scope.get('namespace')}/{scope.get('name')}"

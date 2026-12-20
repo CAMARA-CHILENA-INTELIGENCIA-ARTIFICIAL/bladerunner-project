@@ -51,7 +51,7 @@ import copy
 import re
 import time
 from collections.abc import Callable, Mapping
-from typing import Any, Final, Protocol
+from typing import Any, Final, NamedTuple, Protocol
 
 from bladerunner.hunt import sensor_names
 from bladerunner.hunt.sensor_names import parse_sensor_name, sensor_name
@@ -282,6 +282,14 @@ def attach_patch(
     return [test, add]
 
 
+class Attached(NamedTuple):
+    """Where a sensor was attached: the container whose process namespace it shares, and the uid
+    of its pod, the one the patch tested."""
+
+    target_container: str
+    pod_uid: str
+
+
 class _PodApi(Protocol):
     def get(self, path: str, query: Mapping[str, str] | None = None) -> dict[str, Any]: ...
 
@@ -307,11 +315,10 @@ def attach(
     pause: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     generation: int = 0,
-    attaching_to: Callable[[str], None] = lambda uid: None,
-) -> str:
-    """Attach the session's sensor to ``pod`` and return the target container's name, or
-    ``AttachRefused`` with a fixed code. ``attaching_to`` gets the uid the patch tests: the API
-    attaches to that pod or to none. See the module."""
+) -> Attached:
+    """Attach the session's sensor to ``pod`` and return the target container's name and the uid
+    the patch tested (the API attaches to that pod or to none), or ``AttachRefused`` with a fixed
+    code. See the module."""
     if not wait_s > 0:
         raise ValueError("wait_s must be positive")
     try:
@@ -330,7 +337,7 @@ def attach(
         target_container=target,
         generation=generation,
     )
-    attaching_to(str(ops[0]["value"]))
+    attached = Attached(target, str(ops[0]["value"]))
     _restricted(client, namespace)
     deadline = clock() + wait_s
     while True:
@@ -348,18 +355,23 @@ def attach(
             raise AttachRefused(REFUSED_NOT_FOUND) from None
         except KubeError:
             # The answer may be lost and the patch applied: what does the pod say?
-            if _was_applied(client, namespace, pod, sensor_name(session_id, generation)):
-                return target
+            name = sensor_name(session_id, generation)
+            if _was_applied(client, namespace, pod, name, attached.pod_uid):
+                return attached
             raise AttachRefused(REFUSED_FAILED) from None
-        return target
+        return attached
 
 
-def _was_applied(client: _PodApi, namespace: str, pod: str, name: str) -> bool:
-    """Whether the pod holds the sensor ``name``; ``attach_unconfirmed`` if it cannot be read."""
+def _was_applied(client: _PodApi, namespace: str, pod: str, name: str, uid: str) -> bool:
+    """Whether the pod is still ``uid`` and holds the sensor ``name``; ``attach_unconfirmed`` if it
+    cannot be read."""
     try:
         found = client.get(pod_path(namespace, pod))
     except KubeError:
         raise AttachRefused(REFUSED_UNCONFIRMED) from None
+    metadata = found.get("metadata")
+    if not isinstance(metadata, Mapping) or metadata.get("uid") != uid:
+        return False  # made again under the same name: not the pod the patch tested
     spec = found.get("spec")
     earlier = _containers(spec, "ephemeralContainers") if isinstance(spec, Mapping) else []
     return any(c.get("name") == name for c in earlier)
