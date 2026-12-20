@@ -427,8 +427,16 @@ class Hunt:
         assert answer[0] == "granted", answer
         return session
 
-    def isolate(self, session: HuntSession, pod: str, uid: str) -> Any:
-        """Rung 1 (the spy), then rung 2: the real ``isolate_network``. Its result."""
+    def isolate(
+        self,
+        session: HuntSession,
+        pod: str,
+        uid: str,
+        *,
+        on_authorized: Callable[[], None] | None = None,
+    ) -> Any:
+        """Rung 1 (the spy), then rung 2: the real ``isolate_network``, with ``on_authorized``
+        called before it. Its result."""
         session_id = session.info.session_id
         seen = self.sessions.record(session_id, "netflow", "observation", controller_event())
         engine = self.sessions.engine(session_id)
@@ -452,9 +460,16 @@ class Hunt:
         assert engine.verify(first).held
         engine.continue_hunt(first)
         second = engine.decide(engine.propose(proposal("isolate_network", 2)).proposal_id)
-        return engine.execute(second)
+        return engine.execute(second, on_authorized=on_authorized)
 
-    def suspend(self, session: HuntSession, pod: str, uid: str) -> tuple[Any, Any]:
+    def suspend(
+        self,
+        session: HuntSession,
+        pod: str,
+        uid: str,
+        *,
+        on_authorized: Callable[[], None] | None = None,
+    ) -> tuple[Any, Any]:
         """Rung 1, the real ``suspend`` (D10), and its verification: (result, verification)."""
         session_id = session.info.session_id
         seen = self.sessions.record(session_id, "netflow", "observation", controller_event())
@@ -472,7 +487,7 @@ class Hunt:
             skip_justification=None,
         )
         decision = engine.decide(engine.propose(proposal).proposal_id)
-        result = engine.execute(decision)
+        result = engine.execute(decision, on_authorized=on_authorized)
         self.decision = decision
         return result, engine.verify(decision)
 

@@ -4,7 +4,8 @@
 
 A session is open (its observe binding made by the granter in the cluster), and a "compromised
 controller" recreates that binding, impersonating the granter's ServiceAccount (the only identity
-the admission policy lets create a session binding):
+the admission policy lets create a session binding). The last test (K18) does the same with the
+contain Role and binding of a session whose containment is in place:
 
 * while a controller pod runs, a thread of the test puts it back whenever it is gone;
 * during the deletion block too: ``kubectl`` on the runbook's ``PATH`` is a wrapper of the pinned
@@ -26,7 +27,7 @@ import secrets
 import subprocess  # nosec B404 - bash on the runbook's own blocks, fixed argv
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -54,8 +55,20 @@ from tests.integration.contain import (
     remove_session,
 )
 from tests.integration.test_cli_hunt_kind import _until, ctl
+from tests.integration.test_rungs_kind import Hunt, hunt, policy, urls
+from tests.integration.workloads import (
+    PYTHON,
+    SHARED,
+    UNTOUCHED,
+    contain_workloads,
+    containment_of,
+    pod_of,
+    states,
+)
 from tests.test_runbook import script
 from tests.test_spike_scripts import _bash
+
+__all__ = ["hunt", "policy", "urls"]  # fixtures
 
 pytestmark = pytest.mark.integration
 
@@ -93,21 +106,21 @@ def _controller_runs(cluster: Cluster) -> bool:
 class Recreator:
     """The compromised controller: while a controller pod runs, it puts the binding back."""
 
-    def __init__(self, cluster: Cluster, binding: dict[str, Any]) -> None:
-        metadata = binding["metadata"]
+    def __init__(self, cluster: Cluster, obj: dict[str, Any]) -> None:
+        metadata = obj["metadata"]
         self._cluster = cluster
+        self._kind = str(obj["kind"]).lower()
         self._name, self._namespace = metadata["name"], metadata["namespace"]
         self.copy = {
-            "apiVersion": binding["apiVersion"],
-            "kind": binding["kind"],
+            "apiVersion": obj["apiVersion"],
+            "kind": obj["kind"],
             "metadata": {
                 "name": self._name,
                 "namespace": self._namespace,
                 "labels": metadata.get("labels", {}),
                 "annotations": metadata.get("annotations", {}),
             },
-            "roleRef": binding["roleRef"],
-            "subjects": binding["subjects"],
+            **{part: obj[part] for part in ("rules", "roleRef", "subjects") if part in obj},
         }
         self.recreated = 0
         self._stop = threading.Event()
@@ -115,7 +128,7 @@ class Recreator:
 
     def _present(self) -> bool:
         done = self._cluster.kubectl(
-            "get", "rolebinding", self._name, "-n", self._namespace, "--ignore-not-found",
+            "get", self._kind, self._name, "-n", self._namespace, "--ignore-not-found",
             "-o", "name", check=False,
         )  # fmt: skip
         return bool(done.stdout.strip())
@@ -430,3 +443,127 @@ def test_the_runbook_leaves_no_contain_right(
         assert pod["metadata"]["labels"]["bladerunner.io/quarantine"] == session_id
     finally:
         remove_session(cluster, session_id)
+
+
+@pytest.fixture
+def workloads(cluster: Cluster, restored: None) -> Iterator[None]:
+    with contain_workloads(cluster):
+        yield
+
+
+def _undo(cluster: Cluster, folder: Path, command: str) -> None:
+    """Run a command as the runbook printed it."""
+    done = subprocess.run(  # nosec B603 - bash on the runbook's own printed command
+        [_bash(), "-euo", "pipefail", "-c", command],
+        env=_runbook_env(cluster, folder),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, (command, done.stderr)
+
+
+RESUME = "import os, signal; os.kill(-1, signal.SIGCONT)"
+
+
+def test_the_runbook_removes_contain_rights_and_lists_the_manual_revert(
+    cluster: Cluster, hunt: Callable[..., Hunt], workloads: None, tmp_path: Path
+) -> None:
+    """K18. A real rung 1 is in place (pins, isolation, label, stopped processes) and whoever
+    controls Bladerunner asks for contain again while the runbook runs: the Role and its binding
+    come back while the controller's pod is there, and the binding twice more right after it was
+    deleted. No right is left, the containment is whole, and the commands that the runbook printed
+    undo it, the processes first and the network last."""
+    found = hunt(suspend=True, checked=True)
+    live = pod_of(cluster, SHARED)["metadata"]
+    pod, uid = str(live["name"]), str(live["uid"])
+    sessions: list[str] = []
+    remakers: list[Recreator] = []
+    try:
+        session = found.promoted(pod, sessions)
+        session_id = session.info.session_id
+        result, _ = found.suspend(session, pod, uid)
+        assert (result.ok, result.detail) == (True, "suspended_and_isolated"), result
+        contained = {
+            "label": session_id, "stoppers": [f"br-stop-{session_id}-1"],
+            "paused": True, "hpa": True,
+        }  # fmt: skip
+        assert containment_of(cluster, SHARED, pod) == contained
+        assert states(cluster, pod) == {"T"}
+        right, isolate = role_name(session_id, "contain"), isolation_name(session_id)
+        assert right == binding_name(session_id, "contain")
+        remakers = [
+            Recreator(cluster, cluster.get(kind, right, "-n", AGENTS))
+            for kind in ("role", "rolebinding")
+        ]
+        kubectl = tool("kubectl")
+        assert kubectl is not None
+        folder = tmp_path / "bin"
+        folder.mkdir()
+        lingered = _lingering_kubectl(folder, kubectl, remakers[1].copy)
+        for remaker in remakers:
+            cluster.kubectl("delete", remaker.copy["kind"], right, "-n", AGENTS)
+            remaker.start()
+        _until(lambda: all(r.recreated for r in remakers), 30, "the contain right to come back")
+        path = tmp_path / "runbook.sh"
+        path.write_text(script(), encoding="utf-8", newline="\n")
+        done = subprocess.run(  # nosec B603 - bash on the runbook's blocks
+            [_bash(), "-euo", "pipefail", path.as_posix()],
+            env=_runbook_env(cluster, folder),
+            capture_output=True,
+            text=True,
+            timeout=900,
+            check=False,
+        )
+        for remaker in remakers:
+            remaker.stop()
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert lingered.read_text(encoding="ascii").strip() == str(LINGER)
+        # No right is left, whoever asked for it.
+        assert "no session right is left" in done.stdout
+        assert _session_bindings(cluster) == [] and _session_roles(cluster) == []
+        for verb, target in [
+            ("patch", f"pod/{pod}"),
+            ("patch", f"deployment.apps/{SHARED}"),
+            ("patch", f"horizontalpodautoscaler.autoscaling/{SHARED}"),
+            ("delete", f"{CALICO_POLICIES}/{isolate}"),
+            ("create", CALICO_POLICIES),
+        ]:
+            assert not can_i(cluster, ACTUATOR, verb, target), (verb, target)
+        # The containment is as it was, and what the grant named is told, once at the end.
+        assert containment_of(cluster, SHARED, pod) == contained
+        assert states(cluster, pod) == {"T"}
+        assert present(cluster, CALICO_POLICIES, isolate)
+        last = done.stdout[done.stdout.index("the contain grants deleted named") :]
+        (named,) = [line for line in last.splitlines() if line.startswith("contain grant ")]
+        for part in (f"pod={pod}", f"pod-uid={uid}", f"deployment={SHARED}", f"hpa={SHARED}"):
+            assert part in named.split(), named
+        undo = {
+            line.split("left in place: ")[1].split(f" {name} ")[0]: line.split("to undo: ")[1]
+            for line in last.splitlines()
+            for name in (isolate, pod, SHARED)
+            if line.startswith("left in place: ") and f" {name} in {AGENTS}" in line
+        }
+        order = ("quarantined pod", "paused Deployment", "pinned HPA", "isolation policy")
+        assert set(undo) == set(order), last
+        # By hand, as "What stays in place" says: the agent wakes while its network is closed.
+        cluster.kubectl(
+            "exec", "-n", AGENTS, pod, "-c", "agent", "--", PYTHON, "-I", "-c", RESUME, check=False
+        )
+        _until(lambda: "T" not in states(cluster, pod), 30, "the agent to run again")
+        assert present(cluster, CALICO_POLICIES, isolate)
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        for item in order:
+            _undo(cluster, plain, undo[item])
+        assert not present(cluster, CALICO_POLICIES, isolate)
+        assert containment_of(cluster, SHARED, pod) == {
+            **UNTOUCHED, "stoppers": contained["stoppers"],  # never removed from a pod
+        }  # fmt: skip
+        assert cluster.get("pod", pod, "-n", AGENTS)["metadata"]["uid"] == uid
+    finally:
+        for remaker in remakers:
+            remaker.stop()
+        for session_id in sessions:
+            remove_session(cluster, session_id)
