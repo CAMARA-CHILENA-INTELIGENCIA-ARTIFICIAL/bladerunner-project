@@ -105,6 +105,7 @@ def test_every_pair_the_product_writes_is_known_to_the_reader() -> None:
         ("pod", "sensor_report"),
         ("sensors", "sensor_status"),
         ("sensors", "limit_exceeded"),
+        ("detectors", "verdict"),
         ("session", "release_started"),
         ("session", "transition"),
     } <= pairs
