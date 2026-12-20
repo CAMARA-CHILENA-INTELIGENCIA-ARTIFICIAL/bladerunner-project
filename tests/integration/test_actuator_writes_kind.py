@@ -191,8 +191,14 @@ def test_the_actuator_pins_the_hpa_by_its_behaviour_only(
     pin = {"spec": {"behavior": {"scaleUp": disabled, "scaleDown": disabled}}}
     admitted, error = _patch_hpa(cluster, contained, pin)
     assert admitted, error
+    # One direction only: bladerunner-hpa-pin refuses it too, and the API names the first of the two,
+    # whose order changes each time it rebuilds its list of policies.
+    admitted, error = _patch_hpa(
+        cluster, contained, {"spec": {"behavior": {"scaleDown": disabled}}}
+    )
+    assert not admitted
+    assert POLICY in error or "bladerunner-hpa-pin" in error, error
     for behavior in (
-        {"scaleDown": disabled},  # one direction only
         {"scaleUp": {**disabled, "tolerance": "0"}, "scaleDown": disabled},
         {"scaleUp": disabled, "scaleDown": {**disabled, "stabilizationWindowSeconds": 0}},
         {"scaleUp": {**disabled, "policies": [{"type": "Pods", "value": 100, "periodSeconds": 1}]},
