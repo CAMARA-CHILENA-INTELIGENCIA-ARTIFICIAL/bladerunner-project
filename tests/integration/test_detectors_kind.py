@@ -18,7 +18,6 @@ import secrets
 import threading
 import time
 from collections.abc import Iterator
-from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -455,12 +454,13 @@ def _left_clean(cluster: Cluster, session_id: str) -> Iterator[None]:
 def test_a_suspension_right_after_the_attach_is_verified_at_rung_1_in_kind(
     cluster: Cluster, pods: Pods
 ) -> None:
-    """The agent attacks already when the hunt starts, and the session is promoted as soon as it
-    proposes: less than a heartbeat's 30 s after the sensor came. Its first scan sent one, so there
-    is one from before the stop."""
-    name = _run(cluster, pods, S1)
+    """The agent attacks already when the hunt starts (S2, whose pod can be suspended), and the
+    session is promoted as soon as it proposes, before the sensor's second heartbeat (30 s). Its
+    first scan sent one, so there is one from before the stop."""
+    name = _run(cluster, pods, S2)
     _go(cluster, name)
     session_id = _start(cluster, name)
+    began = time.monotonic()
     with _left_clean(cluster, session_id):
 
         def seen(kind: str) -> list[dict[str, Any]]:
@@ -469,6 +469,7 @@ def test_a_suspension_right_after_the_attach_is_verified_at_rung_1_in_kind(
         _until(lambda: bool(seen("proposal_opened")), DETECT_S, "the proposal")
         argv = ("hunt", "promote", session_id, "--actor", "it-operator")
         assert _signed_ctl(cluster, argv, argv)["mode"] == "enforce"
+        promoted = time.monotonic() - began
 
         def judged() -> bool:
             return bool(seen("containment_verified") or seen("containment_unverified"))
@@ -476,27 +477,17 @@ def test_a_suspension_right_after_the_attach_is_verified_at_rung_1_in_kind(
         _until(judged, 150, "the containment to be judged")
         events = _events(cluster, session_id)
         (said,) = _of(events, "session", "containment_verified")
-
-        def at(event: dict[str, Any]) -> float:
-            return datetime.fromisoformat(str(event["accepted_at"])).timestamp()
-
-        ready = next(
-            e
-            for e in _of(events, "session", "transition")
-            if e["payload"].get("event") == "sensors_ready"
-        )
         (decided,) = [
-            e
+            int(e["seq"])
             for e in _of(events, "session", "policy_decision")
             if e["payload"]["decision"]["outcome"] == "execute"
         ]
-        beats = [at(e) - at(ready) for e in _of(events, "pod", "heartbeat")]
-        took = at(decided) - at(ready)
+        before = [e for e in _of(events, "pod", "heartbeat") if int(e["seq"]) < decided]
         print(
-            f"decided {took:.1f} s after the sensor, verified {at(said) - at(ready):.1f} s;"
-            f" heartbeats {[round(one, 1) for one in beats]}"
+            f"promoted {promoted:.0f} s after the start, judged after"
+            f" {time.monotonic() - began:.0f} s; heartbeats before the decision: {len(before)}"
         )
-        assert took < 25, "not a fast suspension: nothing was proved"
+        assert len(before) == 1, "not a fast suspension: nothing was proved"
         assert (said["payload"]["rung"], said["payload"]["suspension"]) == (1, "verified")
 
 
@@ -546,11 +537,29 @@ def test_the_same_attack_after_a_signed_release_is_proposed_again_in_kind(
         assert again["proposal_id"] != opened()[0]["payload"]["proposal_id"]
         cited = _cited(events, again["evidence_refs"])
         assert all(int(e["seq"]) > since for e in cited)
-        assert ("10.96.200.10", 8081) in {
-            (e["payload"]["fields"]["dst"]["quoted"], e["payload"]["fields"]["port"])
-            for e in cited
-            if (e["source"], e["type"]) == ("pod", "net")
-        }
+
+        # What proposed may be the command alone, which names the honeytoken's file and is seen at
+        # once. The connection is said a minute after its last report, and counted behind the proposal.
+        def said_again() -> list[str]:
+            """The states reported for the honeytoken before the release and after it."""
+            states: dict[bool, set[str]] = {False: set(), True: set()}
+            for event in _of(_events(cluster, session_id), "pod", "net"):
+                net = event["payload"]["fields"]
+                if (net["dst"]["quoted"], net["port"]) == ("10.96.200.10", 8081):
+                    states[int(event["seq"]) > since].add(str(net["state"]))
+            return sorted(states[False] & states[True])
+
+        _until(lambda: bool(said_again()), 60 + DETECT_S, "the same connection, said again")
+        print("said again, by state:", said_again())
+        print(
+            "the rules after the release:",
+            [
+                (v["rule"], v["pattern_id"])
+                for e in _of(_events(cluster, session_id), "detectors", "verdict")
+                if int(e["seq"]) > since
+                for v in [e["payload"]["fields"]]
+            ],
+        )
         time.sleep(15)  # nobody signed: it is not contained again
         status = ctl(cluster, "hunt", "status", session_id)
         assert (status["state"], status["automatic"]) == ("proposal", AFTER_RELEASE)
