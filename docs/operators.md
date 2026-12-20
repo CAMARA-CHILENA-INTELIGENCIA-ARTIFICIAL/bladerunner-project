@@ -168,6 +168,28 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   itself and your signature was not used.
 - **Before you sign a promotion**, read what `hunt promote --request` says on stderr: the proposal that
   is open and whether promoting runs it at once. One that comes before the promotion runs too.
+- **The engine tells you what happened** (`notice` in `hunt status`, `operator_notice` in the evidence, and
+  a line `operator notice` in the engine container's log). It does so when an action of rungs 1 or 2 is
+  `authorized` and when it `ended`, when a proposal waits for your signature (`signature_needed`), when
+  what held is lost or in doubt (`containment_lost`, `containment_in_doubt`), when a release ended and
+  when a sensor stays in the pod (`sensor_left`). `contained: false` in an `ended` means that nobody
+  can say that the pod is contained. `todo` is what is left for you:
+
+  | `todo` | Do |
+  |---|---|
+  | `look_at_the_pod` | look at it by hand: it may be contained or not, and the agent may be running |
+  | `sign_the_proposal` | `proposals show --request`, sign, `proposals submit-approval` |
+  | `release` | something is, or may be, applied: `hunt release`, if you do not want it there |
+  | `abort_or_wait_for_the_deadline` | nothing can be signed or released now: `hunt abort`, or let the deadline close the session; then look at `containment_active` |
+  | `close` | it held: `hunt close` ends the session as contained |
+  | `look_at_the_earlier_policies` | a policy evaluated before ours may let traffic through: read `earlier_policies` |
+  | `release_when_the_incident_is_over` | it held, and nothing is urgent |
+
+  `hunt status` shows only the last notice; `containment` and `release` next to it are the whole state.
+  Nothing reaches you outside the cluster yet (TASK-032): follow the log, or ask for the status.
+  `operator_notice_failed` means that one did not get through; the action went on all the same.
+- `--request` (a promotion, a release or a proposal) prints on stderr what does not hold for sure
+  and the last notice. Read it before you sign.
 - After an engine restart, look at `orphans` in `bladerunner-ctl hunt status`: the sessions it found
   open. Their rights are revoked, what they contained is still contained and unwatched, and their
   evidence ends in `engine_restarted`, unsealed. Look at each target and decide by hand.

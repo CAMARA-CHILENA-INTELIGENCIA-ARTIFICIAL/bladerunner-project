@@ -6,6 +6,12 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The operator's notice (TASK-016, D41): `operator_notice` in the evidence, a line of the engine's log
+  and `notice` in `hunt status`, for each action of rungs 1 and 2 that is authorized and that ended,
+  contained or not, a proposal that waits for a signature, a loss or a doubt of what held
+  (`earlier_policy_present` included), the end of a release and a sensor left in the pod, with what is
+  left `todo`. One that fails is `operator_notice_failed` and stops nothing. `--request` says on stderr
+  what does not hold before anybody signs. No channel outside the cluster yet (TASK-032).
 - The arena's demo (`examples/arena_demo.md`, TASK-027), judged by its sealed evidence, and
   `scripts/verify.py --arena-only`. The `integration` CI job has 200 min.
 - Flux does not undo a containment (TASK-016, ADR-016 item 8). On a Deployment or an HPA with both

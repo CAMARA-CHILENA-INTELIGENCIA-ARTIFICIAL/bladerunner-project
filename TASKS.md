@@ -460,6 +460,9 @@
 - **Description:** immediate notice to the operator when rungs 1–2 are
   applied by policy, and a post-incident review record for every session
   that reaches rung 2 or higher.
+- **Done in TASK-016:** the notice in the cluster (`operator_notice`: the engine's log, the evidence
+  and `hunt status`), and the record of one that failed. What is missing is the channel outside the
+  cluster: `Operations(notice=...)` is its hook for actions, and `PolicyEngine(on_lost=...)` for losses.
 - **Acceptance criteria:**
   - [ ] Notice sent on every automatic rung 1–2 action; a failed notice is
         recorded as evidence.

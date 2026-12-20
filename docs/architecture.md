@@ -841,9 +841,14 @@ written since its last turn, one batch at a time, checking the chain, and runs b
   unexpected error before the authorization count as refused tries; an error after it is
   `action_not_settled`. After a signed release every decision
   of rungs 1 and 2 needs one (`signature_required_after_release`).
-- **The notice of an action** has its place (`Operations(notice=...)`): it is called when the action is
-  authorized, before the actuator (`authorized`), and once when that action ended, well or not
-  (`ended`): `ok` and `verification` say how. Nothing is wired to it yet.
+- **The operator's notice** (`policy/notices.py`, `hunt/notices.py`, D41). The engine tells when an action is
+  authorized, before the actuator (`authorized`), and once when it ended, well or not (`ended`: `ok`,
+  `verification`, `code`, `contained`); when a proposal waits for a person (`signature_needed`); each loss
+  and doubt of `recheck`; the end of a release; and a sensor left in the pod. One call writes the log, the
+  `operator_notice` event and `notice` of `session.status`. Its `todo` comes from the state the session is
+  in, so it names only ways that the session takes. It raises nothing. `Operations(notice=...)` is the hook
+  of a channel outside the cluster (TASK-032): nothing is wired to it yet, and one that fails leaves
+  `operator_notice_failed` (`channel_failed`).
 - **When it fails** the hunt goes on. The evidence says so (`detectors_failed`, with a fixed code)
   and so does `hunt status` (`detectors`: `running`, `failed`, or `off` with no sensor). A detector
   that could not look at something never says `not_detected` after that. A turn that takes over
@@ -1013,7 +1018,7 @@ verify reaches the session, written or not, as a doubt: the entries that rest on
 `unverified`, with `doubt`, until a look verifies them again, and a loss is for good (`lost` lists
 its codes). `HuntSession.containment` gives them, and `proposals show` with them. Each session has its own thread for it, and a
 look that another action, a `verify` or the close overtakes is dropped. `PolicyEngine(on_lost=...)`
-is told of each loss after it is written; nothing is wired to it yet.
+is told of each loss after it is written, and after the operator's notice; nothing is wired to it yet.
 
 Nothing calls an actuator's `revert` in M1-B: it is part of the interface only, and a test fails if
 anything under `src/` calls it. A containment stays in place until a person undoes it.
