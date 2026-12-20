@@ -59,6 +59,7 @@ class OperatorRig:
         extension_verifiers: Any = None,
         promotion_verifiers: Any = None,
         releaser: Any = None,
+        granted: Callable[[str], tuple[bool, str]] = lambda action: (True, "granted"),
         max_sessions: int = MAX_SESSIONS,
         **session_options: Any,
     ) -> None:
@@ -69,7 +70,9 @@ class OperatorRig:
         self.releaser = releaser  # what carries a signed release to the actuator
         self.nonces = MemoryNonces()
         self.grants = GrantSender(
-            K_GRANT, URL, post=lambda url, e, t: with_scope(e, (True, "granted"))
+            K_GRANT,
+            URL,
+            post=lambda url, e, t: with_scope(e, granted(json.loads(e)["order"]["action"])),
         )
         self.grants.start()
         self.resolver = StaticTargetResolver({("local", "agents", "Pod", "suspect-0"): UID})

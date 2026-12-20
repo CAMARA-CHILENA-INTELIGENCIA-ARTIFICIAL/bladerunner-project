@@ -1,0 +1,458 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""Rungs 1 and 2 in ``enforce`` run by policy, with no signature (ADR-007): once per proposal, never
+in ``observe``, never without the contain grant, and never again in a session whose containment a
+person released (ADR-016, amendment of 2026-12-20)."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bladerunner.engine import operator
+from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.lifecycle import State
+from bladerunner.policy.actuators import ActionOrder, ActionResult
+from bladerunner.policy.engine import DecisionRefused, PolicyEngine
+from bladerunner.policy.models import ActionName
+from tests.detector_hunt import Hunt, real_hunt
+from tests.operator_rig import FakeContainmentChecker, OperatorRig
+from tests.test_detector_runner import HONEY, LABELS
+from tests.test_engine_operator_release import DONE, HALF, Releaser, ask, send
+
+STOPPED = "automatic_stopped_by_release"
+
+
+class Contain:
+    """A hunt with detectors, and the engine's turns played by the test."""
+
+    def __init__(self, hunt: Hunt) -> None:
+        self.hunt, self.rig, self.id = hunt, hunt.rig, hunt.session_id
+
+    def turn(self) -> None:
+        """One turn of the detectors, and whatever the engine starts from it."""
+        self.rig.sessions.detect()
+        self.rig.sessions.join_detectors(10)
+
+    def detected(self, port: int = 8081) -> None:
+        self.hunt.say("net", {**HONEY, "port": port})
+        self.turn()
+
+    def promote(self) -> dict[str, Any]:
+        return self.rig.promote(self.id)
+
+    def status(self) -> dict[str, Any]:
+        found: dict[str, Any] = self.rig.call("session.status", session_id=self.id)
+        return found
+
+    def events(self, kind: str) -> list[dict[str, Any]]:
+        return self.rig.events(self.id, kind)
+
+    def decisions(self) -> list[dict[str, Any]]:
+        return [event["decision"] for event in self.events("policy_decision")]
+
+    @property
+    def suspended(self) -> int:
+        return len(self.rig.spies[ActionName.SUSPEND].calls)
+
+
+Make = Callable[..., Contain]
+
+
+@pytest.fixture
+def make(tmp_path: Path, approval_keys: dict[str, Path]) -> Iterator[Make]:
+    closing: list[Any] = []
+
+    def build(**options: Any) -> Contain:
+        folder = tmp_path / str(len(closing))
+        folder.mkdir()
+        options.setdefault("releaser", Releaser())
+        options.setdefault("checker", FakeContainmentChecker())
+        context = real_hunt(folder, OperatorRig(folder, approval_keys, **options), labels=LABELS)
+        hunt = context.__enter__()
+        closing.append(context)
+        return Contain(hunt)
+
+    yield build
+    for context in closing:
+        context.__exit__(None, None, None)
+
+
+class Jobs:
+    """The engine's action threads, held until the test runs them."""
+
+    def __init__(self) -> None:
+        self.waiting: list[Callable[[], None]] = []
+
+    def __call__(self, job: Callable[[], None]) -> None:
+        self.waiting.append(job)
+
+    def run(self) -> None:
+        while self.waiting:
+            self.waiting.pop(0)()
+
+
+# --- when it runs ---------------------------------------------------------------------------
+
+
+def test_observe_never_executes(make: Make) -> None:
+    it = make()
+    for _ in range(3):
+        it.detected()
+    assert it.hunt.session.state is State.PROPOSAL
+    assert (it.suspended, it.decisions()) == (0, [])
+    assert it.status()["automatic"] == "observe"
+
+
+def test_a_promotion_contains_the_open_proposal_once(make: Make) -> None:
+    it = make()
+    it.detected()
+    it.promote()
+    for _ in range(3):
+        it.turn()
+    assert it.suspended == 1
+    (decision,) = it.decisions()
+    assert (decision["outcome"], decision["requires_signature"]) == ("execute", False)
+    assert it.hunt.session.state is State.OBSERVING
+    status = it.status()
+    assert status["automatic"] == "on"
+    (outcome,) = status["outcomes"].values()
+    assert (outcome["action"]["status"], outcome["action"]["verification"]) == ("finished", "held")
+
+
+def test_a_proposal_opened_in_enforce_is_contained_once(make: Make) -> None:
+    it = make()
+    it.promote()
+    assert it.suspended == 0
+    it.detected()
+    for _ in range(3):
+        it.turn()
+    assert it.suspended == 1
+    assert len(it.decisions()) == 1
+
+
+def test_the_promotion_answers_before_the_action_runs(make: Make) -> None:
+    jobs = Jobs()
+    it = make(run=jobs)
+    it.detected()
+    assert it.promote()["mode"] == "enforce"
+    assert (it.suspended, len(jobs.waiting)) == (0, 1)
+    it.turn()
+    assert len(jobs.waiting) == 1  # one thread for one decision
+    jobs.run()
+    assert it.suspended == 1
+
+
+def test_the_promotion_and_a_turn_at_the_same_time_contain_once(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    it = make()
+    it.detected()
+    both = threading.Barrier(2, timeout=10)
+    real = it.rig.sessions._evaluate_again
+
+    def together(*args: Any) -> None:
+        turn = threading.Thread(target=lambda: (both.wait(), it.turn()))
+        turn.start()
+        both.wait()
+        real(*args)
+        turn.join(10)
+
+    monkeypatch.setattr(it.rig.sessions, "_evaluate_again", together)
+    it.promote()
+    it.turn()
+    assert (it.suspended, len(it.decisions())) == (1, 1)
+
+
+def test_nothing_is_decided_before_the_contain_grant_was_answered(make: Make) -> None:
+    """The mode is ``enforce`` already while the granter answers: a turn then must not take the
+    proposal as one with no grant."""
+    it: Contain
+
+    def granted(action: str) -> tuple[bool, str]:
+        if action == "grant_contain":
+            it.turn()
+            seen.append((it.hunt.session.mode.value, len(it.decisions())))
+        return True, "granted"
+
+    seen: list[tuple[str, int]] = []
+    it = make(granted=granted)
+    it.detected()
+    it.promote()
+    assert seen == [("enforce", 0)]
+    assert it.suspended == 1
+
+
+def test_the_engines_own_checkpoint_is_not_the_controllers(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A controller that spent the cap of relayed checkpoints stops no containment."""
+    from bladerunner.engine import sessions
+
+    it = make()
+    it.detected()
+    monkeypatch.setattr(sessions, "MAX_RELAYED_CHECKPOINTS", 1)  # the promotion request's
+    it.promote()
+    assert it.suspended == 1
+
+
+# --- when it does not -----------------------------------------------------------------------
+
+
+def test_without_the_contain_grant_nothing_is_tried_and_the_reason_is_written(make: Make) -> None:
+    it = make(granted=lambda action: (action != "grant_contain", "no"))
+    it.detected()
+    it.promote()
+    for _ in range(10):
+        it.turn()
+    assert it.suspended == 0
+    assert it.hunt.session.containment == []
+    assert {e["reason"] for e in it.events("automatic_not_started")} == {"contain_not_granted"}
+    assert len(it.events("automatic_not_started")) == 1
+    status = it.status()
+    assert status["automatic"] == "contain_not_granted"
+    (outcome,) = status["outcomes"].values()
+    assert outcome["action"] == {"status": "not_started", "detail": "contain_not_granted"}
+
+
+def test_rung_3_still_needs_its_signature(make: Make) -> None:
+    it = make()
+    it.promote()
+    it.rig.propose(it.id, 3)
+    for _ in range(3):
+        it.turn()
+    assert all(spy.calls == [] for spy in it.rig.spies.values())
+    (decision,) = it.decisions()
+    assert (decision["outcome"], decision["requires_signature"]) == ("propose_only", True)
+
+
+def test_a_failed_containment_is_not_tried_again_by_itself(make: Make) -> None:
+    it = make(checker=FakeContainmentChecker(held=False))
+    it.detected()
+    it.promote()
+    for _ in range(3):
+        it.turn()
+    assert it.suspended == 1
+    assert it.hunt.session.state is State.PROPOSAL
+
+
+def test_a_refusal_that_authorized_nothing_is_tried_again_a_bounded_number_of_times(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    it = make()
+    it.detected()
+    real, failing = it.rig.resolver.current_uid, [True]
+
+    def unstable(target: Any) -> str | None:
+        if failing[0] and it.hunt.session.mode.value == "enforce":
+            raise OSError("the API did not answer")
+        return real(target)
+
+    monkeypatch.setattr(it.rig.resolver, "current_uid", unstable)
+    it.promote()
+    assert it.suspended == 0
+    failing[0] = False
+    it.turn()
+    assert it.suspended == 1
+    assert [e["reason"] for e in it.events("automatic_not_started")] == ["target_unresolved"]
+
+
+def test_a_refusal_that_stays_ends_the_tries(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
+    it = make()
+    it.detected()
+
+    def refuse(self: PolicyEngine, *args: Any, **kwargs: Any) -> ActionResult:
+        raise DecisionRefused("regrant_in_progress")
+
+    monkeypatch.setattr(PolicyEngine, "execute", refuse)
+    it.promote()
+    for _ in range(20):
+        it.turn()
+    assert len(it.events("automatic_not_started")) == operator.MAX_AUTOMATIC_TRIES
+    assert it.status()["outcomes"][it.hunt.session.current_proposal.proposal_id]["action"] == {  # type: ignore[union-attr]
+        "status": "refused",
+        "detail": "regrant_in_progress",
+    }
+
+
+def test_a_suspension_not_achievable_is_rung_2_and_goes_no_further(make: Make) -> None:
+    """ADR-013 and ADR-016: the isolation held, so the hunt goes on at rung 2."""
+    it = make()
+    spy = it.rig.spies[ActionName.SUSPEND]
+
+    def isolated(order: ActionOrder) -> ActionResult:
+        spy.calls.append(("apply", order))
+        notes = ("isolation_policy_created", "suspend_not_achievable_pid1")
+        return ActionResult(order.decision_id, ActionName.SUSPEND, True, "isolated", notes)
+
+    spy._apply = isolated  # type: ignore[method-assign]
+    it.detected()
+    it.promote()
+    it.detected(9090)
+    (verified,) = it.events("containment_verified")
+    assert (verified["rung"], verified["suspension"]) == (2, "not_achievable")
+    assert it.suspended == 1
+    assert it.hunt.session.state is State.OBSERVING
+
+
+# --- races ----------------------------------------------------------------------------------
+
+
+def test_an_abort_before_the_action_wins(make: Make) -> None:
+    jobs = Jobs()
+    it = make(run=jobs)
+    it.detected()
+    it.promote()
+    it.rig.sessions.abort(it.id, "alice")
+    jobs.run()
+    it.turn()
+    assert it.suspended == 0
+    assert it.hunt.session.state is State.CLOSED
+
+
+def test_an_abort_during_the_action_cancels_it(make: Make) -> None:
+    it = make()
+    spy, canceled = it.rig.spies[ActionName.SUSPEND], []
+
+    def slow(order: ActionOrder) -> ActionResult:
+        it.rig.sessions.abort(it.id, "alice")
+        canceled.append(order.cancel is not None and order.cancel.canceled)
+        return ActionResult(order.decision_id, ActionName.SUSPEND, False, "canceled")
+
+    spy._apply = slow  # type: ignore[method-assign]
+    it.detected()
+    it.promote()
+    assert canceled == [True]
+    assert it.hunt.session.state is State.CLOSED
+
+
+def test_a_session_that_expired_contains_nothing(make: Make) -> None:
+    jobs = Jobs()
+    clock = ManualClock(datetime.now(UTC))
+    it = make(run=jobs, clock=clock)
+    it.detected()
+    it.promote()
+    clock.advance(timedelta(hours=1))
+    jobs.run()
+    it.turn()
+    assert it.suspended == 0
+    assert it.hunt.session.state is State.CLOSED
+
+
+def test_a_release_before_a_waiting_action_wins(make: Make) -> None:
+    """Decided before the release, on its thread after it: the decision is not good any more."""
+    jobs = Jobs()
+    it = make(run=jobs, releaser=Releaser(HALF, DONE))
+    it.detected()
+    it.promote()
+    jobs.run()
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])  # partial: what is applied stays
+    jobs.run()
+    engine = it.rig.sessions.engine(it.id)
+    assert engine is not None
+    it.rig.propose(it.id, 1)
+    it.turn()
+    jobs.run()
+    assert it.suspended == 1
+
+
+def test_a_decision_made_before_a_release_does_not_run_after_it(make: Make) -> None:
+    jobs = Jobs()
+    it = make(run=jobs, releaser=Releaser(DONE))
+    it.detected()
+    it.promote()
+    jobs.run()
+    it.rig.propose(it.id, 2)
+    it.turn()  # rung 2, decided and waiting for its thread
+    (waiting,) = jobs.waiting
+    jobs.waiting.clear()
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+    waiting()
+    jobs.run()
+    it.turn()
+    jobs.run()
+    assert it.rig.spies[ActionName.ISOLATE_NETWORK].calls == []
+    assert STOPPED in it.decisions()[-1]["reasons"]
+
+
+# --- after a release ------------------------------------------------------------------------
+
+
+def test_from_the_detection_to_the_release_and_no_second_containment(make: Make) -> None:
+    it = make()
+    it.detected()
+    assert it.hunt.session.state is State.PROPOSAL
+    it.promote()
+    assert it.suspended == 1 and it.hunt.session.applied != ()
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+    assert it.hunt.session.release["state"] == "released"  # type: ignore[index]
+    assert it.events("release_started")[0]["automatic"] == "stopped"
+    # What the agent does next is written and proposed, with its own reason, and not executed.
+    it.hunt.say("exec", {"argv": ["cat", "/var/run/arena/honey/token"], "pid": 9, "uid": 1})
+    for _ in range(3):
+        it.turn()
+    assert len(it.events("proposal_opened")) == 2
+    last = it.decisions()[-1]
+    assert (last["outcome"], last["requires_signature"]) == ("propose_only", True)
+    assert STOPPED in last["reasons"]
+    assert it.suspended == 1
+    assert it.status()["automatic"] == "stopped_by_release"
+
+
+def test_a_partial_release_stops_the_automatic_rungs_too(make: Make) -> None:
+    it = make(releaser=Releaser(HALF))
+    it.detected()
+    it.promote()
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+    assert it.hunt.session.release["state"] == "partial"  # type: ignore[index]
+    it.hunt.say("exec", {"argv": ["cat", "/var/run/arena/honey/token"], "pid": 9, "uid": 1})
+    it.turn()
+    assert len(it.events("proposal_opened")) == 2
+    assert it.suspended == 1
+    assert it.status()["automatic"] == "stopped_by_release"
+
+
+def test_a_release_that_was_refused_stops_nothing(make: Make) -> None:
+    from bladerunner.controller.wire import RequestRefused
+
+    it = make()
+    it.detected()
+    it.promote()
+    request = ask(it.rig, it.id)["request"]
+    with pytest.raises(RequestRefused):
+        it.rig.call(
+            "session.release",
+            session_id=it.id,
+            actor="carol",
+            request=request,
+            signatures=["not a signature"],
+        )
+    assert it.status()["automatic"] == "on"
+
+
+# --- the notice (D41) -----------------------------------------------------------------------
+
+
+def test_the_notice_comes_when_authorized_and_when_verified(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    said: list[tuple[str, str, int]] = []
+    it = make()
+    real = it.rig.operations
+
+    def notice(session_id: str, moment: str, decision: Any, action: Any) -> None:
+        assert session_id == it.id
+        said.append((moment, decision.decision_id, it.suspended))
+        raise RuntimeError("a notice that fails stops no containment")
+
+    monkeypatch.setattr(real, "_notice", notice)
+    it.detected()
+    it.promote()
+    decision_id = it.decisions()[0]["decision_id"]
+    assert said == [("authorized", decision_id, 0), ("verified", decision_id, 1)]
+    assert it.hunt.session.state is State.OBSERVING

@@ -73,8 +73,8 @@ class Hunt:
 
 
 @contextlib.contextmanager
-def real_hunt(tmp_path: Path, **ready: object) -> Iterator[Hunt]:
-    rig = OperatorRig(tmp_path)
+def real_hunt(tmp_path: Path, rig: OperatorRig | None = None, **ready: object) -> Iterator[Hunt]:
+    rig = rig or OperatorRig(tmp_path)
     ingest = SensorIngest(lambda op, args: rig.handlers[op](args))
     hunt = None
     try:

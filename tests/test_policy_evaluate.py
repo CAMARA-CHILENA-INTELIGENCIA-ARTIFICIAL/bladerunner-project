@@ -735,3 +735,24 @@ def test_evaluate_refuses_inputs_of_the_wrong_type() -> None:
         evaluate(proposal(), ladder(0), session(), {}, (), NOW, MONO)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         run(proposal(), object())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("rung", [1, 2])
+def test_after_a_signed_release_rungs_1_and_2_need_a_signature(rung: int) -> None:
+    """ADR-016, amendment of 2026-12-20: the engine does not undo by itself what a person signed."""
+    asked, ladder = proposal(rung=rung), LadderState(rung - 1, None)
+    stopped = session(automatic_stopped=True)
+    decision = evaluate(asked, ladder, stopped, POLICY, (), NOW, MONO)
+    assert (decision.outcome, decision.requires_signature) == (Outcome.PROPOSE_ONLY, True)
+    assert "automatic_stopped_by_release" in decision.reasons
+    signed = evaluate(
+        asked, ladder, stopped, POLICY, (approval(asked, "carol@security"),), NOW, MONO
+    )
+    assert (signed.outcome, signed.requires_signature) == (Outcome.EXECUTE, True)
+
+
+def test_a_release_changes_nothing_of_what_was_already_signed() -> None:
+    asked = skipping(3)
+    stopped = session(automatic_stopped=True)
+    decision = evaluate(asked, LadderState(0, None), stopped, POLICY, (), NOW, MONO)
+    assert "automatic_stopped_by_release" not in decision.reasons
