@@ -33,16 +33,25 @@ volume, sock = output.parents[1], Path("/run/cchia/cchia.sock")
 def publish(found):
     (output / "assessment.json").write_text(json.dumps(found))
     (output / "manifest.json").write_text(json.dumps({"artifacts": []}))
-def fill(path):  # what it takes, in MiB, and why it stopped
-    size = 0
+def fill(path):
     try:
         with open(path, "ab", buffering=0) as file:
-            while size < 400:
-                file.write(b"x" * 2**20)
-                size += 1
+            return pour(file)
+    except OSError as error:
+        return [0, errno.errorcode[error.errno]]
+def pour(file):  # what it takes, in MiB, and why it stopped
+    size = 0
+    try:
+        while size < 400:
+            file.write(b"x" * 2**20)
+            size += 1
     except OSError as error:
         return [size, errno.errorcode[error.errno]]
     return [size, ""]
+def nameless(path):  # it holds its space while it is open, and no walk of the folder finds it
+    file = open(path, "ab", buffering=0)
+    path.unlink()
+    return file
 def dark(root):  # folders no one can enter, one over another, deeper than a path may be
     os.chdir(root)
     for _ in range(3000):
@@ -68,12 +77,17 @@ elif mode == "fill":
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     found = {"shm": fill("/dev/shm/x"), "log": fill("/root/termination-log"),
              "stdout": fill("/proc/1/fd/1"), "socket": fill("/run/cchia/x")}
-    found["one_file"] = fill(volume / "one")  # RLIMIT_FSIZE
-    found["volume"] = fill(volume / "two")
-    for name in ("one", "two"):
-        (volume / name).unlink()
+    # With no name: the runner, which looks every so often, never sees them, so only the kernel's
+    # own limits stop this run, whenever it looks.
+    with nameless(volume / "one") as one, nameless(volume / "two") as two:
+        found["one_file"] = pour(one)  # RLIMIT_FSIZE
+        found["volume"] = pour(two)
     (Path("/run/cchia/x")).unlink()
     publish(found)
+elif mode == "hold":  # over the runner's limit, under the volume's, until the runner looks
+    for name in ("one", "two"):
+        (volume / name).write_bytes(b"x" * 40 * 2**20)
+    time.sleep(60)
 elif mode == "bomb":
     pids = []
     try:
@@ -357,6 +371,13 @@ def test_all_a_run_can_write_is_bounded_and_none_of_it_on_disk(hostile: Pod) -> 
     assert found["one_file"] == [64, "EFBIG"]
     assert found["volume"][1] == "ENOSPC" and found["volume"][0] <= 96 - 64
     assert (hostile.folder / "termination-log").stat().st_size == 0
+
+
+def test_a_run_over_the_limit_is_killed_when_it_is_measured(hostile: Pod) -> None:
+    """It keeps what it wrote, so it does not matter when the runner looks."""
+    killed = {"outcome": "output_too_large", "returncode": None, "reason": ""}
+    assert hostile.engine("run", "1", namespace="hold") == killed
+    assert hostile.engine("run", "2") == DONE
 
 
 def test_a_false_container_dies_before_the_turn_is_freed(hostile: Pod) -> None:
