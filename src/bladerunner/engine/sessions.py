@@ -147,8 +147,8 @@ _SENSORS_SOURCE: Final = "sensors"  # the session's own source, never the contro
 # Distinct (status, code) pairs per sensor (one per generation) written from the headroom, never
 # refused for the quota; more of them are ordinary writes. Each is one small fixed-shape event.
 # 32 holds every pair the controller can declare for one sensor (``controller.operator.DECLARED``:
-# 10 UNAVAILABLE codes, 7 DEGRADED ones and one ``handover_gap_<n>`` per extension, 18 at most
-# for one sensor) and the naming of that sensor (``sensor_attached``): 19, with room for a few
+# 10 UNAVAILABLE codes, 12 DEGRADED ones and one ``handover_gap_<n>`` per extension, 23 at most
+# for one sensor) and the naming of that sensor (``sensor_attached``): 24, with room for a few
 # more (tests/test_controller_sensors.py counts it from that list). The sensors of a session are
 # at most ``MAX_EXTENSIONS + 1``: 32 x 5 = 160 events of 2 KiB plus a 4 KiB block each, under 1 MiB
 # of the 256 MiB headroom per session.

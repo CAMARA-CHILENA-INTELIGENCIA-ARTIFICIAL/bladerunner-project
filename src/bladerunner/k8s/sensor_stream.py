@@ -34,6 +34,15 @@ A line of the pod sensor (``podsensor.sensor``) is one ASCII JSON object with ex
   (a replay). The first rejection declares the sensor
   DEGRADED (``line_rejected``): its data has gaps. The session is never broken by a line.
 
+**A flood does not hold the heartbeats back** (security review C-m3). The lines are read by one
+thread, in their order, and each costs a redaction, a call to the engine and a write to its disk. A
+suspect that starts processes faster than that would make every later heartbeat late, and one older
+than 90 s verifies nothing. So the events its activity makes (``exec``, ``net``) go on at
+``EVENT_RATE`` a second and ``EVENT_BURST`` at once, half more than the session takes of them
+(``hunt.sensor_limits``); the rest are shed here, unread but for their ``seq``, and declared once,
+DEGRADED ``events_shed``. The session would have dropped them, and it still counts and reports
+the ones of the flood that reach it.
+
 Gaps and silence are never "clean" (rule 5): a ``seq`` that skips, or a first line read that is
 not ``seq`` 1 (the log is followed from its start, so lines were lost before the reader came), is
 DEGRADED (``sequence_gap``); no heartbeat for ``HEARTBEAT_TIMEOUT_S`` (``check``), a terminated
@@ -122,6 +131,8 @@ POD: Final = "pod"
 SENSORS: Final = "sensors"
 DEGRADED: Final = "DEGRADED"
 UNAVAILABLE: Final = "UNAVAILABLE"
+EVENT_RATE: Final = 75  # of ``_FLOODS`` a second, over the session's own rate (50)
+EVENT_BURST: Final = 300  # and at once (200)
 RETRY: Final = "retry"  # a line whose record the engine socket lost: read again
 # Every (status, code) this stream declares by itself; the controller's add to it
 # (``controller.sensors.DECLARED``, ``controller.operator.DECLARED``): the engine writes each pair
@@ -141,10 +152,12 @@ DECLARED: Final = frozenset(
         (DEGRADED, "scan_slow"),
         (DEGRADED, "heartbeat_dropped"),
         (DEGRADED, "inventory_dropped"),
+        (DEGRADED, "events_shed"),
     }
 )
 
 _KEYS: Final = frozenset({"seq", "ts", "source", "kind", "data"})
+_FLOODS: Final = frozenset({(POD, "exec"), (POD, "net")})  # as many as the suspect wants
 _RECORDED: Final = frozenset({(POD, "exec"), (POD, "net"), (POD, "inventory")})
 # The sensor's heartbeat (``podsensor.sensor``): its fields, and its codes for a scan that gave no
 # count and for what ended the stillness (tests keep both equal to the sensor's).
@@ -292,7 +305,8 @@ class SensorStream:
         self._wall = wall
         self._lock = threading.Lock()
         self._last_seq: int | None = after_seq  # a sensor read again: what was read is skipped
-        self._alive_at = clock()
+        self._alive_at = self._refilled_at = clock()
+        self._tokens = float(EVENT_BURST)
         # Declarations: sent ones, and the ones whose send failed with the attempts made. Only
         # ``_declare_lock`` guards them; ``feed`` takes it under ``_lock``, never the reverse.
         self._declare_lock = threading.Lock()
@@ -308,6 +322,7 @@ class SensorStream:
             "dropped": 0,
             "duplicates": 0,
             "retried": 0,
+            "shed": 0,
         }
 
     # --- the session's end ---
@@ -447,6 +462,10 @@ class SensorStream:
                     named["pod_uid"] = self.pod_uid
                 done = self._send(source, kind, named, stamp)
                 self._say_dropped(kind, done)
+            elif (source, kind) in _FLOODS and not self._takes_one():
+                self.counts["shed"] += 1
+                self._declare(DEGRADED, "events_shed")
+                done = "shed"
             else:
                 done = self._send(source, kind, data, stamp)
             if done != RETRY:  # a line the engine socket lost is not taken: read again (W6)
@@ -507,6 +526,16 @@ class SensorStream:
             return RETRY
         self.counts["recorded"] += 1
         return "recorded"
+
+    def _takes_one(self) -> bool:
+        """Whether one more of the suspect's events goes on (``EVENT_RATE``)."""
+        now = self._clock()
+        refill = max(0.0, now - self._refilled_at) * EVENT_RATE
+        self._tokens, self._refilled_at = min(float(EVENT_BURST), self._tokens + refill), now
+        if self._tokens < 1:
+            return False
+        self._tokens -= 1
+        return True
 
     def _say_dropped(self, kind: str, done: str) -> None:
         """Declare that a heartbeat or an inventory came and was not stored, which is not that
