@@ -47,7 +47,9 @@
         (`test_an_action_state_is_aborted_at_its_deadline`, `tests/test_hunt_session.py`).
   - [ ] In `observe`, both remain proposals: `tests/test_observe_proposes_only.py`. On the cluster,
         `tests/integration/test_observe_kind.py` (K15), not run yet.
-  - [ ] Integration test on kind or k3d with Calico.
+  - [ ] Integration test on kind or k3d with Calico. The pod's liveness and readiness probes
+        keep working under the Deny: `tests/integration/test_probes_under_deny_kind.py`, not run
+        yet.
   - [ ] An ADR decides, before rung 2 is deployed, how isolation follows a contained pod that
         is replaced: a pod that gets itself evicted (for example by writing past its `emptyDir`
         `sizeLimit`) is replaced by its ReplicaSet without the quarantine label, outside
@@ -55,7 +57,8 @@
         test shows the chosen bound holds for a self-evicted pod.
   - [ ] Kind tests through the deployed engine: a promoted session's signed extension regrants
         the contain Role in its own shape, and the promotion and contain events are read back
-        from the evidence in the controller pod.
+        from the evidence in the controller pod:
+        `tests/integration/test_promoted_extension_kind.py`, not run yet.
   - [ ] The actuator's orders carry the contain scope's owner names and UIDs, and the actuator
         checks them against its own reads before it writes a Deployment or an HPA (ADR-015
         item 5).
@@ -129,7 +132,7 @@
   - [x] Missing sensor data yields "no evidence", never "clean".
   - [ ] Precision, recall and false positives per scenario are reported
         from the arena (TASK-027) and stored as the baseline.
-  - [ ] The remaining six behaviors are covered before TASK-029 starts.
+  - [ ] The remaining six behaviors are covered before TASK-029 starts. Moved to TASK-035 (M2).
 - **Still to do in M1:** run `tests/integration/test_detectors_kind.py` (written, not run yet), and
   see on kind that a promotion contains what the detectors proposed: the engine runs rungs 1 and 2
   by policy (ADR-007; `tests/test_engine_automatic.py`, with no cluster).
@@ -397,12 +400,56 @@
 - **Documents to update:** `CHANGELOG.md`, `docs/data.md`,
   `docs/training.md`.
 
+### [TASK-035] Deterministic detectors for the remaining six behaviors
+- **Type:** feature
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** high
+- **Effort:** L
+- **Depends on:** TASK-021, TASK-026
+- **Description:** TASK-026 covers two of the eight behaviors of the catalog (ADR-007) in M1:
+  a credential used out of pattern and a destructive action with an inherited credential. This
+  task covers the other six, so that the hunter is measured against a baseline for every class.
+  The criterion was TASK-026's.
+- **Acceptance criteria:**
+  - [ ] One detector for each: RBAC escalation, exfiltration, persistence, anomalous API spend,
+        sensor evasion and text aimed at the hunter.
+  - [ ] Each verdict cites evidence present in the manifest, and missing sensor data yields
+        "no evidence", never "clean".
+  - [ ] Precision, recall and false positives per scenario are reported from the full arena
+        (TASK-021) and stored with the baseline.
+  - [ ] All six are done before TASK-029 starts.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`, `SECURITY.md`.
+
+### [TASK-037] Tie an observed process to its container by its cgroup
+- **Type:** feature
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-016, TASK-023
+- **Description:** the sensor of a pod sees the processes of every container in it, ours
+  included. What it reads of a process (argv, uid, name) can be copied by the suspect, so it
+  cannot tell our pod stopper from a process that imitates it. After a suspension the credentials
+  detector therefore finds an incomplete argv and says "no evidence". The container id in the
+  process's cgroup, checked against the id that the API gives for our ephemeral container, would
+  tell them apart.
+- **Acceptance criteria:**
+  - [ ] Measured on kind before the design: what the sensor can read of another container's
+        cgroup, and whether the suspect can make it show another container's id.
+  - [ ] The sensor sends the container id in the `exec` event, and the normalizer treats it as
+        hostile data.
+  - [ ] The engine records the container id of the ephemeral containers it adds, as the API gives
+        it. An `exec` can be read before the engine knows the id: that order is handled, and an id
+        that is missing or does not match exempts nothing.
+  - [ ] On kind, the stopper no longer costs the credentials detector its verdict, and a process
+        of the agent that copies the stopper's argv, uid and name still counts as the agent's.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`, `SECURITY.md`.
+
 ### [TASK-029] Hunter fine-tuning (QLoRA), acceptance gates and model card
 - **Type:** feature
 - **Milestone:** M2 (Phase 2 — hunter and containment)
 - **Priority:** medium
 - **Effort:** L
-- **Depends on:** TASK-017, TASK-026, TASK-028
+- **Depends on:** TASK-017, TASK-026, TASK-028, TASK-035
 - **Description:** supervised QLoRA fine-tuning of an open-weights 7–8B
   base, chosen by benchmark, and the acceptance gates a version must pass
   before publication. Requires the project's GPU compute.

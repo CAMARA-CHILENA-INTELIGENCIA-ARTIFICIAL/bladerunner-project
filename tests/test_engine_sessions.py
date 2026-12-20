@@ -392,6 +392,7 @@ def test_unknown_sessions_and_status(tmp_path: Path, silent_actuator: str) -> No
         "orphans": [],
         "orphans_total": 0,
         "cchia": "off",
+        "log_lines_dropped": 0,
     }
     for bad in [{"session_id": "nope", "actor": "bob"}, {"session_id": session_id}]:
         with pytest.raises(RequestRefused):
