@@ -101,7 +101,7 @@ def test_the_annotation_goes_in_the_same_patch_as_the_pin(name: str, annotated: 
 def test_gitops_annotation_only_on_flux_managed_objects(name: str, labels: object) -> None:
     spy = _spy()
     _labelled(spy, name, labels)
-    result = PIN[name](_cluster(spy), SESSION)
+    result = PIN[name](_cluster(spy, ()), SESSION)
     assert (result.pinned, result.gitops) == (True, None)
     assert RECONCILE not in _annotations(spy, name)
 
@@ -129,6 +129,30 @@ def test_an_object_the_grant_did_not_declare_is_pinned_and_not_frozen(name: str)
     result = PIN[name](_cluster(spy, ()), SESSION)
     assert (result.pinned, result.gitops) == (True, f"{name}_gitops_not_held")
     assert RECONCILE not in _annotations(spy, name)
+
+
+@pytest.mark.parametrize("name", BOTH)
+def test_an_object_that_lost_its_labels_after_the_grant_says_it_is_not_held(name: str) -> None:
+    """G-m7: the grant said that the action would hold it, and it does not."""
+    spy = _spy()
+    result = PIN[name](_cluster(spy), SESSION)
+    assert (result.pinned, result.gitops) == (True, f"{name}_gitops_not_held")
+    assert RECONCILE not in _annotations(spy, name)
+
+
+@pytest.mark.parametrize("name", BOTH)
+@pytest.mark.parametrize("declared", [(), BOTH])
+def test_one_beside_the_record_of_another_session_is_not_called_the_owners(
+    name: str, declared: tuple[str, ...]
+) -> None:
+    """G-m6: a session that closed with no release left its pin and its annotation."""
+    spy = _spy()
+    _labelled(spy, name)
+    _annotate(spy, name, "disabled")
+    _obj(spy, OBJECTS[name])["metadata"]["annotations"]["bladerunner.io/pin-hs-other"] = "{}"
+    result = PIN[name](_cluster(spy, declared), SESSION)
+    assert (result.pinned, result.gitops) == (True, f"{name}_gitops_held_by_another_session")
+    assert _annotations(spy, name)[RECONCILE] == "disabled"
 
 
 def test_the_most_a_suspend_can_say_leaves_room_under_the_limit() -> None:
@@ -429,6 +453,11 @@ def test_the_pins_of_an_object_flux_manages_are_said_to_hold_once_its_interval_p
         "unverified": [],
     }
     assert len(_look(rig, _pinned_check(), 300)) == 1  # once
+
+
+def test_one_held_by_another_session_is_looked_at_again_too() -> None:
+    notes = ("deployment_pinned", "deployment_gitops_held_by_another_session", *STOPPED)
+    assert len(_look(rig_at_rung_1(notes=notes), _pinned_check(), 121)) == 1
 
 
 def test_a_pin_that_flux_reverted_is_said_not_to_hold() -> None:
