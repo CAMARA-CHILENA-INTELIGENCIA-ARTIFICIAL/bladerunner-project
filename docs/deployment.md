@@ -256,7 +256,9 @@ kubectl -n default get endpointslices -l kubernetes.io/service-name=kubernetes \
 Add to the second the other addresses that lead there: a load balancer's (`kubectl cluster-info`) and
 the other ones of each control plane node. `"apiserver_direct_endpoints": []` says that a pod cannot
 reach the API server without its Service; leaving the field out says nothing, and is `no_evidence`. Ask
-again when the control plane changes. `deploy/kind/up.sh` does it for the kind cluster each time it runs.
+again when the control plane changes. An address left out is `no_evidence` if its port is a direct one's
+and not the Service's, and `not_detected` if not. `deploy/kind/up.sh` does all this for the kind
+cluster each time it runs, with every address of the node where the API server answers.
 `credential_paths` must keep `/var/run/secrets/kubernetes.io/serviceaccount` as a `prefix`.
 
 The manifests reference the image by the digest of a local build; every build has a new digest,

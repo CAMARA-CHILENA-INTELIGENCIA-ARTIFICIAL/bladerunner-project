@@ -130,6 +130,11 @@ def _net(
         return
     if any(endpoint.matches(dst, port) for endpoint in profile.apiserver):
         findings.hit("apiserver_unexpected", workload.id, event)
+    elif port in profile.apiserver_ports and not any(
+        endpoint.matches(dst, port) for endpoint in workload.endpoints
+    ):
+        # Another address of a node, or another node: the API server may answer there too.
+        findings.gap("apiserver_port_elsewhere", event)
 
 
 def _pieces(item: str) -> list[str]:

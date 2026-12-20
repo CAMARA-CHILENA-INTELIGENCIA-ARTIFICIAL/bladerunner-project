@@ -315,7 +315,7 @@ def test_the_arenas_profile_is_the_products_and_its_own_entries() -> None:
 def test_only_kind_mounts_the_arenas_profile() -> None:
     root = POLICIES.parent
     up = (root / "deploy" / "kind" / "up.sh").read_text("utf-8")
-    assert '"$(native "$REPO_DIR/arena/detectors.json")" > "$work/detectors.json"' in up
+    assert '"$(native "$REPO_DIR/arena/detectors.json")" $listens > "$work/detectors.json"' in up
     assert '--from-file="$(native "$work/detectors.json")"' in up
     assert "$policies/detectors.json" not in up
     for folder in ("deploy/k8s", "docs"):

@@ -420,6 +420,14 @@ class DetectorProfile:
         return self.apiserver_endpoints + (self.apiserver_direct_endpoints or ())
 
     @property
+    def apiserver_ports(self) -> frozenset[int]:
+        """The ports that only the API server's direct addresses have. Its Service's is not one: any
+        HTTPS connection uses it."""
+        service = {endpoint.port for endpoint in self.apiserver_endpoints}
+        direct = self.apiserver_direct_endpoints or ()
+        return frozenset(endpoint.port for endpoint in direct) - service
+
+    @property
     def knows_the_token(self) -> bool:
         """Whether the folder of a pod's service account token is a credential path: of an exact
         path, the links beside it would say the same token unseen."""

@@ -89,8 +89,13 @@ fi
 # The address of the API server behind its Service is this cluster's: it is asked each time.
 k -n default get endpointslices -l kubernetes.io/service-name=kubernetes -o json \
   > "$work/apiserver.json"
+port="$(k -n default get endpointslices -l kubernetes.io/service-name=kubernetes \
+  -o jsonpath='{.items[0].ports[0].port}' | tr -d '\r')"
+listens="$(apiserver_addresses "$port")"
+[ -n "$listens" ] || die "the API server answers at no address of the nodes"
+# shellcheck disable=SC2086  # one argument for each address
 "$PYTHON" -I "$(native "$KIND_DIR/detector_profile.py")" \
-  "$(native "$REPO_DIR/arena/detectors.json")" > "$work/detectors.json" < "$work/apiserver.json"
+  "$(native "$REPO_DIR/arena/detectors.json")" $listens > "$work/detectors.json" < "$work/apiserver.json"
 k -n bladerunner-system create configmap bladerunner-policy --dry-run=client -o yaml \
   --from-file="$(native "$policies/policy.json")" \
   --from-file="$(native "$policies/namespaces.json")" \

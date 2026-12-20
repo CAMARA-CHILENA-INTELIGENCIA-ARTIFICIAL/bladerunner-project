@@ -619,8 +619,14 @@ and never decide, promote or execute.
   the second, the ways to the API server without that Service, must be there too, also if it is
   empty. If not, the answer is `no_evidence` (`no_apiserver_profile`). Nothing checks that the
   second list is right or whole: an empty one is the word of who installs, and an address left out
-  (another of a node's, a load balancer's, or a new one after the control plane moved) gives
-  `not_detected` (`docs/deployment.md` says how to ask for them).
+  (another of a node's, a load balancer's, or a new one after the control plane moved) is
+  `no_evidence` (`apiserver_port_elsewhere`) only by its port: any address with a port that a direct
+  one has and the Service does not, as 6443. On the Service's port, usually 443, it gives
+  `not_detected`: every HTTPS connection would be a gap (`docs/deployment.md` says how to ask for the
+  addresses).
+- **The API server, through another.** A Service or a pod that forwards to the API server is not one
+  of its addresses: the sensor sees a connection to the intermediary and detector 1 gives
+  `not_detected`. A network policy that lets the workload reach only what it needs closes that way.
 - **The token of the service account.** Its folder is the same in every pod. Unless a `prefix` of
   `credential_paths` covers it, detector 1 gives `no_evidence` (`no_credential_paths`).
 - **Who judges sealed evidence does not compare the cluster.** `scripts/arena.py` and
