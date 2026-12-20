@@ -746,3 +746,100 @@ def test_the_engine_reads_the_heartbeats_the_session_stored() -> None:
         True,
         5.5,
     )
+
+
+# --- Lb11 re-review 1 -----------------------------------------------------------------------------
+
+
+def test_a_second_suspension_does_not_take_back_the_doubt_of_the_first() -> None:
+    """N-2: nobody verified that the first held between the two. The second is a new fact."""
+    rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
+    rig.checker.answers["dc-1"] = RUNG_1
+    first = executed(rig, 1)
+    rig.engine.verify(first)
+    rig.checker.now = doubt("sensor_changed")
+    rig.engine.recheck()
+    rig.engine.continue_hunt(first)
+    second = executed(rig, 1)
+    rig.checker.answers[second.decision_id] = RUNG_1
+    assert rig.engine.verify(second).rung is Rung.SUSPEND
+    rig.checker.now = RUNG_1
+    rig.engine.recheck()
+    assert status(rig) == ["unverified", "verified"]
+    assert rig.session.containment[0]["doubt"] == ["suspension"]
+    # A later doubt is of both, and passes for the one that is looked at alone.
+    rig.checker.now = BLIND
+    rig.engine.recheck()
+    assert [e["doubt"] for e in rig.session.containment] == [["isolation", "suspension"]] * 2
+    rig.checker.now = RUNG_1
+    rig.engine.recheck()
+    assert status(rig) == ["unverified", "verified"]
+    assert rig.session.containment[0]["doubt"] == ["suspension"]
+    assert rig.recorder.of_type("containment_rechecked")[0]["suspension_reason"] == "sensor_changed"
+    assert rig.engine.conclude(second) is State.CLOSED
+    entries = one(rig, "containment_active")["rungs"]
+    assert [entry["status"] for entry in entries] == ["unverified", "verified"]
+
+
+def test_a_first_suspension_with_no_doubt_goes_with_the_looks_at_the_second() -> None:
+    rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
+    rig.checker.answers["dc-1"] = RUNG_1
+    first = executed(rig, 1)
+    rig.engine.verify(first)
+    rig.engine.continue_hunt(first)
+    second = executed(rig, 1)
+    rig.checker.answers[second.decision_id] = RUNG_1
+    rig.engine.verify(second)
+    for now, expected in ((doubt(), "unverified"), (RUNG_1, "verified")):
+        rig.checker.now = now
+        rig.engine.recheck()
+        assert status(rig) == [expected] * 2
+    assert rig.recorder.of_type("containment_lost") == []  # no look came between the two
+
+
+def test_an_unverified_isolation_does_not_hide_what_the_suspension_says() -> None:
+    """N-3."""
+    rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
+    ran = Answer(NOT_HELD, "ran_cpu_time")
+    rig.checker.answers["dc-1"] = ContainmentCheck(
+        Answer(UNVERIFIED, "earlier_policy_present"), ran, READING
+    )
+    rig.engine.verify(executed(rig, 1))
+    found = one(rig, "containment_unverified")
+    assert (found["reason"], found["suspension"], found["suspension_reason"]) == (
+        "earlier_policy_present",
+        "not_held",
+        "ran_cpu_time",
+    )
+
+
+def test_a_doubt_already_written_is_not_written_again_after_a_rung_2() -> None:
+    """N-5: what was said of the suspension goes on to the watch of the next action."""
+    rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
+    rig.checker.answers["dc-1"] = RUNG_1
+    first = executed(rig, 1)
+    rig.engine.verify(first)
+    rig.checker.now = doubt()
+    rig.engine.recheck()
+    rig.engine.continue_hunt(first)
+    second = executed(rig, 2)
+    rig.checker.answers[second.decision_id] = ContainmentCheck(IN_PLACE, None, READING)
+    rig.engine.verify(second)
+    rig.engine.recheck()
+    assert len(rig.recorder.of_type("containment_rechecked")) == 1
+
+
+def test_a_rung_2_whose_suspension_was_lost_closes_as_contained_and_says_the_loss() -> None:
+    """Lb11 security m7: a rung 2 says that the isolation holds, and only that."""
+    rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
+    rig.checker.answers["dc-1"] = lost()
+    decision = executed(rig, 1)
+    assert rig.engine.verify(decision).rung is Rung.ISOLATE
+    assert rig.engine.conclude(decision) is State.CLOSED
+    assert rig.recorder.of_type("transition")[-1]["event"] == "containment_held"
+    (entry,) = one(rig, "containment_active")["rungs"]
+    assert (entry["status"], entry["verified_rung"], entry["lost"]) == (
+        "verified",
+        2,
+        ["ran_cpu_time"],
+    )

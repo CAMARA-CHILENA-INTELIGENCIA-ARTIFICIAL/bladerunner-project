@@ -525,7 +525,15 @@ def _too_many_pods(objects: dict[str, Any]) -> None:
     objects[PODS]["metadata"] = {"continue": "x"}
 
 
-@pytest.mark.parametrize("blind", [_rs_gone, _rs_recreated, _too_many_pods])
+def _rs_without_match_labels(objects: dict[str, Any]) -> None:
+    """Lb11 security m5: such a ReplicaSet took every other fact away."""
+    expression = {"key": "app", "operator": "In", "values": ["agent"]}
+    objects[RS_PATH]["spec"]["selector"] = {"matchExpressions": [expression]}
+
+
+@pytest.mark.parametrize(
+    "blind", [_rs_gone, _rs_recreated, _too_many_pods, _rs_without_match_labels]
+)
 def test_without_the_other_pods_the_targets_own_facts_are_still_read(blind: Any) -> None:
     objects = world()
     blind(objects)
@@ -615,6 +623,7 @@ def test_an_earlier_policy_that_only_denies_does_not_open(
         ("tier == 'other'", True),
         ("projectcalico.org/namespace == 'elsewhere'", True),
         ("app == 'other' || all()", True),
+        ("app == 'other' && role == 'x' || all()", True),
         ("!(app == 'other')", True),
         ("app != 'agent'", True),
         ("app in {'other'}", True),

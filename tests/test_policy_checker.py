@@ -7,14 +7,18 @@ partial is ``unverified``, never held and never "clean"; each rule has the case 
 from __future__ import annotations
 
 import dataclasses
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import Any
 
 import pytest
 
-from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.clock import ManualClock, SystemClock
 from bladerunner.hunt.heartbeats import MAX_BEATS, Beat, add_beat, read_beat
 from bladerunner.k8s import sensor_stream
+from bladerunner.k8s.granter import Granter
 from bladerunner.policy import checker
 from bladerunner.policy.capability import OrderIsolation
 from bladerunner.policy.checker import (
@@ -29,6 +33,8 @@ from bladerunner.policy.checker import (
     judge_suspension,
 )
 from bladerunner.policy.containment import Reading
+from tests import test_k8s_containment_read as K
+from tests.k8s_fakes import SpyClient
 from tests.test_policy_containment_reading import HELD as IN_PLACE_READING
 from tests.test_policy_engine import START, TARGET
 
@@ -625,3 +631,76 @@ def test_an_answer_of_another_shape_is_refused(state: str, code: str) -> None:
 def test_a_reader_without_its_method_is_refused() -> None:
     with pytest.raises(TypeError):
         GranterChecker(object(), ManualClock(START, MONO))  # type: ignore[arg-type]
+
+
+def test_a_replacement_wait_starts_again_if_the_target_was_back_meanwhile() -> None:
+    gone, there = reading(target="ended"), reading(target="ended", **NAMES)
+    beats = (running(-20), beat(95))  # one is missing: the check goes on
+    rig = CheckRig(*[gone] * 8, *[READING] * 3, *[gone] * 5, there, beats=beats)
+    assert rig.check().isolation.code == "pod_replaced_isolated"
+
+
+def test_a_start_nobody_knows_is_waited_for_a_while_and_not_the_whole_time() -> None:
+    """Lb11 N-4: a container between two runs may still say that it restarted; a time that is
+    the same second never changes."""
+    unknown = reading(restart_unknown=True)
+    rig = CheckRig(unknown)
+    assert rig.check().suspension == Answer(UNVERIFIED, "container_start_unknown")
+    assert checker.REPLACEMENT_WAIT_S <= rig.slept <= checker.REPLACEMENT_WAIT_S + 2
+    rig = CheckRig(unknown, unknown, reading(restarted=True))
+    assert rig.check().suspension == Answer(NOT_HELD, "container_restarted")
+
+
+# --- a look that finds the granter's readings taken (Lb11 N-1) ------------------------------------
+
+
+def test_a_look_waits_its_turn_to_read_and_no_longer_than_its_bound() -> None:
+    rig = CheckRig("readings_busy", "readings_busy", READING)
+    assert rig.checker.look(rig.question).isolation.state == HELD
+    assert len(rig.reader.asked) == 3
+    rig = CheckRig("readings_busy")
+    assert rig.checker.look(rig.question).isolation == Answer(UNVERIFIED, "readings_busy")
+    assert checker.READING_TURN_S <= rig.slept <= checker.READING_TURN_S + 1
+
+
+def test_a_look_asks_again_for_nothing_else_and_not_once_the_session_closes() -> None:
+    rig = CheckRig("no_answer", READING)
+    assert rig.checker.look(rig.question).isolation.code == "no_answer"
+    rig = CheckRig("readings_busy", READING, stopped=lambda: True)
+    assert rig.checker.look(rig.question).isolation.code == "readings_busy"
+    assert rig.slept == 0
+
+
+def test_ten_contained_sessions_looked_at_at_once_on_a_slow_api_are_all_read() -> None:
+    """The real granter reads for four at a time, and goes on keeping the other handlers for a
+    contain, a suspend and a revoke: the looks take turns, and none is a doubt for that."""
+    busy: list[str] = []
+
+    class Slow(SpyClient):
+        def get(self, path: str, query: Any = None) -> dict[str, Any]:
+            time.sleep(0.1)
+            return super().get(path, query)
+
+    granter = Granter(Slow(K.world()), K.K_GRANT, namespaces=frozenset({K.NS}), clock=lambda: K.NOW)
+
+    class Asks:
+        def read_containment(self, *_: Any, **__: Any) -> tuple[Reading | None, str]:
+            outcome = granter.perform(K.envelope())
+            if not outcome.ok:
+                busy.append(outcome.detail)
+                return None, outcome.detail
+            return Reading.read(json.loads(json.dumps(outcome.containment))), outcome.detail
+
+    looks = GranterChecker(Asks(), SystemClock())
+    question = ContainmentQuestion(
+        session_id=K.SESSION,
+        decision_id="dc-1",
+        target=TARGET,
+        isolation=K.WIDE,
+        suspension=False,
+        beats=tuple,
+    )
+    with ThreadPoolExecutor(10) as pool:
+        found = list(pool.map(lambda _: looks.look(question).isolation, range(10)))
+    assert found == [Answer(HELD, "isolation_policy_in_place")] * 10
+    assert set(busy) == {"readings_busy"}  # there were more than the granter reads at once

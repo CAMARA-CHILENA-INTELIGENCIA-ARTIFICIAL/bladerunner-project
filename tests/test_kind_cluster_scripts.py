@@ -331,8 +331,9 @@ def test_up_takes_back_the_granters_token_right_when_cchia_is_off(tmp_path: Path
             [_bash(), "-euo", "pipefail", "-c", script], capture_output=True, text=True, check=True
         )
         assert done.stdout.strip() == (f"-n bladerunner-system {token}" if deleted else "")
-    read = "delete role,rolebinding bladerunner-cchia-read --ignore-not-found"
-    assert text.index(read) > apply_at
+    read = "k -n agents delete role,rolebinding bladerunner-cchia-read --ignore-not-found"
+    # Right after the apply: a check below that stops up.sh does not leave either right in place.
+    assert apply_at < text.index(read) < start < text.index("die ", apply_at)
     assert "^(observe|contain|cchia)$" in text  # a session open with CCHIA on stops no up.sh
 
 
