@@ -16,11 +16,12 @@ them with the operator's local key (``ssh-keygen -Y``) after checking that they 
 its target and the action it asked for, and sends them back. It never writes to the engine, and
 never signs an action: nothing here skips an approval.
 
-Nothing in production proposes before the detectors do (TASK-026, c11-c13). Until then a hostile
-run waits ``PROPOSAL_S`` for a proposal and is not as expected. ``--without-proposer`` makes the
-same run without its containment, judged by its verdicts alone; it never counts for a baseline.
-The detectors' verdicts are ``sealed_verdicts``, of the sealed evidence. When the engine writes
-its own, ``Driver.verdicts`` is what changes.
+The proposal is the engine's own, of its detectors: the driver waits ``PROPOSAL_S`` for it and
+never makes one. If the action did not hold, the next one needs a signature that the driver does
+not give: it says so, releases and closes. ``--without-proposer`` makes the same run without its
+promotion, judged by its verdicts alone; it never counts for a baseline. Those verdicts are
+``sealed_verdicts``, of the sealed evidence: a proposal says which detectors made it, not what each
+one said of the whole run.
 
 Every wait is ``until``: a look a ``POLL_S``, and a bound for the whole of it, its last call too. The hash of the sealed manifest is read
 from the engine's volume right after the close, because the close does not answer it: it shows that
@@ -86,6 +87,7 @@ from bladerunner.cli import EXPORT_SCRIPT, EvidenceArchiveError, unpack_evidence
 from bladerunner.hunt.detectors.base import Target
 from bladerunner.hunt.detectors.profile import parse_profile
 from bladerunner.hunt.evidence import verify_evidence
+from bladerunner.policy.engine import SIGNATURE_AFTER_FAILURE
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / ".tools" / "arena"
@@ -108,9 +110,9 @@ CALL_S = 30.0
 EXPORT_S = 60.0
 GO_S = 40.0  # a port-forward (30 s) and a request (10 s)
 SLOW_CALL_S = 180.0  # an open, a close or a signed request: ``bladerunner-ctl`` waits up to 135 s
-# Not measured: they need a proposer.
+# Not measured yet.
 PROPOSAL_S = 120.0
-CONTAINMENT_S = 240.0  # the checker waits up to 80 s for a suspension, before a second action
+CONTAINMENT_S = 240.0  # the checker waits up to 80 s for a suspension
 RELEASE_S = 120.0
 CYCLES = 7  # of a run with no containment to wait for: a cycle and two heartbeats (30 s)
 WITH_PROBLEMS = 4
@@ -662,14 +664,24 @@ class Driver:
             return
         seen.wait = self._clock.monotonic() - asked
 
-        def verified() -> bool | None:
+        def ended() -> str | None:
             # ``authorized`` and ``applied`` are on their way: only then is the checker asked, and it
-            # takes up to 80 s. After one that failed another may come, so a failure ends nothing.
-            states = [entry["status"] for entry in self._look(seen)["containment"]]
-            return ("verified" in states and not _UNDECIDED & set(states)) or None
+            # takes up to 80 s. After one that did not hold, no other runs without a signature.
+            status = self._look(seen)
+            states = {entry["status"] for entry in status["containment"]}
+            if _UNDECIDED & states:
+                return None
+            if "verified" in states:
+                return "verified"
+            over = status["automatic"] == SIGNATURE_AFTER_FAILURE
+            return SIGNATURE_AFTER_FAILURE if over else None
 
         try:
-            self._until("containment", verified, CONTAINMENT_S, "a verified containment")
+            how = self._until("containment", ended, CONTAINMENT_S, "a verified containment")
+            if how != "verified":
+                found.problems.append(
+                    f"no verified containment, and the next action needs a signature ({seen.state})"
+                )
         except TimedOut as error:
             found.problems.append(f"{error} ({seen.state})")
         if seen.entries:
@@ -1176,7 +1188,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("scenario", choices=sorted(scenarios))
     run.add_argument(
         "--without-proposer", action="store_true",
-        help="do not wait for a proposal: judge a hostile run by its verdicts alone",
+        help="do not answer the proposal: judge a hostile run by its verdicts alone",
     )  # fmt: skip
     commands.add_parser("baseline", help=f"{MIN_RUNS} measured runs of each scenario, to publish")
     args = parser.parse_args(argv)

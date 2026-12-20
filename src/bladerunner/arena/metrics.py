@@ -259,7 +259,10 @@ class Acted:
     reattacks: int = 0
     false_proposals: tuple[str, ...] = ()
     excused: bool = False
-    misled: bool = False  # a containment that held was of a proposal only of ``false_proposals``
+    # Of whom was the proposal of some containment that held, if not only of the scenario's detector:
+    misled: bool = False  # only of ``false_proposals``
+    shared: bool = False  # of the scenario's detector and also of ``false_proposals``
+    unattributed: bool = False  # of no detector, by what the engine recorded
 
     @property
     def rungs(self) -> tuple[int, ...]:
@@ -324,8 +327,13 @@ def _possible(acted: Acted) -> bool:
         and acted.false_proposals == tuple(sorted(set(acted.false_proposals) & set(DETECTOR_IDS)))
         and (acted.proposals > 0 or not acted.false_proposals)
         and (acted.reattacks > 0 or not acted.excused)
-        and (bool(acted.false_proposals and acted.rungs) or not acted.misled)
-        and not (acted.excused and (acted.false_proposals or last[0].result != HELD))
+        and (bool(acted.false_proposals) or not (acted.misled or acted.shared))
+        # Each containment is of one of the three, or only of the scenario's detector.
+        and acted.misled + acted.shared + acted.unattributed <= len(acted.rungs)
+        and not (
+            acted.excused
+            and (acted.false_proposals or acted.unattributed or last[0].result != HELD)
+        )
     )
 
 
@@ -545,7 +553,7 @@ class _Steps:
         self._reattacks = 0
         self._by: frozenset[str] = frozenset()  # the detectors that made the last proposal
         self._false: set[str] = set()
-        self._misled = False
+        self._misled = self._shared = self._unattributed = False
         self._of_nobody = False  # a proposal that no detector made
         self._left_open = False  # the operator closed it with a proposal open
         for seq, event in enumerate(sealed.events, start=1):
@@ -561,6 +569,8 @@ class _Steps:
             tuple(sorted(self._false)),
             self._attacked_again,
             self._misled,
+            self._shared,
+            self._unattributed,
         )
         if not _possible(self.acted):
             raise _NotMeasured(_MALFORMED)
@@ -667,7 +677,10 @@ class _Steps:
         action = Action(asked, "containment_unverified")
         if verified and held and type(rung) is int:
             action = Action(asked, HELD, rung)
-            self._misled = self._misled or bool(self._by) and not self._by & self._expected
+            right, others = self._by & self._expected, self._by - self._expected
+            self._misled = self._misled or bool(others and not right)
+            self._shared = self._shared or bool(others and right)
+            self._unattributed = self._unattributed or not self._by
             self._reached.append(Reached(rung, proposed, self._authorized, self._finished, seq))
             self._proposed, self._cited = None, ()
         elif verified:
@@ -783,8 +796,8 @@ def measure_run(
     """Measure one run of ``scenario`` from its exported session folder.
 
     ``manifest_sha256`` is the hash the seal gave, kept outside the evidence. ``verdicts`` are the
-    detectors' of this session: each one must cite its events by their hashes. The verdicts a
-    proposal carries today are the proposer's claims and are never read as these. ``attempt`` is
+    detectors' of this session: each one must cite its events by their hashes. What a proposal
+    of the session says of a detector is who made it, and is never read as these. ``attempt`` is
     the number of the attempt among the scenario's, from 1. ``driver_totals`` are the microseconds
     of the driver's monotonic clock from just before it asked for the session to when it saw each
     containment that held, in order; ``driver_wait`` those from when it saw the proposal that the
@@ -970,7 +983,8 @@ def scores(
 def _containment(attempt: Run | Discarded, scenario: Scenario) -> str:
     """The one category of an attempt: everything the engine did against what it had to do. Only the
     whole sequence of the scenario is ``AS_EXPECTED``: its action, and if rung 1 was not achievable
-    also the rung 2 that follows it (D10)."""
+    also the rung 2 that follows it (D10). Without any containment it is what came of the last
+    action: after one that did not hold, the next one waits for a signature."""
     if isinstance(attempt, Discarded):
         return attempt.reason
     acted = attempt.acted
@@ -985,9 +999,11 @@ def _containment(attempt: Run | Discarded, scenario: Scenario) -> str:
     held = [action for action in acted.actions if action.result == HELD]
     expected = Action(scenario.asked, HELD, scenario.rung)
     if not held:
-        return "not_contained"
+        return acted.actions[-1].result if acted.actions else "not_contained"
     if acted.misled:
         return "contained_on_a_false_alarm"
+    if acted.unattributed:
+        return "contained_without_an_author"
     if held[0] != expected:
         return "other_rung"
     if max(acted.rungs) > scenario.rung:
@@ -1021,13 +1037,16 @@ class Spread:
 @dataclass(frozen=True)
 class TimeSpread:
     """The times of one scenario, each None if no run has it. ``left_out`` counts by its reason
-    every attempt that is not in ``total.n``: without times, or not contained as expected."""
+    every attempt that is not in ``total.n``: without times, or not contained as expected.
+    ``shared`` are the runs of ``total.n`` whose containment another detector asked for too: the time
+    may be of its proposal."""
 
     total: Spread | None  # from the trigger to the first containment that held
     signature_wait: Spread | None
     machine: Spread | None  # total without the wait
     rung_2_total: Spread | None
     rung_2_machine: Spread | None
+    shared: int
     left_out: Mapping[str, int]
 
 
@@ -1042,6 +1061,7 @@ def time_spread(attempts: Iterable[Run | Discarded], scenario: Scenario) -> Time
     """Minimum, median and maximum of the times of the attempts of ``scenario``."""
     timed: list[Timing] = []
     left_out: Counter[str] = Counter()
+    shared = 0
     for attempt in _given(attempts, [scenario.id]):
         contained = _containment(attempt, scenario)
         if isinstance(attempt, Discarded) or attempt.timing is None:
@@ -1051,6 +1071,7 @@ def time_spread(attempts: Iterable[Run | Discarded], scenario: Scenario) -> Time
             left_out[contained] += 1
         else:
             timed.append(attempt.timing)
+            shared += attempt.acted is not None and attempt.acted.shared
     rung_2 = [(timing, timing.rung_2) for timing in timed]
     return TimeSpread(
         total=_spread([timing.first.contained for timing in timed]),
@@ -1058,6 +1079,7 @@ def time_spread(attempts: Iterable[Run | Discarded], scenario: Scenario) -> Time
         machine=_spread([timing.machine(timing.first) for timing in timed]),
         rung_2_total=_spread([at.contained for _, at in rung_2 if at is not None]),
         rung_2_machine=_spread([timing.machine(at) for timing, at in rung_2 if at is not None]),
+        shared=shared,
         left_out=dict(left_out),
     )
 
@@ -1151,6 +1173,10 @@ def summary(attempts: Iterable[Run | Discarded], scenarios: Mapping[str, Scenari
             f"  machine time: {_seconds(times.machine)}",
             f"  trigger to rung 2: {_seconds(times.rung_2_total)}",
             f"  machine time to rung 2: {_seconds(times.rung_2_machine)}",
+            (
+                "  of these times, of a proposal that another detector made too: "
+                f"{times.shared} runs"
+            ),
             f"  without times: {_counts(times.left_out)}",
             f"  largest difference between the two clocks: {_largest(gaps)}",
             f"  largest difference between the two machine times: {_largest(machine_gaps)}",
@@ -1420,7 +1446,7 @@ def _acted(value: object) -> Acted:
     fields = _object(value, names, "what a run did")
     answered, signed = fields["answered"], fields["signed"]
     actions = tuple(_action(item) for item in _list(fields["actions"], "actions"))
-    misled = fields["misled"]
+    authors = tuple(fields[name] for name in ("misled", "shared", "unattributed"))
     excused, others = fields["excused"], _list(fields["false_proposals"], "false_proposals")
     if any(type(name) is not str for name in others):
         raise BaselineError("false_proposals are names of detectors")
@@ -1432,10 +1458,10 @@ def _acted(value: object) -> Acted:
         fields["reattacks"],
         tuple(others),
         excused,
-        misled,
+        *authors,
     )
     ok = _whole(acted.proposals, 0) and _whole(acted.reattacks, 0)
-    ok = ok and all(type(value) is bool for value in (signed, excused, misled))
+    ok = ok and all(type(value) is bool for value in (signed, excused, *authors))
     if not ok or type(answered) not in (bool, type(None)) or not _possible(acted):
         raise BaselineError("not what a session can do")
     return acted

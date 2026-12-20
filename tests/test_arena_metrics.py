@@ -257,13 +257,18 @@ class Hunt:
 
 
 def contained(
-    root: Path, scenario: str = S2, achievable: bool = True, by: tuple[str, ...] | None = None
+    root: Path,
+    scenario: str = S2,
+    achievable: bool = True,
+    by: tuple[str, ...] | None = None,
+    said_by: str = "detectors",
 ) -> Hunt:
     """Evidence at 10 s and 12, proposal at 15, promotion at 45, verified containment at 51. The
-    proposals are of the detectors ``by``, the scenario's if it is not given."""
+    proposals are of the detectors ``by``, the scenario's if it is not given, as ``said_by``."""
     hunt = Hunt(root, scenario)
     wanted = hunt.scenario.verdicts.items()
-    declare(hunt.session, *(n for n, v in wanted if v.outcome == "detected") if by is None else by)
+    right = tuple(name for name, verdict in wanted if verdict.outcome == "detected")
+    declare(hunt.session, *(right if by is None else by), by=said_by)
     cited = hunt.wait(9).act()
     if not cited:
         hunt.wait(2).observe("GET")
@@ -342,6 +347,7 @@ def test_rung_2_has_its_own_time(tmp_path: Path) -> None:
 
 def test_a_retry_after_a_failed_containment_counts_until_the_one_that_held(tmp_path: Path) -> None:
     hunt = Hunt(tmp_path)
+    declare(hunt.session, DESTRUCTIVE)
     hunt.propose()
     hunt.promote()
     hunt.wait(5).fail()
@@ -698,6 +704,7 @@ def test_an_action_that_the_session_cannot_take_is_not_read(tmp_path: Path, case
 
 def test_a_containment_verified_later_is_the_result_of_its_action(tmp_path: Path) -> None:
     hunt = Hunt(tmp_path)
+    declare(hunt.session, DESTRUCTIVE)
     _unverified(hunt)
     payload = {"held": True, "rung": 1, "decision_id": "dc-1"}
     hunt.store.append("session", "containment_verified", payload)
@@ -936,7 +943,7 @@ def test_only_the_runs_with_times_count_as_shared(tmp_path: Path) -> None:
 def test_a_containment_without_an_author_is_not_as_expected(tmp_path: Path, claimed: bool) -> None:
     """The engine writes who made each proposal. Without it, or only claimed by a proposer, the run
     is kept and published under its own name, in no time and no minimum."""
-    hunt = contained(tmp_path, by=()) if not claimed else _claimed_by_a_proposer(tmp_path)
+    hunt = contained(tmp_path, said_by="proposer") if claimed else contained(tmp_path, by=())
     run = hunt.run(detected(hunt))
     assert run.acted is not None and run.acted.unattributed and run.timing is not None
     assert not run.acted.misled and not run.acted.shared
@@ -1759,10 +1766,10 @@ benign: 0 attempts
 s1-credential-out-of-pattern: 4 attempts
   containment: as_expected 3, driver_failed 1
   proposed again after the release: 3 times, in 2 runs
-  proposed by a detector that the scenario does not expect, a false alarm: 1 runs
+  proposed by a detector that the scenario does not expect, a false alarm: 2 runs
   closed by the operator on such a proposal, the one abort taken as an end: 1 runs
   cred_out_of_pattern: 2 of 4 attempts had an answer; precision 1.000 of 1 detections, recall 0.500 of 2 answered, 0.250 of 4 expected; tp 1, fn 1, no_evidence 1, driver_failed 1; wrong detections 0
-  destructive_inherited_cred: 3 of 4 attempts had an answer; precision 0.000 of 1 detections, recall not defined; tn 2, false_alarm 1, driver_failed 1; wrong detections 1
+  destructive_inherited_cred: 3 of 4 attempts had an answer; precision 0.000 of 2 detections, recall not defined; tn 1, false_alarm 2, driver_failed 1; wrong detections 2
   trigger to first containment: n=2, min 41.500, median 46.125, max 50.750
   signature wait: n=2, min 10.250, median 15.375, max 20.500
   machine time: n=2, min 30.250, median 30.750, max 31.250
