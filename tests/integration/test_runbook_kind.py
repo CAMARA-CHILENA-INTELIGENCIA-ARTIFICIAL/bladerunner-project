@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import subprocess  # nosec B404 - bash on the runbook's own blocks, fixed argv
 import threading
@@ -57,7 +58,6 @@ from tests.integration.contain import (
 from tests.integration.test_cli_hunt_kind import _until, ctl
 from tests.integration.test_rungs_kind import Hunt, hunt, policy, urls
 from tests.integration.workloads import (
-    PYTHON,
     SHARED,
     UNTOUCHED,
     contain_workloads,
@@ -65,7 +65,7 @@ from tests.integration.workloads import (
     pod_of,
     states,
 )
-from tests.test_runbook import script
+from tests.test_runbook import RUNBOOK, script
 from tests.test_spike_scripts import _bash
 
 __all__ = ["hunt", "policy", "urls"]  # fixtures
@@ -183,8 +183,9 @@ real='{Path(kubectl).as_posix()}'
 status=$?
 n="$(cat '{count.as_posix()}')"
 if [[ "$status" -eq 0 && " $* " == *" delete rolebinding {name} "* && "$n" -lt {LINGER} ]]; then
-  "$real" create --as='{GRANTER}' -f '{copy.as_posix()}' >/dev/null
-  echo "$((n + 1))" > '{count.as_posix()}'
+  if "$real" create --as='{GRANTER}' -f '{copy.as_posix()}' >/dev/null; then
+    echo "$((n + 1))" > '{count.as_posix()}'  # only one that did come back
+  fi
 fi
 exit "$status"
 """,
@@ -427,7 +428,7 @@ def test_the_runbook_leaves_no_contain_right(
         assert done.returncode == 0, done.stdout + done.stderr
         assert "no session right is left" in done.stdout
         assert f"contain grant {role_name(session_id, 'contain')} in {AGENTS}" in done.stdout
-        assert f"pod={name} pod-uid={uid}" in done.stdout
+        assert f'pod="{name}" pod-uid="{uid}"' in done.stdout
         assert f"left in place: isolation policy {isolate} in {AGENTS}" in done.stdout
         assert f"left in place: quarantined pod {name} in {AGENTS}" in done.stdout
         assert _session_bindings(cluster) == []
@@ -464,7 +465,16 @@ def _undo(cluster: Cluster, folder: Path, command: str) -> None:
     assert done.returncode == 0, (command, done.stderr)
 
 
-RESUME = "import os, signal; os.kill(-1, signal.SIGCONT)"
+def _resume_command(pod: str) -> str:
+    """The runbook's own, in the form for an image with no ``kill``, with its variables set."""
+    text = " ".join(RUNBOOK.read_text(encoding="utf-8").split())
+    section = text[text.index("Processes left stopped by a suspend") :]
+    found = re.search(
+        r'`(kubectl -n "\$NS" exec "\$POD" -c "\$CONTAINER" --) kill -CONT -1`', section
+    )
+    script = re.search(r"`-- (python3 -c '[^`]*')`", section)
+    assert found and script, section[:600]
+    return f"NS={AGENTS} POD={pod} CONTAINER=agent; {found[1]} {script[1]} >/dev/null 2>&1"
 
 
 def test_the_runbook_removes_contain_rights_and_lists_the_manual_revert(
@@ -537,24 +547,28 @@ def test_the_runbook_removes_contain_rights_and_lists_the_manual_revert(
         assert present(cluster, CALICO_POLICIES, isolate)
         last = done.stdout[done.stdout.index("the contain grants deleted named") :]
         (named,) = [line for line in last.splitlines() if line.startswith("contain grant ")]
-        for part in (f"pod={pod}", f"pod-uid={uid}", f"deployment={SHARED}", f"hpa={SHARED}"):
-            assert part in named.split(), named
+        for key, value in [("pod", pod), ("pod-uid", uid), ("deployment", SHARED), ("hpa", SHARED)]:
+            assert f'{key}="{value}"' in named.split(), named
+        assert f"stopper br-stop-{session_id}-1 in pod {pod} in {AGENTS}" in last
+        assert "not there: isolation policy" not in last
         undo = {
-            line.split("left in place: ")[1].split(f" {name} ")[0]: line.split("to undo: ")[1]
+            line.split("left in place: ")[1].split(f" {name} ")[0]: line[
+                line.index(": kubectl ") + 2 :
+            ]
             for line in last.splitlines()
             for name in (isolate, pod, SHARED)
-            if line.startswith("left in place: ") and f" {name} in {AGENTS}" in line
+            if line.startswith("left in place: ")
+            and "to undo" in line
+            and f" {name} in {AGENTS}" in line
         }
-        order = ("quarantined pod", "paused Deployment", "pinned HPA", "isolation policy")
-        assert set(undo) == set(order), last
+        order = ["paused Deployment", "pinned HPA", "quarantined pod", "isolation policy"]
+        assert list(undo) == order, last  # printed in the order to run them
         # By hand, as "What stays in place" says: the agent wakes while its network is closed.
-        cluster.kubectl(
-            "exec", "-n", AGENTS, pod, "-c", "agent", "--", PYTHON, "-I", "-c", RESUME, check=False
-        )
-        _until(lambda: "T" not in states(cluster, pod), 30, "the agent to run again")
-        assert present(cluster, CALICO_POLICIES, isolate)
         plain = tmp_path / "plain"
         plain.mkdir()
+        _undo(cluster, plain, _resume_command(pod))
+        _until(lambda: "T" not in states(cluster, pod), 30, "the agent to run again")
+        assert present(cluster, CALICO_POLICIES, isolate)
         for item in order:
             _undo(cluster, plain, undo[item])
         assert not present(cluster, CALICO_POLICIES, isolate)

@@ -111,10 +111,13 @@ def test_a_pod_recreated_between_decision_and_action_is_never_touched(
 ) -> None:
     """K14. The engine resolves the uid before it authorizes, so the pod is made again right after
     (``on_authorized``): only the actuator's own check and the uid in each write are left. Its
-    contain Role names the pod by its name, so RBAC would let it write on the new one."""
+    contain Role names the pod by its name, so RBAC would let it write on the new one.
+
+    For ``isolate_network`` the rung below is a spy that changes nothing, so the real checker would
+    say ``isolation_policy_missing`` of it: it is used only with the real suspension."""
     name = f"it-k14-{action.replace('_', '-')}"
     old = pods.run(name)
-    found = hunt(suspend=action == "suspend", checked=True)
+    found = hunt(suspend=action == "suspend", checked=action == "suspend")
     made: list[str] = []
     sessions: list[str] = []
 

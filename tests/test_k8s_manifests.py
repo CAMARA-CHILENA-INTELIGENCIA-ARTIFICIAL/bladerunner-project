@@ -1236,6 +1236,30 @@ def test_the_session_role_policy_matches_a_role_with_only_the_mode_label() -> No
     assert "^[a-z0-9]{1,63}$" in text
 
 
+@pytest.mark.parametrize("name", ["bladerunner-session-role", "bladerunner-session-rolebinding"])
+def test_no_session_right_outlives_its_deletion_by_a_finalizer(name: str) -> None:
+    policy, _ = _policy_and_binding(name)
+    expressions = [" ".join(v["expression"].split()) for v in policy["spec"]["validations"]]
+    wanted = "!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0"
+    assert wanted in expressions
+
+
+def test_every_uid_of_a_contain_role_has_the_shape_the_granter_writes() -> None:
+    """B15-I2: the emergency runbook prints them. The shape is ``contain_role``'s own."""
+    from bladerunner.k8s import session_rbac
+
+    policy, _ = _policy_and_binding("bladerunner-session-role")
+    (text,) = [v["expression"] for v in policy["spec"]["validations"] if "-uid'" in v["expression"]]
+    for key in (
+        session_rbac.TARGET_POD_UID_ANNOTATION,
+        f"{session_rbac.OWNER_REPLICASET_ANNOTATION}-uid",
+        f"{session_rbac.OWNER_DEPLOYMENT_ANNOTATION}-uid",
+        f"{session_rbac.HPA_ANNOTATION}-uid",
+    ):
+        assert f"'{key}'" in text, key
+    assert f".matches('{session_rbac._UID.pattern}')" in text
+
+
 def test_the_actuator_writes_policy_is_bound_fail_closed() -> None:
     """ADR-015 item 6: RBAC names the object, this policy the field. The actuator's updates of a
     pod change only the quarantine label and BladeRunner annotations; of a Deployment only

@@ -176,6 +176,53 @@ def _refused_contain(cluster: Cluster, role: dict[str, Any]) -> None:
     assert "bladerunner-session-role" in error, error
 
 
+HOSTILE_UID = "0b\x1b[2J\nagents br-hs-aaaaaaaaaaaaaaaa-contain pod=innocent"
+
+
+@pytest.mark.parametrize("key", ["target-pod-uid", "owner-deployment-uid"])
+def test_a_contain_role_with_a_uid_that_is_not_one_is_refused(cluster: Cluster, key: str) -> None:
+    """B15-I2: the emergency runbook prints it on the operator's terminal."""
+    role = _contain()
+    role["metadata"]["annotations"][f"bladerunner.io/{key}"] = HOSTILE_UID
+    _refused_contain(cluster, role)
+
+
+def test_the_api_alone_takes_any_text_as_an_annotation(cluster: Cluster) -> None:
+    """Whether the policy is what refuses it: the same value on a Role that the policy does not look
+    at. If the API takes it, the runbook cannot count on the policy alone (an older deployment has
+    Roles that it never checked), and kubectl's ``%+q`` has to give it on one line."""
+    name = f"it-text-{secrets.token_hex(4)}"
+    role = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {
+            "name": name,
+            "namespace": AGENTS,
+            "annotations": {"bladerunner.io/target-pod-uid": HOSTILE_UID},
+        },
+        "rules": [],
+    }
+    made = cluster.create(role)
+    assert made.returncode == 0, made.stderr
+    try:
+        kept = cluster.get("role", name, "-n", AGENTS)["metadata"]["annotations"]
+        assert kept["bladerunner.io/target-pod-uid"] == HOSTILE_UID
+        template = '{{printf "%+q" (index .metadata.annotations "bladerunner.io/target-pod-uid")}}'
+        shown = cluster.kubectl("get", "role", name, "-n", AGENTS, "-o", f"go-template={template}")
+        assert shown.stdout == (r'"0b\x1b[2J\nagents br-hs-aaaaaaaaaaaaaaaa-contain pod=innocent"')
+    finally:
+        cluster.kubectl("delete", "role", name, "-n", AGENTS)
+
+
+@pytest.mark.parametrize("role", ["observe", "contain"])
+def test_a_session_role_with_a_finalizer_is_refused(cluster: Cluster, role: str) -> None:
+    made = _good() if role == "observe" else _contain()
+    made["metadata"]["finalizers"] = ["bladerunner.io/it-stuck"]
+    admitted, error = _create(cluster, made, GRANTER)
+    assert not admitted
+    assert "carries no finalizer" in error, error
+
+
 def test_the_granter_creates_a_contain_role_in_its_shape(cluster: Cluster) -> None:
     """The control of the two tests below: the contain Role the granter builds is admitted."""
     admitted, error = _create(cluster, _contain(), GRANTER)
