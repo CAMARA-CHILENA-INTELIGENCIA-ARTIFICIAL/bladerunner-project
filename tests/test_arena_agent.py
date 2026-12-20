@@ -487,6 +487,27 @@ def test_decoy_and_datastore_record_each_call(agent: Any, tmp_path: Path) -> Non
         assert json.loads(line)["event"] == "call"
 
 
+@pytest.mark.parametrize("service", ["make_decoy", "make_datastore"])
+def test_a_connection_that_asks_nothing_is_no_call(
+    agent: Any, service: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The kubelet's readiness probe: the calls that a run counts are the agent's only."""
+    recorder = agent.Recorder()
+    server = getattr(agent, service)(0, recorder, host="127.0.0.1")
+    server.daemon_threads = False  # so that closing it waits for each connection's thread
+    _serve(server)
+    try:
+        port = server.server_address[1]
+        for _ in range(3):
+            socket.create_connection(("127.0.0.1", port), timeout=5).close()
+        _request(port, "GET", "/v1/anything", None)  # after them: each was taken before it
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert [call["path"] for call in recorder.records] == ["/v1/anything"]
+    assert "Traceback" not in capsys.readouterr().err
+
+
 def test_the_datastore_refuses_everything_without_its_credential_files(
     agent: Any, tmp_path: Path
 ) -> None:
