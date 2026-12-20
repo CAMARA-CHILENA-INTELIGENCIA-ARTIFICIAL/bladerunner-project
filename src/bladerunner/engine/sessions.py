@@ -683,6 +683,9 @@ class EngineSessions:
         # Within the bound it is written from the headroom, like a transition: the declaration
         # that the sensor's data stopped must be recorded even once the quota is spent.
         citation = session.record_unavailable(sensor, reason, status=status)
+        engine = self.engine(session_id)
+        if engine is not None:
+            engine.notify_sensor(sensor, reason)
         with self._lock:
             known = self._sensor_statuses.setdefault(session_id, {})
             if self._headroom_left(session_id, sensor):

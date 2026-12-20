@@ -151,6 +151,7 @@ class _ReleaseTurn:
         _watch: Watch | None
 
         def _bound(self) -> tuple[HuntSession, EngineBinding]: ...
+        def _notify_release(self, complete: bool) -> None: ...
         def _contain_refusal(self, session: HuntSession, session_id: str) -> str | None: ...
         def _order(
             self,
@@ -313,6 +314,7 @@ class _ReleaseTurn:
             )
             return ReleaseResult(plan.release_id, False, detail, recorded=False)
         self._disarm(read, known=known, complete=complete)
+        self._notify_release(complete)
         # What was found absent may come after: an action nobody answered for.
         released = {POLICY_RELEASED: "policy", LABEL_RELEASED: "label"}
         released |= {POLICY_ABSENT: "policy", LABEL_ABSENT: "label"}

@@ -201,6 +201,22 @@ def _would_run(answer: Mapping[str, Any]) -> str:
     return f"promoting runs {found.get('proposal_id')} at once: {what}{why}"
 
 
+def _to_know(answer: Mapping[str, Any]) -> list[str]:
+    """What whoever signs must see apart from the bytes: each containment that does not hold for
+    sure, and the last notice. The engine's JSON, escaped: nothing of it reaches the terminal raw."""
+    found = answer.get("containment")
+    shaky = [
+        entry
+        for entry in (found if isinstance(found, list) else [])
+        if isinstance(entry, dict) and entry.get("status") != "verified"
+    ]
+    lines = [f"containment: {json.dumps(entry, sort_keys=True)}" for entry in shaky]
+    notice = answer.get("notice")
+    if isinstance(notice, dict):
+        lines.append(f"last notice: {json.dumps(notice, sort_keys=True)}")
+    return lines
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -241,6 +257,8 @@ def main(
     if getattr(args, "request", False) and isinstance(result, dict):
         if kind == "session.promotion_request":
             print(f"bladerunner-ctl: {_would_run(result)}", file=sys.stderr)
+        for line in _to_know(result):
+            print(f"bladerunner-ctl: {line}", file=sys.stderr)
         sys.stdout.write(str(result.get("request", "")))  # the exact bytes to sign
         return 0
     print(json.dumps(result, sort_keys=True))

@@ -83,6 +83,7 @@ from bladerunner.engine.sessions import (
     busy_as_a_code,
 )
 from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.notices import AUTHORIZED, ENDED
 from bladerunner.hunt.promotion import PromotionRejected
 from bladerunner.hunt.proposals import PROPOSAL_ID, ApprovalRequest, TargetRef
 from bladerunner.hunt.release import (
@@ -114,6 +115,7 @@ from bladerunner.policy.engine import (
     PolicyEngine,
 )
 from bladerunner.policy.models import Decision, Outcome, Rung
+from bladerunner.policy.notices import CHANNEL_FAILED
 from bladerunner.policy.release_turn import NOT_STARTED
 
 logger = logging.getLogger(__name__)
@@ -151,7 +153,8 @@ Notice = Callable[[str, str, Decision, Mapping[str, object] | None], None]
 def _no_notice(
     session_id: str, moment: str, decision: Decision, action: Mapping[str, object] | None
 ) -> None:
-    """Nobody is told: the notice of an action (D41) goes here."""
+    """Nobody is told outside the cluster (TASK-032). The engine tells the operator itself, in its
+    log, the evidence and ``hunt status`` (``policy.notices``)."""
 
 
 def _in_thread(job: Callable[[], None]) -> None:
@@ -222,6 +225,12 @@ def _decision(decision: Decision) -> dict[str, object]:
         "reasons": list(decision.reasons),
         "requires_signature": decision.requires_signature,
     }
+
+
+def _why_signed(decision: Decision) -> str:
+    """Why a decision needs a signature, as the policy engine says it."""
+    found = [reason for reason in decision.reasons if reason.startswith("signature_required")]
+    return next(iter((*found, *decision.reasons)), "signature_required")
 
 
 class Operations:
@@ -360,6 +369,7 @@ class Operations:
             "proposal_id": None if proposal is None else proposal.proposal_id,
             "containment": session.containment,
             "release": session.release,
+            "notice": session.notice,  # the operator's last one (D41)
             "outcomes": outcomes,
             "detectors": self._sessions.detectors_state(info.session_id),
             "detections": [{"event": at, "detector": name} for at, name in session.detections],
@@ -471,6 +481,7 @@ class Operations:
         signed = self._sessions.policy.signature_required_rungs
         return {
             **asked,
+            **self._told(session),
             "proposal": None if proposal is None else proposal.model_dump(mode="json"),
             "runs_at_once": proposal is not None
             and proposal.rung <= Rung.ISOLATE
@@ -547,7 +558,17 @@ class Operations:
             session_expires_at=session.expires_at,
             applied=applied,
         )
-        return {"request": data.decode("ascii"), "applied": list(applied)}
+        return {
+            "request": data.decode("ascii"),
+            "applied": list(applied),
+            **self._told(session),
+        }
+
+    @staticmethod
+    def _told(session: HuntSession) -> dict[str, object]:
+        """What whoever signs is shown, apart from the bytes: how each containment stands, with its
+        losses and doubts, and the last notice."""
+        return {"containment": session.containment, "notice": session.notice}
 
     def release(self, args: Mapping[str, object]) -> object:
         """Release the containment, if a person with the right signed it. See the module."""
@@ -652,7 +673,7 @@ class Operations:
             "proposal": record.model_dump(mode="json"),
             # A loss does not lower the ladder: whoever signs the next rung is shown it, and the
             # checkpoint they sign comes after it in the evidence.
-            "containment": session.containment,
+            **self._told(session),
             "checkpoint_seq": checkpoint.seq,
             "request": data.decode("ascii"),
         }
@@ -678,11 +699,13 @@ class Operations:
                 refused = self._act(session_id, engine, decision, approvals)
                 if refused is not None:
                     self._not_settled(session_id, engine, decision, "start", refused)
+                    engine.notify_signature(proposal_id, refused)
 
             if not self._start(session_id, act):
                 executing = False
                 self._refused(session_id, proposal_id, THREAD_NOT_STARTED)
                 self._not_settled(session_id, engine, decision, "start", THREAD_NOT_STARTED)
+                engine.notify_signature(proposal_id, THREAD_NOT_STARTED)
         answer = {**summary, "executing": executing}
         if decision.outcome is Outcome.EXECUTE and not executing:
             # Not used either way: the engine runs it, or no thread started and it can be sent again.
@@ -722,7 +745,10 @@ class Operations:
             self._give_back(session_id, engine, proposal_id, NOT_DECIDED)
             return
         self._outcome(session_id, proposal_id, decision=_decision(decision), action=None)
-        if decision.outcome is not Outcome.EXECUTE or decision.requires_signature:
+        if decision.requires_signature:  # nobody else says that it waits for a person
+            engine.notify_signature(proposal_id, _why_signed(decision))
+            return
+        if decision.outcome is not Outcome.EXECUTE:
             return
         refusal = self._sessions.contain_refusal(session_id)
         if refusal is not None:
@@ -783,6 +809,8 @@ class Operations:
             engine.automatic_over(proposal_id, reason)
         except Exception as exc:  # noqa: BLE001 - it closed or moved on meanwhile
             logger.warning("%s: not written: %s", session_id, type(exc).__name__)
+        else:
+            engine.notify_signature(proposal_id, reason)
 
     @staticmethod
     def _not_started(
@@ -805,12 +833,19 @@ class Operations:
             logger.warning("%s: not written: %s", session_id, type(exc).__name__)
 
     def _tell(
-        self, session_id: str, moment: str, decision: Decision, action: Mapping[str, object] | None
+        self,
+        session_id: str,
+        engine: PolicyEngine,
+        moment: str,
+        decision: Decision,
+        action: Mapping[str, object] | None,
     ) -> None:
+        engine.notify_action(moment, decision, action)
         try:
             self._notice(session_id, moment, decision, action)
         except Exception as exc:  # noqa: BLE001 - whoever is told never stops an action
             logger.error("%s: the notice failed: %s", session_id, type(exc).__name__)
+            engine.notice_failed(moment, CHANNEL_FAILED)
 
     def _act(
         self,
@@ -827,11 +862,11 @@ class Operations:
 
         def told() -> None:
             authorized.append(True)
-            self._tell(session_id, "authorized", decision, None)
+            self._tell(session_id, engine, AUTHORIZED, decision, None)
 
         def ended(action: Mapping[str, object]) -> None:
             self._outcome(session_id, proposal_id, action=action)
-            self._tell(session_id, "ended", decision, action)
+            self._tell(session_id, engine, ENDED, decision, action)
 
         try:
             result = engine.execute(decision, approvals, on_authorized=told)
@@ -860,6 +895,11 @@ class Operations:
         action["verification"] = (
             "unverified" if not verified.checked else "held" if verified.held else "failed"
         )
+        action |= {
+            "code": verified.code,
+            "rung": int(verified.rung),  # the one reached: 2 for a suspend that only isolated
+            "suspension": verified.suspension,
+        }
         if verified.held:
             try:
                 engine.continue_hunt(decision)  # where it can be released, or go up a rung
