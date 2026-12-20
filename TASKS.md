@@ -464,7 +464,7 @@
 
 ### M3 — Phase 3: validation and release
 
-### [TASK-035] Repeat the verification of a containment within its deadline
+### [TASK-036] Repeat the verification of a containment within its deadline
 - **Type:** feature
 - **Milestone:** M2
 - **Priority:** medium
