@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from bladerunner.hunt.clock import Clock
-    from bladerunner.hunt.proposals import NonceConsumer, PolicyRef, ProposalRecord
+    from bladerunner.hunt.proposals import NonceConsumer, PolicyRef, ProposalRecord, TargetRef
     from bladerunner.hunt.session import ApprovalCheck, ApprovalContext, Mode, SessionInfo
 
     T = TypeVar("T")
@@ -116,6 +116,7 @@ class _EngineGate:
         _stored: int
         _decisions: int
         _executable: dict[str, str]
+        _releasing: str | None
         _spent_decisions: set[str]
 
         @property
@@ -165,6 +166,13 @@ class _EngineGate:
             self, type: str, reason: str, actor: str, detail: str = ""
         ) -> None: ...
         def _approval_context(self) -> ApprovalContext: ...
+        def _note_applied(
+            self,
+            decision_id: str,
+            target: TargetRef,
+            notes: Sequence[str],
+            signal: bool | None,
+        ) -> None: ...
         def _settle(
             self,
             check: ApprovalCheck,
@@ -670,6 +678,8 @@ class _EngineGate:
         self._apply_ttl()
         self._check_binding(binding, actor, "authorize")
         self._check_transition(Event.AUTHORIZE, actor)
+        if self._releasing is not None:
+            self._refuse("a release is in progress", actor, "authorize")
         fields = self._checked_decision(decision, actor, "authorize")
         decision_id = cast(str, fields["decision_id"])
         if (
@@ -801,6 +811,8 @@ class _EngineGate:
             active.entry["status"] = "authorized"
         else:
             active.entry["status"] = "applied" if ok else "apply_failed"
+        if active.entry["status"] != "apply_failed" and self._proposal is not None:
+            self._note_applied(active.decision_id, self._proposal.target, notes, signal_sent)
         return self._reached(Event.ACTION_FINISHED)
 
     def _engine_verified(

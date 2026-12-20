@@ -15,16 +15,20 @@ The first failure wins, so an approval that fails several checks reports the ear
    ``two_person_missing``.
 3. The proposal: ``wrong_session``, ``wrong_proposal``, ``wrong_action`` (also an ``extend_ttl``
    payload, which only ``extend_ttl`` takes, and a ``promote_enforce`` payload, which only
-   ``promote`` takes), ``wrong_rung`` (also ``skip_from_rung`` and its
+   ``promote`` takes, and a ``release_containment`` payload, which only a release takes),
+   ``wrong_rung`` (also ``skip_from_rung`` and its
    justification), ``wrong_target``, ``wrong_session_expiry`` (an extension whose
    ``session_expires_at`` is not the expiry that this extension would give, or a promotion whose
    ``session_expires_at`` is not the session's current expiry), ``already_promoted`` (a
    ``promote_enforce`` payload for a session already in ``enforce``),
+   ``wrong_containment`` (a release whose ``applied`` is not what the session holds applied),
    ``corroborations_mismatch`` (``corroborations_sha256`` is not the hash of the verdicts that
    the proposal's ``proposal_opened`` holds in the evidence, or that event is not one; an event
    that cannot be read is ``evidence_unreadable``).
 4. The object: ``target_unresolved`` (the resolver failed: the UID is unknown, which is never the
-   signed one), ``target_recreated`` (another uid, or no object).
+   signed one), ``target_recreated`` (another uid, or no object;
+   for a release, a uid other than the one its actions were applied to in the evidence: the
+   resolver is not asked, so it is good after the pod was replaced).
 5. The evidence: ``checkpoint_not_found``, ``checkpoint_superseded``, ``evidence_unreadable`` (an
    event that cannot be read, such as a deleted session folder), ``evidence_changed`` (the hash on
    disk is not the signed one, the chain is broken, or a later event is not valid),
@@ -57,6 +61,7 @@ class ReasonCode(str, Enum):
     WRONG_TARGET = "wrong_target"
     WRONG_SESSION_EXPIRY = "wrong_session_expiry"
     ALREADY_PROMOTED = "already_promoted"
+    WRONG_CONTAINMENT = "wrong_containment"
     CORROBORATIONS_MISMATCH = "corroborations_mismatch"
     TARGET_UNRESOLVED = "target_unresolved"
     TARGET_RECREATED = "target_recreated"

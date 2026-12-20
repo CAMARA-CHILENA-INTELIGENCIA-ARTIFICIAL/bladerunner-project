@@ -216,3 +216,40 @@ def test_the_controller_relays_session_busy_and_ctl_says_why(
     err = capsys.readouterr().err
     assert "refused: session_busy" in err
     assert "CCHIA" in err and "abort" in err  # what it means, and what still works
+
+
+def test_hunt_release_prints_the_bytes_to_sign_and_reads_them_signed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """As ``hunt promote`` (ADR-016 item 9): the signature is made elsewhere."""
+    import io
+
+    seen: list[tuple[str, object, float]] = []
+
+    def fake_call(conn: object, kind: str, args: object, *, deadline_s: float) -> object:
+        seen.append((kind, args, deadline_s))
+        return {"request": "{the bytes}", "release_id": "rl-1"}
+
+    monkeypatch.setattr(ctl, "call", fake_call)
+    base = ["hunt", "release", SID, "--actor", "carol"]
+    signature = "-----BEGIN SSH SIGNATURE-----\nx\n"
+    for how, stdin in (("--request", b""), ("--signed", f"{{}}\n{signature}".encode())):
+        ends = socket.socketpair()
+        try:
+            assert ctl.main([*base, how], connect=lambda e=ends: e[0], stdin=io.BytesIO(stdin)) == 0
+        finally:
+            ends[1].close()
+        if how == "--request":
+            assert capsys.readouterr().out == "{the bytes}"
+    who = {"session_id": SID, "actor": "carol"}
+    assert seen == [
+        ("session.release_request", who, ctl.DEADLINE_S),
+        (
+            "session.release",
+            {**who, "request": "{}\n", "signatures": [signature]},
+            ctl.SIGNED_DEADLINE_S,
+        ),
+    ]
+    for wrong in (base, [*base, "--request", "--signed"]):
+        with pytest.raises(SystemExit):
+            ctl.main(wrong)

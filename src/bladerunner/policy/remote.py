@@ -47,6 +47,7 @@ from bladerunner.policy.actuators import (
 from bladerunner.policy.capability import (
     ACTION_DEADLINE_S,
     ACTUATOR_CLIENT_TIMEOUT_S,
+    RELEASE_ACTION,
     SUSPEND_ACTION,
     SUSPEND_DEADLINE_S,
 )
@@ -67,6 +68,8 @@ CONNECT_TIMEOUT_S: Final = 5.0
 # policy loader's floor of ``containing_s`` counts it (Lb9 review I2).
 CANCEL_TIMEOUT_S: Final = 2.0
 CANCEL_UNANSWERED_MAX_S: Final = 3 * CANCEL_TIMEOUT_S
+# The order of a release never left: nothing was undone.
+RELEASE_NOT_SENT: Final = "release_not_sent"
 # The order was sent, or may have been, and no usable answer came: it may have been applied.
 REMOTE_UNANSWERED: Final = "partial_remote_unanswered"
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -74,7 +77,7 @@ _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 def action_wait_s(action: str) -> float:
     """How long the engine waits for the answer to ``action``."""
-    return SUSPEND_WAIT_S if action == SUSPEND_ACTION else ACTION_WAIT_S
+    return SUSPEND_WAIT_S if action in (SUSPEND_ACTION, RELEASE_ACTION) else ACTION_WAIT_S
 
 
 class NotSent(ConnectionError):
@@ -290,3 +293,25 @@ class RemoteActuator(GuardedActuator):
             logger.error("%s: no usable answer from the actuator process", order.decision_id)
             return ActionResult(order.decision_id, self.action, False, REMOTE_UNANSWERED)
         return ActionResult(order.decision_id, self.action, ok, detail, notes)
+
+
+class RemoteReleaser:
+    """Carries the engine's signed releases to the actuator process at ``url`` (ADR-016 item 9).
+    No ``GuardedActuator``: a release is no action of a rung, and what allows it is the signature
+    the session checked, not a capability."""
+
+    def __init__(self, url: str) -> None:
+        self._host, self._port = parse_url(url)
+
+    def release(self, signed: bytes) -> tuple[bool, str, tuple[str, ...]]:
+        """``(ok, detail, notes)``: ``release_not_sent`` if the order never left, and
+        ``REMOTE_UNANSWERED`` if it may have and no usable answer came."""
+        try:
+            return post_action_envelope(
+                self._host, self._port, signed, action_wait_s(RELEASE_ACTION)
+            )
+        except NotSent:
+            return False, RELEASE_NOT_SENT, ()
+        except Exception:  # noqa: BLE001 - sent, or may have been: possibly undone
+            logger.error("no usable answer from the actuator process to a release")
+            return False, REMOTE_UNANSWERED, ()

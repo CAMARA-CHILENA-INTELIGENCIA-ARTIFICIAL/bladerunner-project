@@ -21,6 +21,8 @@ EXPECTED: dict[tuple[State, Event], Transition] = {
     (S.OBSERVING, E.CLOSE): Transition(S.CLOSED),
     (S.OBSERVING, E.PROMOTE): Transition(S.OBSERVING),
     (S.PROPOSAL, E.PROMOTE): Transition(S.PROPOSAL),
+    (S.OBSERVING, E.RELEASE): Transition(S.OBSERVING, enforce_only=True),
+    (S.PROPOSAL, E.RELEASE): Transition(S.PROPOSAL, enforce_only=True),
     (S.PROPOSAL, E.AUTHORIZE): Transition(S.CONTAINING, enforce_only=True),
     (S.CONTAINING, E.ACTION_FINISHED): Transition(S.VERIFYING),
     (S.VERIFYING, E.CONTAINMENT_HELD): Transition(S.CLOSED),
@@ -40,7 +42,7 @@ EXPECTED: dict[tuple[State, Event], Transition] = {
 
 
 def test_table_matches_the_design() -> None:
-    assert len(EXPECTED) == 22
+    assert len(EXPECTED) == 24
     assert dict(TRANSITIONS) == EXPECTED
 
 
@@ -55,7 +57,7 @@ def test_every_non_final_state_can_abort(state: State) -> None:
 
 def test_only_the_action_events_are_enforce_only() -> None:
     flagged = {key[1] for key, t in TRANSITIONS.items() if t.enforce_only}
-    assert flagged == {Event.AUTHORIZE, Event.CONTINUE_HUNT}
+    assert flagged == {Event.AUTHORIZE, Event.CONTINUE_HUNT, Event.RELEASE}
 
 
 def test_promote_is_a_self_loop_from_observing_and_proposal_only() -> None:

@@ -63,7 +63,9 @@ goes through the session's gated methods, which check its MAC'd decisions:
 * ``recheck``, again and again while the session lives, writes what was lost since
   (``containment_lost``, once per cause) and what can no longer, or can again, be said
   (``containment_rechecked``): ``policy.watch``;
-* ``conclude`` closes with the containment in place, ``continue_hunt`` keeps hunting.
+* ``conclude`` closes with the containment in place, ``continue_hunt`` keeps hunting;
+* ``release`` undoes what is in place, only with a person's signed ``release_containment``
+  (``policy.release_turn``).
 
 Nothing calls an actuator's ``revert``: a containment stays in place until a person undoes it.
 """
@@ -138,6 +140,7 @@ from bladerunner.policy.capability import (
     OrderIsolation,
     OrderKey,
     OrderObject,
+    OrderRelease,
     OrderScope,
     OrderTarget,
     new_order,
@@ -176,6 +179,7 @@ from bladerunner.policy.models import (
     Proposal,
     Rung,
 )
+from bladerunner.policy.release_turn import Releaser, _ReleaseTurn
 from bladerunner.policy.remote import (
     CANCEL_TIMEOUT_S,
     REMOTE_UNANSWERED,
@@ -193,7 +197,7 @@ from bladerunner.policy.suspension import (
     signal_may_have_been_sent,
     suspension_code,
 )
-from bladerunner.policy.watch import SUSPENSION, Cited, Loss, Watch
+from bladerunner.policy.watch import RELEASED, SUSPENSION, Cited, Loss, Watch
 
 logger = logging.getLogger(__name__)
 
@@ -900,7 +904,7 @@ class CancelSender:
             thread.join(self._timeout_s + 1)
 
 
-class PolicyEngine:
+class PolicyEngine(_ReleaseTurn):
     """The deterministic policy engine of one hunt session: the only caller of an actuator.
 
     ``actuators`` holds one actuator per action, each on the rung of its action; they are given
@@ -926,6 +930,7 @@ class PolicyEngine:
         cancel_sender: CancelSender | None = None,
         grant_sender: GrantSender | None = None,
         on_lost: Callable[[Loss], None] | None = None,
+        releaser: Releaser | None = None,
     ) -> None:
         if not isinstance(policy, Policy):
             raise TypeError("policy must be a loaded Policy")
@@ -947,6 +952,8 @@ class PolicyEngine:
                 raise ValueError("a cancel sender needs the engine to sign its orders (order_key)")
         if grant_sender is not None and type(grant_sender) is not GrantSender:
             raise TypeError("grant_sender must be a GrantSender")
+        if releaser is not None and not callable(getattr(releaser, "release", None)):
+            raise TypeError("releaser must have a release(signed) method")
         by_action: dict[ActionName, Actuator] = {}
         for actuator in actuators:
             kind = type(actuator)  # not __class__, which an object may fake
@@ -970,6 +977,7 @@ class PolicyEngine:
         self._order_key = order_key
         self._cancel_sender = cancel_sender
         self._grant_sender = grant_sender
+        self._releaser = releaser
         self._lock = threading.Lock()
         self._session: HuntSession | None = None
         self._binding: EngineBinding | None = None
@@ -1245,7 +1253,9 @@ class PolicyEngine:
         isolation = self._isolation(binding.session_id, action)
         choice = None if isolation is None else isolation[0]
         entry.isolation = None if choice is None else choice.order()
-        made = self._signed(binding, decision.decision_id, action, entry.proposal.target, choice)
+        made = self._order(
+            binding, decision.decision_id, action.value, entry.proposal.target, choice
+        )
         signed, expires = made if made is not None else (None, 0)
         with self._lock:  # the look that counts, taken with the mark
             if entry.used:
@@ -1293,6 +1303,7 @@ class PolicyEngine:
             unanswered = False
             with self._lock:
                 self._acting += 1
+                self._after = None  # what a release left is this action's now
             try:
                 result = self._apply(actuator, order)
                 unanswered = result.detail == REMOTE_UNANSWERED
@@ -1444,20 +1455,21 @@ class PolicyEngine:
 
         return gate
 
-    def _signed(
+    def _order(
         self,
         binding: EngineBinding,
         decision_id: str,
-        action: ActionName,
+        action: str,
         target: TargetRef,
         choice: IsolationChoice | None = None,
+        release: OrderRelease | None = None,
     ) -> tuple[bytes, int] | None:
         """The order signed with ``K_act`` for the actuator process, if the engine holds it, and
         its expiry.
 
         Made before ``authorize``: an order that cannot be signed refuses the decision with
         nothing authorized (``order_unsignable``). It expires ``order_ttl_s(action)`` later
-        (``DEFAULT_ORDER_TTL_S``, or ``SUSPEND_ORDER_TTL_S`` for ``suspend``).
+        (``DEFAULT_ORDER_TTL_S``, or ``SUSPEND_ORDER_TTL_S`` for ``suspend`` and a release).
 
         It carries the scope the granter answered to the session's contain grant (ADR-015 item
         5), and no order is made while there is none: ``execute`` then calls no actuator. Without
@@ -1480,7 +1492,7 @@ class PolicyEngine:
                 kind=KIND_ACT,
                 session_id=binding.session_id,
                 decision_id=decision_id,
-                action=action.value,
+                action=action,
                 target=OrderTarget(
                     kind=target.kind,
                     namespace=target.namespace,
@@ -1488,9 +1500,10 @@ class PolicyEngine:
                     uid=target.uid,
                 ),
                 now=self._clock.now().timestamp(),
-                ttl_s=order_ttl_s(action.value),
+                ttl_s=order_ttl_s(action),
                 scope=scope,
                 isolation=OrderIsolation(NARROW) if choice is None else choice.order(),
+                release=release,
             )
         except ValueError as exc:
             raise DecisionRefused(ORDER_UNSIGNABLE) from exc
@@ -1660,8 +1673,9 @@ class PolicyEngine:
 
     @property
     def watching(self) -> bool:
-        """Whether a containment of the session held, so that ``recheck`` has something to ask."""
-        return self._watch is not None
+        """Whether ``recheck`` has something to ask: a containment of the session held, or one was
+        released a moment ago."""
+        return self._watch is not None or self._after is not None
 
     def recheck(self) -> None:
         """Look again at what held, once, and write what changed (``policy.watch``). Nothing while
@@ -1672,6 +1686,7 @@ class PolicyEngine:
             return
         try:
             self._recheck()
+            self._follow_release()
         except (TransitionRejected, EvidenceError) as exc:  # closed meanwhile, or on the record
             logger.warning("a containment was not looked at again: %s", type(exc).__name__)
         except Exception as exc:  # noqa: BLE001 - the watch must go on
@@ -1719,7 +1734,7 @@ class PolicyEngine:
         if watch.changed(check, losses):
             suspension = check.suspension
             says = {
-                "isolation": check.isolation.state,
+                "isolation": check.isolation.state if watch.isolated else RELEASED,
                 "suspension": None if suspension is None else suspension.state,
                 "suspension_reason": None if suspension is None else suspension.code,
                 "lost": watch.lost,

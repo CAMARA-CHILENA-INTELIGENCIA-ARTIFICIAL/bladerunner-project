@@ -25,6 +25,13 @@ engine verified.
   session to ``enforce`` (``promote_enforce``, rung 0, the session's current expiry);
   ``session.promote`` takes those bytes and their signatures (``promotion_rejected`` if they are
   not accepted). ``session.status`` reports the effective mode.
+* ``session.release_request`` and ``session.release`` are the same for a containment
+  (``release_containment``, rung 0, ADR-016 item 9): the bytes name the pod that was contained, as
+  the evidence has it and not as the API has it now, and the decisions that were applied
+  (``nothing_applied`` without any). ``session.release`` answers once the signature is taken
+  (``release_rejected`` otherwise, with nothing undone) and the steps run on the engine's own
+  thread; ``session.status`` says how it stands (``release``: ``started``, ``partial``, ``unknown``
+  or ``released``, with its steps). A close meanwhile is ``release_in_progress``.
 * ``session.status``, ``session.abort`` (in ``engine.sessions``) and ``session.close``. A close is
   orderly: with a containment that held it concludes (``containment_held``); in ``observing`` it
   takes the lifecycle's ``close`` (ADR-017), which runs the after-pass before the seal; in the
@@ -42,8 +49,9 @@ engine verified.
 * ``proposals.list``, ``proposals.show`` (writes the checkpoint of what was shown and returns the
   bytes to sign) and ``proposals.submit_approval``: the engine decides with the approval it
   verified, and executes only a decision that **required** a signature and found it; the action
-  runs on the engine's own thread (``run``), then its verification. ``decide`` and ``execute``
-  are not commands.
+  runs on the engine's own thread (``run``), then its verification. Once the containment held the
+  session goes on in ``observing`` (``continue_hunt``): that is where it can be released, or the next
+  rung proposed. ``decide`` and ``execute`` are not commands.
 """
 
 from __future__ import annotations
@@ -69,6 +77,7 @@ from bladerunner.engine.sessions import (
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.promotion import PromotionRejected
 from bladerunner.hunt.proposals import PROPOSAL_ID, ApprovalRequest, TargetRef
+from bladerunner.hunt.release import RELEASE_IN_PROGRESS, STARTED, ReleasePlan, ReleaseRejected
 from bladerunner.hunt.session import (
     MAX_EXTENSION,
     MAX_TTL,
@@ -100,6 +109,7 @@ _ANY_UID: Final = "00000000-0000-0000-0000-000000000000"
 _CONTAINER: Final = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")  # a container name
 _MODES: Final = {mode.value: mode for mode in Mode}
 PROMOTE_ENFORCE: Final = "promote_enforce"
+RELEASE_CONTAINMENT: Final = "release_containment"
 
 Runner = Callable[[Callable[[], None]], None]
 
@@ -261,6 +271,7 @@ class Operations:
             "policy_version": info.policy_version,
             "proposal_id": None if proposal is None else proposal.proposal_id,
             "containment": session.containment,
+            "release": session.release,
             "outcomes": outcomes,
         }
 
@@ -277,6 +288,9 @@ class Operations:
             # A close waits for its observations or runs its after-pass (R3-m1): busy, as during
             # a direct close's pass. Never the abort below, which would cancel that pass.
             raise SessionBusy("the session's close runs its CCHIA pass")
+        release = session.release
+        if release is not None and release["state"] == STARTED:
+            raise RequestRefused(RELEASE_IN_PROGRESS)  # its steps would end on no record
         state = session.state
         if state is State.VERIFYING:
             with self._lock:
@@ -350,21 +364,79 @@ class Operations:
             raise RequestRefused("unresolved") from None
         if uid is None:
             raise RequestRefused("target_not_found")
+        data = self._bytes_to_sign(
+            session,
+            actor,
+            action,
+            TargetRef(**scope.model_dump(), uid=uid),
+            session_expires_at=expires,
+        )
+        return {"request": data.decode("ascii"), "session_expires_at": expires.isoformat()}
+
+    def _bytes_to_sign(
+        self,
+        session: HuntSession,
+        actor: str,
+        action: str,
+        target: TargetRef,
+        *,
+        session_expires_at: datetime,
+        applied: tuple[str, ...] | None = None,
+    ) -> bytes:
+        """A checkpoint without proposal and the bytes of a rung 0 ``action`` on ``target``."""
         self._allow_checkpoint(session.info.session_id)
         try:
             checkpoint = session.checkpoint(actor=actor)
         except TransitionRejected:
             raise RequestRefused("bad_state") from None
-        data = session.approval_request(
+        return session.approval_request(
             None,
             checkpoint,
             action=action,
             rung=0,
-            target=TargetRef(**scope.model_dump(), uid=uid),
+            target=target,
             valid_for=self._sessions.policy.approval_validity,
-            session_expires_at=expires,
+            session_expires_at=session_expires_at,
+            applied=applied,
         )
-        return {"request": data.decode("ascii"), "session_expires_at": expires.isoformat()}
+
+    def release_request(self, args: Mapping[str, object]) -> object:
+        """The bytes to sign to release what the session contains (ADR-016 item 9)."""
+        _keys(args, "session_id", "actor")
+        _, session, _ = self._open(args)
+        actor = _text(args, "actor", ACTOR)
+        target, applied = session.contained, session.applied
+        if target is None or not applied:
+            raise RequestRefused("nothing_applied")
+        data = self._bytes_to_sign(
+            session,
+            actor,
+            RELEASE_CONTAINMENT,
+            target,
+            session_expires_at=session.expires_at,
+            applied=applied,
+        )
+        return {"request": data.decode("ascii"), "applied": list(applied)}
+
+    def release(self, args: Mapping[str, object]) -> object:
+        """Release the containment, if a person with the right signed it. See the module."""
+        _keys(args, "session_id", "actor", "request", "signatures")
+        session_id, _, engine = self._open(args)
+        actor = _text(args, "actor", ACTOR)
+        approval = _approval(args)
+        try:
+            plan = engine.authorize_release(approval, actor=actor)
+        except ReleaseRejected:  # why is on the record: the socket is told no more
+            raise RequestRefused("release_rejected") from None
+        self._run(lambda: self._carry(session_id, engine, plan))
+        return {"release_id": plan.release_id, "status": "running"}
+
+    @staticmethod
+    def _carry(session_id: str, engine: PolicyEngine, plan: ReleasePlan) -> None:
+        try:
+            engine.carry_release(plan)
+        except Exception as exc:  # noqa: BLE001 - the release's thread must never die in silence
+            logger.error("%s: the release failed: %s", session_id, type(exc).__name__)
 
     def promote(self, args: Mapping[str, object]) -> object:
         _keys(args, "session_id", "actor", "request", "signatures")
@@ -506,8 +578,11 @@ class Operations:
                 "unverified" if not verified.checked else "held" if verified.held else "failed"
             )
             if verified.held:
-                with self._lock:
-                    self._held[session_id] = decision
+                try:
+                    engine.continue_hunt(decision)  # where it can be released, or go up a rung
+                except DecisionRefused:
+                    with self._lock:
+                        self._held[session_id] = decision  # it stays: a close concludes it
         self._outcome(session_id, proposal_id, action=action)
 
 
@@ -523,6 +598,8 @@ def operator_handlers(operations: Operations) -> dict[str, Handler]:
             "session.extend": operations.extend,
             "session.promotion_request": operations.promotion_request,
             "session.promote": operations.promote,
+            "session.release_request": operations.release_request,
+            "session.release": operations.release,
             "proposals.list": operations.proposals,
             "proposals.show": operations.show,
             "proposals.submit_approval": operations.submit_approval,

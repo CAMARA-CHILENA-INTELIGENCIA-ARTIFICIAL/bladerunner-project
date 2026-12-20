@@ -173,6 +173,7 @@ def test_contain_scope_offers_no_raw_client() -> None:
     for thing in (cluster, *values):
         assert not any(hasattr(thing, verb) for verb in verbs)
     assert {name for name in dir(cluster) if not name.startswith("_")} == {
+        "release_isolation",
         "read_pod",
         "read_replicaset",
         "read_deployment",

@@ -58,6 +58,7 @@ class OperatorRig:
         run: Callable[[Callable[[], None]], None] | None = None,
         extension_verifiers: Any = None,
         promotion_verifiers: Any = None,
+        releaser: Any = None,
         max_sessions: int = MAX_SESSIONS,
         **session_options: Any,
     ) -> None:
@@ -65,6 +66,7 @@ class OperatorRig:
         self.policy: Policy = signed_policy(tmp_path, self.keys) if keys else _plain_policy()
         self.root = tmp_path / "evidence"
         self.spies = make_spies()
+        self.releaser = releaser  # what carries a signed release to the actuator
         self.nonces = MemoryNonces()
         self.grants = GrantSender(
             K_GRANT, URL, post=lambda url, e, t: with_scope(e, (True, "granted"))
@@ -89,6 +91,9 @@ class OperatorRig:
                 return accept_promotion
             return verifier_of(self.policy, self.resolver).promotion_verifier(session)
 
+        def releases(session: Any) -> Any:
+            return verifier_of(self.policy, self.resolver).release_verifier(session)
+
         def factory(parts: EngineParts) -> PolicyEngine:
             verifier = verifier_of(parts.policy, parts.resolver)
             return PolicyEngine(
@@ -100,6 +105,7 @@ class OperatorRig:
                 order_key=K_ACT,
                 cancel_sender=parts.cancel_sender,
                 grant_sender=parts.grant_sender,
+                releaser=self.releaser,
             )
 
         self.sessions = EngineSessions(
@@ -112,6 +118,7 @@ class OperatorRig:
             engine_factory=factory,
             extension_verifiers=extension_verifiers,
             promotion_verifiers=promotion_verifiers or promotions,
+            release_verifiers=releases if self.keys else None,
             max_sessions=max_sessions,
             **session_options,
         )

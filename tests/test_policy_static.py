@@ -113,7 +113,9 @@ K8S_ISOLATE_PATH = "src/bladerunner/k8s/isolate.py"
 K8S_RUNG_PATHS = (
     "src/bladerunner/k8s/pins.py",
     "src/bladerunner/k8s/suspend.py",
+    "src/bladerunner/k8s/release.py",
     "src/bladerunner/policy/suspension.py",
+    "src/bladerunner/policy/release.py",
 )
 K8S_ACTUATOR_IMPORTERS = frozenset({"src/bladerunner/controller/actuator_process.py"})
 K8S_ACTUATOR_IMPORTS = frozenset(
@@ -125,7 +127,9 @@ K8S_ACTUATOR_IMPORTS = frozenset(
         "bladerunner.k8s.pins",
         "bladerunner.k8s.receiver",
         "bladerunner.k8s.suspend",
+        "bladerunner.k8s.release",
         "bladerunner.policy.capability",
+        "bladerunner.policy.release",
         "bladerunner.policy.suspension",
     }
 )

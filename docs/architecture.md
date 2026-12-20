@@ -25,6 +25,8 @@ stateDiagram-v2
     observing --> closed: close
     observing --> observing: promote
     proposal --> proposal: promote
+    observing --> observing: release (enforce only)
+    proposal --> proposal: release (enforce only)
     proposal --> containing: authorize (enforce only)
     containing --> verifying: action_finished
     verifying --> closed: containment_held

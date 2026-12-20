@@ -284,6 +284,44 @@ def test_rung_zero_allows_extend_ttl_and_promote_enforce_only() -> None:
             parse_payload(encode(extend_data(action=action)))
 
 
+def release_data(**changes: Any) -> dict[str, Any]:
+    return extend_data(**{"action": "release_containment", "applied": ["dc-1", "dc-2"], **changes})
+
+
+def test_a_release_names_what_was_applied_and_no_other_payload_does() -> None:
+    # ADR-016 item 9: rung 0, one session, the session's expiry, and the decisions it releases.
+    data = encode(release_data())
+    parsed = parse_payload(data)
+    assert parsed.applied == ("dc-1", "dc-2")
+    assert payload_bytes(parsed) == data
+    for changes in (
+        {"applied": None},
+        {"applied": []},
+        {"applied": ["dc-1", "dc-1"]},
+        {"applied": ["pr-1"]},
+        {"applied": "dc-1"},
+        {"applied": [f"dc-{n}" for n in range(1, 66)]},
+        {"rung": 1},
+        {"proposal_id": "pr-1"},
+        {"session_expires_at": None},
+        {"corroborations_sha256": CORROBORATIONS_SHA},
+        {"skip_from_rung": 0, "justification_sha256": SHA},
+    ):
+        with pytest.raises(PayloadError):
+            parse_payload(encode(release_data(**changes)))
+    without = release_data()
+    del without["applied"]
+    for other in (
+        without,
+        extend_data(applied=["dc-1"]),
+        extend_data(applied=None),  # another spelling of a payload without it
+        raw(applied=["dc-1"]),
+        raw(applied=None),
+    ):
+        with pytest.raises(PayloadError):
+            parse_payload(encode(other))
+
+
 def test_version_one_is_refused() -> None:
     # A v1 payload has no corroborations_sha256: the signer never saw the verdicts (ADR-012).
     old = raw(v=1)

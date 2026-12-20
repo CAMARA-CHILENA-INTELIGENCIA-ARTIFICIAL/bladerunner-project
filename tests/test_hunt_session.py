@@ -366,7 +366,10 @@ def gated_evidence(hunt: Hunt, state: State, event: Event) -> list[tuple[str, st
 
 
 # The promotion is gated too, but goes through a signed promotion, not the engine: its own tests.
-@pytest.mark.parametrize("event", sorted(GATED_EVENTS - {Event.PROMOTE}, key=lambda e: e.value))
+# ``promote`` and ``release`` need a signature: tests/test_approval_promotion.py and _release.py.
+@pytest.mark.parametrize(
+    "event", sorted(GATED_EVENTS - {Event.PROMOTE, Event.RELEASE}, key=lambda e: e.value)
+)
 @pytest.mark.parametrize("state", list(State))
 def test_every_state_and_gated_event_through_the_engine(state: State, event: Event) -> None:
     hunt = Hunt(state)
