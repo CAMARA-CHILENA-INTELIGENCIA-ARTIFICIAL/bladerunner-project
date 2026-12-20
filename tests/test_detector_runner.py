@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
+from collections import deque
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -369,6 +370,65 @@ def test_a_session_busy_with_its_close_is_not_a_failure_of_the_detectors(
     watched.hunt.beat()  # the batch was not looked at whole: nothing is "not detected" any more
     watched.turn()
     assert watched.verdicts() == []
+
+
+def test_a_turn_that_fails_is_on_the_record_and_ends_every_not_detected(
+    watched: Watched, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError
+
+    watched.hunt.beat()
+    with monkeypatch.context() as patched:
+        patched.setattr(runner, "assess", broken)
+        watched.turn()
+        watched.hunt.beat()
+        watched.turn()
+    assert watched.failures() == ["runner_error"]  # once
+    watched.hunt.beat()
+    watched.turn()
+    assert watched.verdicts() == []
+    watched.honey()  # and it still detects and proposes
+    watched.turn()
+    assert len(watched.proposals()) == 1
+
+
+def test_a_failure_that_cannot_be_recorded_is_still_shown(
+    watched: Watched, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError
+
+    monkeypatch.setattr(runner, "assess", broken)
+    monkeypatch.setattr(watched.hunt.session, "record_detectors_failed", broken)
+    watched.hunt.beat()
+    watched.turn()
+    assert (watched.failures(), watched.runner.state) == ([], "failed")
+
+
+def test_with_no_room_only_what_was_detected_is_written(
+    watched: Watched, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # What the suspect left of the quota takes its own small events and no answer.
+    monkeypatch.setattr(detection, "VERDICT_RESERVE_BYTES", 1 << 40)
+    watched.hunt.beat()
+    watched.turn()
+    assert watched.verdicts() == []
+    # In one turn the first detector finds nothing, with no room to say so, and the second detects.
+    watched.hunt.say("exec", {"argv": ["kubectl", "delete", "pod", "x"], "pid": 9, "uid": 1})
+    watched.hunt.beat()
+    watched.turn()
+    assert [v["detector"] for v in watched.verdicts()] == [DESTRUCTIVE]
+    assert len(watched.proposals()) == 1
+    assert (watched.failures(), watched.runner.state) == ([], "running")
+
+
+def test_a_context_that_overflows_proves_nothing(watched: Watched) -> None:
+    watched.runner._context = deque(maxlen=2)  # the start of the sensor's generation is lost
+    for _ in range(4):
+        watched.hunt.beat()
+        watched.turn()
+    assert {v["outcome"] for v in watched.verdicts()[2:]} == {"no_evidence"}
 
 
 def test_a_runner_that_cannot_be_made_does_not_stop_the_hunt(

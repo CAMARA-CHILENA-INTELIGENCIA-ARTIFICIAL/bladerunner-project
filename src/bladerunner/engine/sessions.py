@@ -244,9 +244,12 @@ class EvidenceQuota:
 
     def require(self, size: int) -> None:
         """``EvidenceQuotaExceeded`` unless ``size`` more bytes fit."""
+        if not self.fits(size):
+            raise EvidenceQuotaExceeded(f"the evidence quota of {self._limit} bytes is spent")
+
+    def fits(self, size: int) -> bool:
         with self._lock:
-            if self._used + blocks(size) > self._limit:
-                raise EvidenceQuotaExceeded(f"the evidence quota of {self._limit} bytes is spent")
+            return self._used + blocks(size) <= self._limit
 
     def charge(self, size: int) -> None:
         """Count bytes written: never refused, so what ends a session is always written."""
@@ -446,7 +449,7 @@ class EngineSessions:
         self._orphans: list[_Orphan] = []
         self._orphan_thread: threading.Thread | None = None
         self._looks: dict[str, threading.Thread] = {}  # the last look at each session
-        self._detection = Detection(policy.detectors, evidence_root, self._quota.require)
+        self._detection = Detection(policy.detectors, evidence_root, self._quota.fits)
         self._detect_thread: threading.Thread | None = None
 
     @property

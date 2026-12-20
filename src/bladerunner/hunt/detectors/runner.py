@@ -42,7 +42,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
 
-from bladerunner.hunt.detector_records import TooManyVerdicts
 from bladerunner.hunt.detectors import credential, destructive
 from bladerunner.hunt.detectors.base import Target
 from bladerunner.hunt.detectors.coverage import assess
@@ -52,7 +51,7 @@ from bladerunner.hunt.detectors.verdicts import MAX_REFS, DetectorVerdict, Evide
 from bladerunner.hunt.heartbeats import HEARTBEAT
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import TargetRef
-from bladerunner.hunt.session import EvidenceError, HuntSession, SessionBusy
+from bladerunner.hunt.session import HuntSession, SessionBusy
 
 logger = logging.getLogger(__name__)
 
@@ -108,15 +107,15 @@ class DetectorRunner:
         *,
         pod_uid: str,
         labels: Mapping[str, str] | None,
-        allow_negative: Callable[[], None] = lambda: None,
+        room: Callable[[], bool] = lambda: True,
     ) -> None:
         """``labels``: the pod's when its sensor was attached, or None if they are not known.
-        ``allow_negative`` raises if the evidence has no room for an answer that found nothing."""
+        ``room``: whether the evidence has room for an answer that found nothing."""
         self._session, self._profile, self._propose = session, profile, propose
         scope = session.info.scope
         self._pod = TargetRef(**scope.model_dump(), uid=pod_uid)
         self._target = None if labels is None else Target(scope.namespace, labels)
-        self._allow_negative = allow_negative
+        self._room = room
         self._binding = session.bind_detectors()
         session.record_detectors_target(self._binding, pod_uid, labels)
         self._reader = EvidenceReader(
@@ -250,15 +249,10 @@ class DetectorRunner:
         if own.gaps:
             verdict = self._with_earlier_gaps(own, verdict)
         answer = verdict.outcome, verdict.gaps
-        if answer == own.said or self._negatives >= MAX_NEGATIVES:
+        # With no room the sealed evidence will say it. What is detected has its own room.
+        if answer == own.said or self._negatives >= MAX_NEGATIVES or not self._room():
             return
-        try:
-            self._allow_negative()
-            self._session.record_verdict(self._binding, verdict)
-        except (EvidenceError, TooManyVerdicts) as exc:
-            # No room: the sealed evidence will say it. What is detected has its own room.
-            logger.error("%s: an answer was not written: %s", self._id, type(exc).__name__)
-            return
+        self._session.record_verdict(self._binding, verdict)
         self._negatives += 1
         own.said = answer
 

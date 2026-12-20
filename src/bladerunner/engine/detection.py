@@ -70,10 +70,10 @@ class Detection:
     """The runners, by session. Thread safe."""
 
     def __init__(
-        self, profile: DetectorProfile, evidence_root: Path, require: Callable[[int], None]
+        self, profile: DetectorProfile, evidence_root: Path, fits: Callable[[int], bool]
     ) -> None:
-        """``require`` raises if the evidence quota has no room for that many bytes."""
-        self._profile, self._root, self._require = profile, evidence_root, require
+        """``fits``: whether the evidence quota has room for that many bytes."""
+        self._profile, self._root, self._fits = profile, evidence_root, fits
         self._lock = threading.Lock()
         self._runners: dict[str, DetectorRunner | None] = {}  # None: it could not be made
         self._turns: dict[str, threading.Thread] = {}
@@ -97,7 +97,7 @@ class Detection:
                 proposer(engine),
                 pod_uid=pod_uid,
                 labels=labels,
-                allow_negative=lambda: self._require(VERDICT_RESERVE_BYTES),
+                room=lambda: self._fits(VERDICT_RESERVE_BYTES),
             )
         except Exception as exc:  # noqa: BLE001 - see above
             logger.error("%s: no detectors: %s", session_id, type(exc).__name__)
