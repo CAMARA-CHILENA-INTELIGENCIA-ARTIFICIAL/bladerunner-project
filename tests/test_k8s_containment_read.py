@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from bladerunner.k8s.client import ApiError, TransportError
-from bladerunner.k8s.granter import GRANT_ACTIONS, Granter
+from bladerunner.k8s.granter import GRANT_ACTIONS, MAX_READINGS, Granter
 from bladerunner.k8s.isolate import isolation_policy
 from bladerunner.k8s.receiver import make_order_server
 from bladerunner.k8s.session_rbac import ContainScope, Owner, contain_role
@@ -202,16 +202,19 @@ def test_the_granter_reads_a_containment_that_holds() -> None:
         others=0,
         others_open=0,
         other_pods=(),
+        others_known=True,
         earlier=0,
         earlier_policies=(),
+        earlier_open=0,
+        earlier_known=True,
         shared=True,
         sensor=f"br-sensor-{SESSION}",
         stopper="ended",
         stopper_exit=7,
         stopper_finished=FINISHED,
         resumed=False,
-        restarts=0,
         restarted=False,
+        restart_unknown=False,
         deployment_pin="pinned",
         hpa_pin="pinned",
     )
@@ -448,32 +451,206 @@ def test_a_resume_after_the_stop_is_told(state: dict[str, Any], resumed: bool) -
 
 
 @pytest.mark.parametrize(
-    ("state", "restarted"),
+    ("state", "found"),
     [
-        ({"running": {"startedAt": STARTED}}, False),
-        ({"running": {"startedAt": STOP_STARTED}}, True),  # the same second: a doubt
-        ({"running": {"startedAt": "2027-01-15T07:59:00Z"}}, True),
-        ({"running": {"startedAt": "bad"}}, True),
-        ({"running": {}}, True),
-        ({"waiting": {"reason": "CrashLoopBackOff"}}, True),
-        ({"terminated": {"exitCode": 137}}, True),
+        ({"running": {"startedAt": STARTED}}, (False, False)),
+        ({"running": {"startedAt": "2027-01-15T07:59:00Z"}}, (True, False)),
+        # What nobody can tell is a doubt, never a restart (Lb11 review M-1).
+        ({"running": {"startedAt": STOP_STARTED}}, (False, True)),  # the same second
+        ({"running": {"startedAt": "bad"}}, (False, True)),
+        ({"running": {}}, (False, True)),
+        ({"waiting": {"reason": "CrashLoopBackOff"}}, (False, True)),
+        ({"terminated": {"exitCode": 137}}, (False, True)),
+        ({"terminated": {"finishedAt": STOP_STARTED}}, (False, True)),
+        ({}, (False, True)),
+        # An auxiliary container that ended before the stop.
+        ({"terminated": {"exitCode": 0, "finishedAt": STARTED}}, (False, False)),
+    ],
+)
+@pytest.mark.parametrize(
+    ("spec", "status"),
+    [
+        ("containers", "containerStatuses"),
+        ("initContainers", "initContainerStatuses"),  # a native sidecar goes on running
     ],
 )
 def test_a_container_that_started_after_the_stop_is_a_restart(
-    state: dict[str, Any], restarted: bool
+    spec: str, status: str, state: dict[str, Any], found: tuple[bool, bool]
 ) -> None:
     objects = world()
-    objects[POD_PATH]["status"]["containerStatuses"][0].update(state=state, restartCount=3)
-    found = read(objects)
-    assert (found.restarted, found.restarts) == (restarted, 3)
+    running = {"name": "agent", "state": {"running": {"startedAt": STARTED}}}
+    objects[POD_PATH]["spec"][spec] = [{"name": "agent"}, {"name": "aux"}][
+        0 if spec == "containers" else 1 :
+    ]
+    objects[POD_PATH]["status"][status] = [{"name": "aux", "state": state}]
+    if spec == "containers":
+        objects[POD_PATH]["status"][status].append(running)
+    answer = read(objects)
+    assert (answer.restarted, answer.restart_unknown) == found
 
 
-@pytest.mark.parametrize("count", ["1", -1, None, True, 2**40])
-def test_a_restart_count_of_another_shape_is_malformed(count: Any) -> None:
+def test_a_container_without_a_status_or_a_stopper_without_a_start_is_a_doubt() -> None:
     objects = world()
-    objects[POD_PATH]["status"]["containerStatuses"][0]["restartCount"] = count
-    outcome, _ = ask(objects)
-    assert (outcome.ok, outcome.detail, outcome.containment) == (False, "malformed_answer", None)
+    objects[POD_PATH]["status"]["containerStatuses"] = []
+    found = read(objects)
+    assert (found.restarted, found.restart_unknown) == (False, True)
+    objects = world()
+    del _stop(objects)["terminated"]["startedAt"]
+    found = read(objects)
+    assert (found.restarted, found.restart_unknown) == (False, True)
+
+
+def test_the_stop_is_over_only_after_the_last_of_the_stoppers_ended() -> None:
+    """The second one ended first: a scan is after the stop only after them all."""
+    objects = world()
+    first = _stop(objects)["terminated"]
+    first["finishedAt"] = "2027-01-15T07:59:30Z"
+    ended = {"exitCode": 0, "startedAt": STOP_STARTED, "finishedAt": STOPPED}
+    _add(objects, f"br-stop-{SESSION}-2", {"terminated": ended})
+    assert read(objects).stopper_finished == FINISHED + 89
+
+
+# --- one fact that is missing does not take the others away (Lb11 security I2) -------------------
+
+
+def _rs_gone(objects: dict[str, Any]) -> None:
+    del objects[RS_PATH]
+
+
+def _rs_recreated(objects: dict[str, Any]) -> None:
+    objects[RS_PATH]["metadata"]["uid"] = OTHER_UID
+
+
+def _too_many_pods(objects: dict[str, Any]) -> None:
+    objects[PODS]["metadata"] = {"continue": "x"}
+
+
+@pytest.mark.parametrize("blind", [_rs_gone, _rs_recreated, _too_many_pods])
+def test_without_the_other_pods_the_targets_own_facts_are_still_read(blind: Any) -> None:
+    objects = world()
+    blind(objects)
+    found = read(objects)
+    assert (found.target, found.labelled, found.policy) == ("running", True, "in_place")
+    assert (found.others, found.others_known) == (0, False)
+    del objects[POLICY]
+    assert read(objects).policy == "missing"
+    del objects[POD_PATH]
+    found = read(objects)
+    assert (found.target, found.others_known) == ("gone", False)
+
+
+def test_the_pod_made_again_is_counted_also_when_the_others_are_unknown() -> None:
+    objects = world(NARROW)
+    _rs_gone(objects)
+    objects[POD_PATH] = pod(uid=OTHER_UID, label=None)
+    found = read(objects, NARROW)
+    assert (found.target, found.others, found.others_open, found.others_known) == (
+        "recreated",
+        1,
+        1,
+        False,
+    )
+
+
+def test_policies_or_hpas_that_do_not_fit_are_unread_and_the_rest_is_read() -> None:
+    for more in ({"continue": "x"}, {"remainingItemCount": 3}):
+        objects = world()
+        objects[CALICO]["metadata"] = more
+        objects[HPAS]["metadata"] = more
+        found = read(objects)
+        assert (found.target, found.policy) == ("running", "in_place")
+        assert (found.earlier_known, found.hpa_pin) == (False, "unread")
+
+
+# --- a policy evaluated before ours (ADR-016, amendment of 2026-12-19) ----------------------------
+
+ALLOW = {"egress": [{"action": "Allow"}]}
+
+
+def _earlier(**spec: Any) -> Reading:
+    objects = world()
+    item = {"metadata": {"name": "first"}, "spec": {"order": 5, **spec}}
+    objects[CALICO]["items"].append(item)
+    return read(objects)
+
+
+@pytest.mark.parametrize(
+    ("spec", "opens"),
+    [
+        (ALLOW, True),
+        ({"ingress": [{"action": "Allow"}]}, True),
+        ({"egress": [{"action": "Deny"}, {"action": "Pass"}]}, True),
+        ({"egress": [{"action": "Deny"}, {"action": "Log"}], "ingress": []}, False),
+        ({}, False),  # no rule: nothing of it lets anything through
+        # Whatever cannot be read as a Deny or a Log lets something through.
+        ({"egress": [{"action": "deny"}]}, True),
+        ({"egress": [{}]}, True),
+        ({"egress": ["Deny"]}, True),
+        ({"egress": "Deny"}, True),
+        ({"ingress": {"action": "Deny"}}, True),
+    ],
+)
+def test_an_earlier_policy_that_only_denies_does_not_open(
+    spec: dict[str, Any], opens: bool
+) -> None:
+    found = _earlier(selector="all()", **spec)
+    assert (found.earlier, found.earlier_open, found.earlier_policies) == (
+        1,
+        int(opens),
+        ("first",),
+    )
+
+
+@pytest.mark.parametrize(
+    ("selector", "applies"),
+    [
+        (None, True),
+        ("", True),
+        ("all()", True),
+        ("app == 'agent'", True),
+        ("app == 'other'", False),
+        ('app == "other"', False),
+        ("app == 'agent' && pod-template-hash == 'ffff'", False),
+        # Only an equality on a label the pod has proves that it does not apply.
+        ("tier == 'other'", True),
+        ("projectcalico.org/namespace == 'elsewhere'", True),
+        ("app == 'other' || all()", True),
+        ("!(app == 'other')", True),
+        ("app != 'agent'", True),
+        ("app in {'other'}", True),
+        ("app == 'x && y'", True),
+        (7, True),
+    ],
+)
+def test_an_earlier_policy_counts_unless_it_is_proved_not_to_apply(
+    selector: Any, applies: bool
+) -> None:
+    spec = {} if selector is None else {"selector": selector}
+    assert _earlier(**ALLOW, **spec).earlier_open == int(applies)
+
+
+def test_an_earlier_policy_of_a_covered_replica_counts_too() -> None:
+    objects = world()
+    other = pod("agent-7d9f-zzzzz", OTHER_UID, label=None)
+    other["metadata"]["labels"]["role"] = "spare"
+    objects[POD_PATH]["metadata"]["labels"]["role"] = "main"
+    objects[PODS] = {"items": [pod(), other]}
+    spec = {"order": 5, "selector": "role == 'spare'", **ALLOW}
+    objects[CALICO]["items"].append({"metadata": {"name": "first"}, "spec": spec})
+    assert read(objects).earlier_open == 1
+
+
+def test_the_policies_that_open_are_named_first_and_a_strange_order_counts() -> None:
+    objects = world()
+    for name in "abcdef":
+        objects[CALICO]["items"].append(
+            {"metadata": {"name": name}, "spec": {"order": 5, "egress": [{"action": "Deny"}]}}
+        )
+    strange = {"metadata": {"name": "z"}, "spec": {"order": "1", **ALLOW}}
+    objects[CALICO]["items"].append(strange)
+    found = read(objects)
+    assert (found.earlier, found.earlier_open) == (7, 1)
+    assert found.earlier_policies == ("z", "a", "b", "c", "d")
 
 
 def test_the_sensor_is_the_last_running_one_of_the_session_with_its_own_uid() -> None:
@@ -544,17 +721,6 @@ def test_a_read_that_fails_is_no_reading(path: str, error: Exception, detail: st
     assert (outcome.ok, outcome.detail, outcome.containment) == (False, detail, None)
 
 
-@pytest.mark.parametrize("path", [CALICO, PODS, HPAS])
-@pytest.mark.parametrize(
-    "more", [{"continue": "x"}, {"remainingItemCount": 3}], ids=["continue", "remaining"]
-)
-def test_a_list_that_does_not_fit_is_no_reading(path: str, more: dict[str, Any]) -> None:
-    objects = world()
-    objects[path]["metadata"] = more
-    outcome, _ = ask(objects)
-    assert (outcome.ok, outcome.detail) == (False, "list_too_long")
-
-
 @pytest.mark.parametrize("path", [POD_PATH, CALICO, PODS, RS_PATH, HPAS])
 def test_an_answer_of_another_shape_is_no_reading(path: str) -> None:
     objects = world()
@@ -563,12 +729,33 @@ def test_an_answer_of_another_shape_is_no_reading(path: str) -> None:
     assert (outcome.ok, outcome.detail) == (False, "malformed_answer")
 
 
-def test_a_replicaset_that_is_gone_is_no_reading() -> None:
-    """Without it nobody knows which pods would replace the target."""
-    objects = world()
-    del objects[RS_PATH]
-    outcome, _ = ask(objects)
-    assert (outcome.ok, outcome.detail) == (False, "scope_changed")
+def test_readings_the_engine_gave_up_on_cannot_take_every_handler() -> None:
+    """Lb11 review M-5: the engine stops waiting after 5 s and asks again, while an API that hangs
+    keeps the granter's thread. Past the bound a reading is refused at once; a grant is not."""
+    entered, leave = threading.Semaphore(0), threading.Event()
+
+    class Hangs(SpyClient):
+        def get(self, path: str, query: Any = None) -> dict[str, Any]:
+            entered.release()
+            leave.wait(10)
+            return super().get(path, query)
+
+    granter = Granter(Hangs(world()), K_GRANT, namespaces=frozenset({NS}), clock=lambda: NOW)
+    found: list[Any] = []
+    threads = [
+        threading.Thread(target=lambda: found.append(granter.perform(envelope())), daemon=True)
+        for _ in range(MAX_READINGS)
+    ]
+    for thread in threads:
+        thread.start()
+        assert entered.acquire(timeout=10)
+    refused = granter.perform(envelope())
+    assert (refused.ok, refused.detail, refused.containment) == (False, "readings_busy", None)
+    leave.set()
+    for thread in threads:
+        thread.join(10)
+    assert [o.detail for o in found] == ["read"] * MAX_READINGS
+    assert granter.perform(envelope()).detail == "read"  # its place is free again
 
 
 def test_without_the_contain_role_or_for_another_pod_there_is_no_reading() -> None:

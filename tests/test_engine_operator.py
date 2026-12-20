@@ -259,6 +259,28 @@ def test_list_and_show_the_open_proposal_with_the_bytes_to_sign(signed: Operator
     )
 
 
+def test_whoever_signs_the_next_rung_is_shown_what_the_containment_lost(
+    signed: OperatorRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lb11 round 1: a loss does not lower the ladder, so the person who signs must see it."""
+    session_id = signed.start()
+    proposal_id = signed.propose(session_id)
+    ask = {"session_id": session_id, "proposal_id": proposal_id, "actor": "alice"}
+    assert signed.call("proposals.show", **ask)["containment"] == []
+    entry = {
+        "decision_id": "dc-1",
+        "rung": 2,
+        "action": "isolate_network",
+        "target_uid": "u",
+        "status": "lost",
+        "lost": ["isolation_policy_missing"],
+    }
+    session = signed.sessions.session(session_id)
+    monkeypatch.setattr(session, "_containment", [entry])
+    assert signed.call("proposals.show", **ask)["containment"] == [entry]
+    assert signed.call("session.status", session_id=session_id)["containment"] == [entry]
+
+
 def test_submit_with_two_rung_four_signatures_executes_with_two_person_satisfied(
     signed: OperatorRig,
 ) -> None:

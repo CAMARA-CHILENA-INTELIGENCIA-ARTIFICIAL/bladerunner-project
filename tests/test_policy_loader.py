@@ -312,6 +312,24 @@ def test_a_deadline_of_exactly_one_hour_is_accepted(policy_dir: Path) -> None:
     assert load_policy(policy_dir).deadlines["containing_s"] == timedelta(hours=1)
 
 
+def test_verifying_has_a_floor_that_a_verification_fits_in(policy_dir: Path) -> None:
+    """Lb11 review M-3: ``verify`` may take the whole wait of the checker and its last reading."""
+    from bladerunner.policy.checker import POLL_S, READ_TIMEOUT_S, SUSPENSION_WAIT_S
+    from bladerunner.policy.loader import MIN_VERIFYING_S, VERIFYING_MARGIN_S
+
+    total = SUSPENSION_WAIT_S + POLL_S + READ_TIMEOUT_S + VERIFYING_MARGIN_S
+    assert MIN_VERIFYING_S == math.ceil(total) == 90
+    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(verifying_s=MIN_VERIFYING_S))
+    assert load_policy(policy_dir).deadlines["verifying_s"].total_seconds() == MIN_VERIFYING_S
+    edit(
+        policy_dir, "policy.json", lambda d: d["deadlines"].update(verifying_s=MIN_VERIFYING_S - 1)
+    )
+    assert "verifying_s" in refused(policy_dir, "policy.json")
+    schema = json.loads((policy_dir / "schema" / "policy.schema.json").read_text(encoding="utf-8"))
+    said = schema["properties"]["deadlines"]["properties"]["verifying_s"]["minimum"]
+    assert said == MIN_VERIFYING_S
+
+
 def test_extensions_are_capped_by_the_module(policy_dir: Path) -> None:
     edit(policy_dir, "policy.json", lambda d: d.update(max_ttl_extensions=0))
     assert load_policy(policy_dir).max_ttl_extensions == 0

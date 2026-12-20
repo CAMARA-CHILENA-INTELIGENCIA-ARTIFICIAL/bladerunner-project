@@ -124,6 +124,54 @@ def test_without_its_label_or_its_policy_an_isolation_does_not_hold(
     assert judge_isolation(reading(**change), "read") == Answer(NOT_HELD, code)
 
 
+NAMES = {"others": 1, "other_pods": ("a",)}
+
+
+@pytest.mark.parametrize("change", [{}, NAMES, {**NAMES, "others_open": 1}])
+def test_a_live_target_is_judged_also_when_the_other_pods_are_unknown(
+    change: dict[str, Any],
+) -> None:
+    """Lb11 security I2: whoever deletes the ReplicaSet does not blind the engine."""
+    found = reading(others_known=False, **change)
+    assert judge_isolation(found, "read").state == HELD
+    missing = reading(others_known=False, policy="missing", **change)
+    assert judge_isolation(missing, "read").code == "isolation_policy_missing"
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ({}, "target_lost"),
+        (NAMES, "target_lost"),  # one is covered, and nobody knows of the rest
+        ({**NAMES, "others_open": 1}, "pod_replaced_not_isolated"),
+    ],
+)
+def test_a_target_that_is_gone_is_lost_also_when_the_other_pods_are_unknown(
+    change: dict[str, Any], code: str
+) -> None:
+    found = reading(target="gone", others_known=False, **change)
+    assert judge_isolation(found, "read") == Answer(NOT_HELD, code)
+
+
+EARLIER = {"earlier": 1, "earlier_policies": ("first",)}
+
+
+def test_an_earlier_policy_that_may_allow_traffic_leaves_the_isolation_unverified() -> None:
+    """ADR-016, amendment of 2026-12-19: 72 connections left a pod whose isolation was held."""
+    assert judge_isolation(reading(**EARLIER), "read").state == HELD  # it only denies
+    opens = reading(**EARLIER, earlier_open=1)
+    assert judge_isolation(opens, "read") == Answer(UNVERIFIED, "earlier_policy_present")
+    assert judge_isolation(reading(earlier_known=False), "read") == Answer(
+        UNVERIFIED, "earlier_policies_unread"
+    )
+
+
+def test_an_earlier_policy_does_not_hide_a_loss() -> None:
+    for change in ({"policy": "missing"}, {"labelled": False}, {"target": "gone"}):
+        found = reading(**EARLIER, earlier_open=1, **change)
+        assert judge_isolation(found, "read").state == NOT_HELD
+
+
 # --- the suspension: held -------------------------------------------------------------------------
 
 
@@ -150,6 +198,39 @@ def test_a_stillness_from_before_the_stoppers_end_is_unverified_if_the_counter_c
 def test_a_stillness_from_before_the_stop_with_no_heartbeat_of_it_is_unverified() -> None:
     later = [beat(at, still_since=STOP - 0.5) for at in (32, 62, 92)]
     assert suspension((running(-20), *later)) == (UNVERIFIED, "baseline_unknown")
+
+
+def test_one_scan_stored_twice_is_one_scan() -> None:
+    """Lb11 review I-1: the engine stored it, its answer was lost and the reader sent it again."""
+    again = beat(92, stored_mono=MONO - 7)
+    assert suspension((running(-20), beat(92), again)) == (UNVERIFIED, "one_heartbeat_only")
+    assert suspension((running(-20), beat(62), beat(92), again))[0] == HELD
+
+
+def test_a_break_counted_around_the_stops_second_is_never_held() -> None:
+    """Lb11 review I-2: still at 0.5 s with no break, still at 2.5 s with one. The stopper's end is
+    a whole second, so nobody can say the break came before it."""
+    later = [beat(at, still_since=STOP + 2.5, still_breaks=1) for at in (2.5, 32, 62, 92)]
+    quiet = beat(0.5, still_since=STOP + 0.5)
+    assert suspension((running(-20), quiet, *later)) == (UNVERIFIED, "break_order_unknown")
+    # Nor when the heartbeat of that second was lost: the last one before it says less breaks.
+    assert suspension((running(-20), *later)) == (UNVERIFIED, "break_order_unknown")
+
+
+def test_a_second_stop_of_a_still_pod_holds_if_its_own_break_was_seen_before() -> None:
+    """The second stopper itself ends the first stillness: the sensor says so while it runs."""
+    later = [beat(at, still_since=STOP + 2.5, still_breaks=1) for at in (2.5, 32, 62, 92)]
+    first = beat(-20, still_since=STOP - 60)
+    assert suspension((first, running(-0.5, still_breaks=1), *later)) == (
+        HELD,
+        "nothing_ran_since",
+    )
+
+
+def test_a_later_stillness_than_the_baselines_is_not_the_same_one() -> None:
+    """The counter is the same and the start is not: another sensor process under the name."""
+    baseline = Baseline(SENSOR, STOP - 0.5, 0)
+    assert suspension(STILL, baseline) == (UNVERIFIED, "baseline_unknown")
 
 
 # --- the suspension: something ran ----------------------------------------------------------------
@@ -184,7 +265,38 @@ def test_what_ran_before_the_stopper_ended_is_not_a_loss() -> None:
 
 def test_verify_detects_a_restart() -> None:
     """The plan's name. The restarted container never saw the stop."""
-    assert suspension(restarted=True, restarts=1) == (NOT_HELD, "container_restarted")
+    assert suspension(restarted=True) == (NOT_HELD, "container_restarted")
+    assert suspension(restart_unknown=True) == (UNVERIFIED, "container_start_unknown")
+
+
+WATCHED = Baseline(SENSOR, STOP + 2, 0)
+WOKE = (*STILL[:4], running(92, still_breaks=1))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"target": "ended"},
+        {"stopper": "live", "stopper_exit": None, "stopper_finished": None},
+        {"stopper_exit": 10},
+        {"stopper_finished": None},
+        {"resumed": True},
+        {"sensor": None},
+    ],
+)
+def test_what_ran_since_a_stop_that_held_is_lost_whatever_else_is_missing(
+    change: dict[str, Any],
+) -> None:
+    """Lb11 review I-5: the baseline is enough, with no word of the granter or of the stopper."""
+    assert suspension(WOKE, WATCHED, **change) == (NOT_HELD, "ran_not_stopped")
+    answer, _ = judge_suspension(None, WOKE, START, MONO, WATCHED)
+    assert answer == Answer(NOT_HELD, "ran_not_stopped")
+    still, _ = judge_suspension(None, STILL, START, MONO, WATCHED)
+    assert still == Answer(UNVERIFIED, "not_checked")
+
+
+def test_what_ran_before_the_baseline_is_not_a_loss_of_it() -> None:
+    assert suspension((running(-20), running(1), *STILL[1:]), WATCHED)[0] == HELD
 
 
 # --- the suspension: unverified -------------------------------------------------------------------
@@ -206,6 +318,7 @@ NO_RESULT = {"stopper_exit": None, "stopper_finished": None}
         ({"sensor": None}, "no_sensor_running"),
         ({"sensor": SENSOR + "-1"}, "no_heartbeat"),  # another sensor's heartbeats
         ({"hpa_pin": "open"}, "scale_not_pinned"),
+        ({"hpa_pin": "unread"}, "scale_pin_unread"),
     ],
 )
 def test_a_reading_that_lacks_a_fact_is_unverified(change: dict[str, Any], code: str) -> None:
@@ -325,6 +438,7 @@ def test_a_stored_heartbeat_is_read() -> None:
         {"still_since": None},  # still or not: a whole scan says one of them
         {"still_problem": "cpu_time"},
         {"complete": False},  # with a count
+        {"not_stopped": 5},  # still, with processes that are not stopped
     ],
 )
 def test_a_heartbeat_of_another_shape_is_not_readable(change: dict[str, Any]) -> None:
@@ -439,7 +553,31 @@ def test_a_granter_that_comes_back_is_heard_and_one_that_does_not_is_unverified(
     assert CheckRig("no_answer", "no_answer", READING).check().isolation.state == HELD
     rig = CheckRig("no_answer")
     assert rig.check().isolation.state == UNVERIFIED
-    assert rig.slept <= checker.ISOLATION_WAIT_S + 2
+    assert rig.slept <= checker.SUSPENSION_WAIT_S + 2
+
+
+def test_one_reading_that_fails_after_a_good_while_does_not_end_the_check() -> None:
+    """Lb11 review I-6: twelve good readings, a 429, and good ones again."""
+    since = {"still_since": STOP + 101}
+    beats = (running(90), beat(101, **since), beat(131, **since), beat(161, **since))
+    good = reading(stopper_finished=int(STOP) + 95)
+    for failed in (1, 14):  # 14 of them are 28 s, more than the isolation's own 20 s
+        rig = CheckRig(*[good] * 12, *["api_error_429"] * failed, good, beats=beats)
+        found = rig.check()
+        assert (found.isolation.state, found.suspension.state) == (HELD, HELD), failed
+
+
+def test_an_earlier_policy_is_answered_at_once() -> None:
+    rig = CheckRig(reading(**EARLIER, earlier_open=1))
+    assert rig.check().isolation.code == "earlier_policy_present"
+    assert rig.slept == 0
+
+
+def test_a_replacement_has_its_own_wait_from_when_the_target_went() -> None:
+    gone, there = reading(target="ended"), reading(target="ended", **NAMES)
+    beats = (running(-20), beat(95))
+    rig = CheckRig(*[READING] * 12, *[gone] * 3, there, beats=beats)
+    assert rig.check().isolation.code == "pod_replaced_isolated"
 
 
 def test_a_replacement_is_given_the_time_to_appear() -> None:

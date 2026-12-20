@@ -289,14 +289,241 @@ def test_after_a_loss_the_session_cannot_conclude_and_may_go_on_hunting() -> Non
     assert rig.engine.continue_hunt(decision) is State.OBSERVING
 
 
-def test_a_doubt_does_not_take_the_containment_back() -> None:
+BLIND = ContainmentCheck(Answer(UNVERIFIED, "no_answer"), Answer(UNVERIFIED, "not_checked"))
+
+
+@pytest.mark.parametrize("now", [doubt(), BLIND])
+def test_a_session_whose_last_look_was_a_doubt_does_not_close_as_contained(
+    now: ContainmentCheck,
+) -> None:
+    """Lb11 review I-3, security I3: absence of data is not held, in the record that is read last
+    either. A look that finds it all again takes the doubt back."""
+    rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
+    decision = executed(rig, 1)
+    rig.engine.verify(decision)
+    rig.checker.now = now
+    rig.engine.recheck()
+    assert status(rig) == ["unverified"]
+    with pytest.raises(DecisionRefused, match="not_held"):
+        rig.engine.conclude(decision)
+    assert rig.session.state is State.VERIFYING
+    rig.checker.now = None
+    rig.engine.recheck()
+    assert status(rig) == ["verified"]
+    assert rig.engine.conclude(decision) is State.CLOSED
+    assert "doubt" not in one(rig, "containment_active")["rungs"][0]
+
+
+@pytest.mark.parametrize(
+    ("now", "parts"), [(doubt(), ["suspension"]), (BLIND, ["isolation", "suspension"])]
+)
+def test_a_close_in_doubt_says_unverified_and_of_what(
+    now: ContainmentCheck, parts: list[str]
+) -> None:
+    rig = rig_at_rung_1()
+    rig.checker.now = now
+    rig.engine.recheck()
+    rig.session.apply(Event.ABORT, actor="alice")
+    (entry,) = one(rig, "containment_active")["rungs"]
+    assert (entry["status"], entry["doubt"]) == ("unverified", parts)
+
+
+def test_the_hunt_may_go_on_from_a_doubt_and_the_next_look_still_decides() -> None:
     rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
     decision = executed(rig, 1)
     rig.engine.verify(decision)
     rig.checker.now = doubt()
     rig.engine.recheck()
+    assert rig.engine.continue_hunt(decision) is State.OBSERVING
+    rig.checker.now = None
+    rig.engine.recheck()
     assert status(rig) == ["verified"]
+
+
+def test_a_doubt_of_the_suspension_does_not_touch_what_rests_on_the_isolation_alone() -> None:
+    rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
+    rig.checker.answers["dc-1"] = RUNG_1
+    first = executed(rig, 1)
+    rig.engine.verify(first)
+    rig.engine.continue_hunt(first)
+    second = executed(rig, 2)
+    rig.engine.verify(second)
+    rig.checker.now = doubt()
+    rig.engine.recheck()
+    assert status(rig) == ["unverified", "verified"]
+    rig.checker.now = lost()
+    rig.engine.recheck()
+    assert status(rig) == ["lost", "verified"]
+    rig.checker.now = RUNG_1
+    rig.engine.recheck()
+    assert status(rig) == ["lost", "verified"]  # a loss is not a doubt: it does not go away
+    assert rig.engine.conclude(second) is State.CLOSED
+
+
+def test_a_loss_and_a_doubt_of_the_same_look_are_both_written() -> None:
+    """Lb11 review I-4: whoever undoes the HPA's pin makes the suspension unverified too."""
+    rig = rig_at_rung_1(("hpa_pinned", *STOPPED))
+    reading = dataclasses.replace(READING, hpa_pin="open")
+    rig.checker.now = ContainmentCheck(IN_PLACE, Answer(UNVERIFIED, "scale_not_pinned"), reading)
+    for _ in range(4):
+        rig.engine.recheck()
+    assert one(rig, "containment_lost")["part"] == "pin"
+    found = one(rig, "containment_rechecked")
+    assert (found["suspension"], found["suspension_reason"], found["lost"]) == (
+        "unverified",
+        "scale_not_pinned",
+        ["pin"],
+    )
+    assert status(rig) == ["unverified"]
+
+
+def test_a_loss_alone_is_not_also_a_change() -> None:
+    rig = rig_at_rung_1()
+    for now in (lost(), ContainmentCheck(Answer(NOT_HELD, "target_lost"), lost().suspension)):
+        rig.checker.now = now
+        rig.engine.recheck()
+    assert len(rig.recorder.of_type("containment_lost")) == 2
+    assert rig.recorder.of_type("containment_rechecked") == []
+
+
+def test_a_rung_2_is_not_said_to_change_at_its_first_look() -> None:
+    """Its suspension is not watched: that nobody asks of it is no news."""
+    rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
+    rig.checker.answers["dc-1"] = doubt()
+    rig.engine.verify(executed(rig, 1))
+    rig.checker.now = ContainmentCheck(IN_PLACE, None, READING)
+    rig.engine.recheck()
+    assert rig.recorder.of_type("containment_rechecked") == []
+
+
+def test_new_pods_outside_the_isolation_are_said() -> None:
+    """Lb11 security m1: the target is alive, so it is no loss, and it is not silent."""
+    rig = rig_at_rung_1()
+    reading = dataclasses.replace(READING, others=3, others_open=3, other_pods=("a", "b", "c"))
+    rig.checker.now = dataclasses.replace(RUNG_1, reading=reading)
+    rig.engine.recheck()
+    found = one(rig, "containment_rechecked")
+    assert (found["others_open"], found["others_known"]) == (3, True)
+    unknown = dataclasses.replace(READING, others_known=False)
+    rig.checker.now = dataclasses.replace(RUNG_1, reading=unknown)
+    rig.engine.recheck()
+    assert rig.recorder.of_type("containment_rechecked")[-1]["others_known"] is False
+    assert status(rig) == ["verified"]
+
+
+def test_an_earlier_policy_that_opens_is_a_doubt_and_not_a_loss() -> None:
+    """ADR-016, amendment of 2026-12-19."""
+    rig = rig_at_rung_1()
+    reading = dataclasses.replace(READING, earlier=1, earlier_policies=("a",), earlier_open=1)
+    rig.checker.now = ContainmentCheck(
+        Answer(UNVERIFIED, "earlier_policy_present"), STILL, reading, BASELINE
+    )
+    rig.engine.recheck()
+    found = one(rig, "containment_rechecked")
+    assert (found["isolation"], found["isolation_code"], found["earlier_open"]) == (
+        "unverified",
+        "earlier_policy_present",
+        1,
+    )
+    assert (rig.recorder.of_type("containment_lost"), status(rig)) == ([], ["unverified"])
+
+
+def test_the_same_run_is_lost_once_though_its_heartbeat_is_forgotten() -> None:
+    """Lb11 review M-2: out of the heartbeats kept, what ran is known by the counter alone."""
+    rig = rig_at_rung_1()
+    for code in ("ran_not_stopped", "ran_and_stopped_again", "ran_cpu_time"):
+        rig.checker.now = lost(code)
+        rig.engine.recheck()
+    assert one(rig, "containment_lost")["code"] == "ran_not_stopped"
+    rig.checker.now = lost("container_restarted")
+    rig.engine.recheck()
+    assert len(rig.recorder.of_type("containment_lost")) == 2
+
+
+def test_what_was_written_is_not_written_again_after_another_action() -> None:
+    rig = rung1_rig(True, "suspended_and_isolated", ("deployment_pinned", *STOPPED))
+    rig.checker.answers["dc-1"] = RUNG_1
+    first = executed(rig, 1)
+    rig.engine.verify(first)
+    open_pin = dataclasses.replace(READING, deployment_pin="open")
+    rig.checker.now = ContainmentCheck(IN_PLACE, lost().suspension, open_pin)
+    rig.engine.recheck()
+    assert len(rig.recorder.of_type("containment_lost")) == 2
+    rig.engine.continue_hunt(first)
+    rig.engine.verify(executed(rig, 2))
+    rig.engine.recheck()
+    assert len(rig.recorder.of_type("containment_lost")) == 2
+
+
+def test_the_changes_are_counted_over_the_actions_of_the_session() -> None:
+    rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
+    rig.checker.answers["dc-1"] = RUNG_1
+    first = executed(rig, 1)
+    rig.engine.verify(first)
+    for turn in range(watch.MAX_CHANGES + 4):
+        rig.checker.now = RUNG_1 if turn % 2 else doubt()
+        rig.engine.recheck()
+    rig.engine.continue_hunt(first)
+    rig.checker.now = RUNG_1
+    rig.engine.verify(executed(rig, 2))
+    rig.checker.now = doubt()
+    rig.engine.recheck()
+    assert len(rig.recorder.of_type("containment_rechecked")) == watch.MAX_CHANGES
+
+
+@pytest.mark.parametrize("rung", [3, 4])
+@pytest.mark.parametrize("part", ["isolation", "suspension", "pin"])
+def test_a_loss_of_rungs_1_and_2_does_not_touch_rungs_3_and_4(rung: int, part: str) -> None:
+    entry = {"rung": rung, "action": "revoke_access"}
+    assert engine_gate._depends(entry, part) is False
+
+
+# --- an isolation that could not be read may be asked again ---------------------------------------
+
+
+def test_a_containment_nobody_could_read_may_be_verified_later() -> None:
+    """Lb11 review I-6. One ``containment_verified`` at most, after any ``unverified``."""
+    rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
+    decision = executed(rig, 1)
+    rig.checker.answers["dc-1"] = BLIND
+    for _ in range(2):
+        result = rig.engine.verify(decision)
+        assert (result.checked, result.state) == (False, State.VERIFYING)
+    rig.checker.answers["dc-1"] = RUNG_1
+    result = rig.engine.verify(decision)
+    assert (result.held, result.rung) == (True, Rung.SUSPEND)
+    assert status(rig) == ["verified"] and rig.engine.watching
+    assert len(rig.recorder.of_type("containment_unverified")) == 2
+    with pytest.raises(DecisionRefused, match="not_verifiable"):
+        rig.engine.verify(decision)
     assert rig.engine.conclude(decision) is State.CLOSED
+
+
+def test_one_verified_later_may_also_have_failed() -> None:
+    rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
+    decision = executed(rig, 1)
+    rig.checker.answers["dc-1"] = BLIND
+    rig.engine.verify(decision)
+    rig.checker.answers["dc-1"] = ContainmentCheck(Answer(NOT_HELD, "isolation_policy_missing"))
+    assert rig.engine.verify(decision).state is State.PROPOSAL
+    assert status(rig) == ["failed"]
+
+
+# --- who signs the next rung sees what was lost ---------------------------------------------------
+
+
+def test_the_containment_shown_names_every_loss_and_doubt() -> None:
+    rig = rig_at_rung_1(("deployment_pinned", *STOPPED))
+    (entry,) = rig.session.containment
+    assert (entry["decision_id"], entry["status"]) == ("dc-1", "verified")
+    assert "lost" not in entry
+    reverted = dataclasses.replace(READING, deployment_pin="open")
+    rig.checker.now = ContainmentCheck(IN_PLACE, lost().suspension, reverted)
+    rig.engine.recheck()
+    (entry,) = rig.session.containment
+    assert (entry["status"], entry["lost"]) == ("lost", ["ran_cpu_time", "pin_reverted"])
+    entry["status"] = "verified"  # a copy
+    assert status(rig) == ["lost"]
 
 
 def test_the_watch_goes_on_after_the_hunt_continues_and_under_rung_2() -> None:
@@ -375,7 +602,14 @@ def test_what_flaps_cannot_fill_the_evidence_and_a_loss_is_still_written() -> No
     for turn in range(2 * watch.MAX_CHANGES):
         rig.checker.now = RUNG_1 if turn % 2 else doubt()
         rig.engine.recheck()
-    assert len(rig.recorder.of_type("containment_rechecked")) == watch.MAX_CHANGES
+    written = rig.recorder.of_type("containment_rechecked")
+    assert len(written) == watch.MAX_CHANGES
+    # The last one says so (Lb11 review M-4), and the state goes on without being written.
+    assert [e.get("last_change") for e in written] == [None] * (watch.MAX_CHANGES - 1) + [True]
+    assert status(rig) == ["verified"]
+    rig.checker.now = doubt()
+    rig.engine.recheck()
+    assert status(rig) == ["unverified"]
     rig.checker.now = lost()
     rig.engine.recheck()
     assert len(rig.recorder.of_type("containment_lost")) == 1

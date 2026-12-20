@@ -34,16 +34,19 @@ HELD = Reading(
     others=0,
     others_open=0,
     other_pods=(),
+    others_known=True,
     earlier=0,
     earlier_policies=(),
+    earlier_open=0,
+    earlier_known=True,
     shared=True,
     sensor=f"br-sensor-{SESSION}",
     stopper="ended",
     stopper_exit=0,
     stopper_finished=1_799_999_881,
     resumed=False,
-    restarts=0,
     restarted=False,
+    restart_unknown=False,
     deployment_pin="pinned",
     hpa_pin=None,
 )
@@ -74,8 +77,11 @@ def test_a_reading_goes_and_comes_back_the_same() -> None:
         ("stopper_exit", "0"),
         ("stopper_finished", 1.5),
         ("resumed", "no"),
-        ("restarts", None),
         ("restarted", 0),
+        ("restart_unknown", None),
+        ("others_known", 1),
+        ("earlier_known", "yes"),
+        ("earlier_open", 1),  # more open than there are
         ("deployment_pin", "paused"),
         ("hpa_pin", True),
     ],
@@ -103,6 +109,13 @@ def test_the_names_are_bounded_and_a_stopper_that_did_not_end_has_no_result() ->
         Reading.read({**HELD.answer(), "others": 50, "other_pods": names})
     with pytest.raises(ValueError):
         Reading.read({**HELD.answer(), "stopper": "live"})
+
+
+def test_policies_that_could_not_be_listed_are_not_counted() -> None:
+    unread = {**HELD.answer(), "earlier_known": False}
+    assert Reading.read(unread).earlier_known is False
+    with pytest.raises(ValueError):
+        Reading.read({**unread, "earlier": 1, "earlier_policies": ["a"]})
 
 
 def test_only_an_ok_carries_a_reading_and_an_ok_without_one_is_malformed() -> None:
