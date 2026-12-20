@@ -651,6 +651,17 @@ def test_a_start_nobody_knows_is_waited_for_a_while_and_not_the_whole_time() -> 
     assert rig.check().suspension == Answer(NOT_HELD, "container_restarted")
 
 
+def test_each_thing_waited_for_has_its_own_time() -> None:
+    """Lb11 N-6: 16 s for a start nobody knows take nothing from the pod that replaces the target,
+    nor the other way round."""
+    unknown = reading(restart_unknown=True)
+    gone, there = reading(target="ended"), reading(target="ended", **NAMES)
+    rig = CheckRig(*[unknown] * 8, *[gone] * 8, there)
+    assert rig.check().isolation == Answer(NOT_HELD, "pod_replaced_isolated")
+    rig = CheckRig(*[gone] * 8, *[unknown] * 8, reading(restarted=True))
+    assert rig.check().suspension == Answer(NOT_HELD, "container_restarted")
+
+
 # --- a look that finds the granter's readings taken (Lb11 N-1) ------------------------------------
 
 
@@ -661,6 +672,20 @@ def test_a_look_waits_its_turn_to_read_and_no_longer_than_its_bound() -> None:
     rig = CheckRig("readings_busy")
     assert rig.checker.look(rig.question).isolation == Answer(UNVERIFIED, "readings_busy")
     assert checker.READING_TURN_S <= rig.slept <= checker.READING_TURN_S + 1
+
+
+def test_a_look_waits_for_two_readings_that_take_all_their_time() -> None:
+    """Lb11 N-8: the tenth session reads once two rounds of four have ended, each as slow as a
+    reading may be. A shorter turn would leave it without one."""
+    rig = CheckRig()
+    slow = 2 * checker.READ_TIMEOUT_S
+
+    def taken(*_: Any, **__: Any) -> Any:
+        return (READING, "read") if rig.slept > slow else (None, "readings_busy")
+
+    rig.reader.read_containment = taken  # type: ignore[method-assign]
+    assert rig.checker.look(rig.question).isolation.state == HELD
+    assert slow < rig.slept <= checker.READING_TURN_S
 
 
 def test_a_look_asks_again_for_nothing_else_and_not_once_the_session_closes() -> None:
