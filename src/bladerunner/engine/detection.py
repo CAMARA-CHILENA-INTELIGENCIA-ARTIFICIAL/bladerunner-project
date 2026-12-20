@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The detectors' runners of the engine's open sessions (TASK-026).
+
+A session gets its runner (``hunt.detectors.runner``) when the controller says which sensor
+watches it (``session.sensors_ready``). The runner is handed ``proposer``: a function that opens a
+proposal of rung 1 with the session's engine, the one thing of the engine it can reach. Deciding,
+promoting and executing stay with the engine and with who signs (ADR-012, ADR-015).
+
+Each session's turn runs on a thread of its own, one at a time, as the looks at a containment do:
+one that is slow delays no other session, no abort and no sweep.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
+from typing import Final
+
+from bladerunner.hunt.detectors.profile import DetectorProfile
+from bladerunner.hunt.detectors.runner import Answer, DetectorRunner, Propose
+from bladerunner.hunt.detectors.verdicts import Outcome
+from bladerunner.hunt.proposals import TargetRef
+from bladerunner.hunt.session import HuntSession, SessionBusy, TransitionRejected
+from bladerunner.policy.engine import DecisionRefused, PolicyEngine, ProposalRejected
+from bladerunner.policy.models import ActionName, Proposal, Rung, Verdict
+
+logger = logging.getLogger(__name__)
+
+DETECT_PERIOD_S: Final = 2.0  # the pod sensor's own period
+VERDICT_RESERVE_BYTES: Final = 16 * 1024
+
+
+def proposer(engine: PolicyEngine) -> Propose:
+    """What a runner may ask of ``engine``: rung 1 on its pod, for what was detected."""
+
+    def propose(
+        target: TargetRef, refs: tuple[str, ...], said: tuple[tuple[str, str], ...]
+    ) -> Answer:
+        proposal = Proposal(
+            action=ActionName.SUSPEND.value,
+            rung=int(Rung.SUSPEND),
+            target=target,
+            evidence_refs=refs,
+            skip_from_rung=None,
+            justification_sha256=None,
+            skip_justification=None,
+            corroborations=tuple(
+                Verdict(
+                    detector=detector, verdict=Outcome.DETECTED.value, evidence_refs=(citation,)
+                )
+                for detector, citation in said
+            ),
+        )
+        try:
+            engine.propose(proposal)
+        except ProposalRejected:  # why is on the record
+            return "refused"
+        except (DecisionRefused, TransitionRejected, SessionBusy):
+            return "ask_again"  # the resolver did not answer, or the session moved meanwhile
+        return "opened"
+
+    return propose
+
+
+class Detection:
+    """The runners, by session. Thread safe."""
+
+    def __init__(
+        self, profile: DetectorProfile, evidence_root: Path, require: Callable[[int], None]
+    ) -> None:
+        """``require`` raises if the evidence quota has no room for that many bytes."""
+        self._profile, self._root, self._require = profile, evidence_root, require
+        self._lock = threading.Lock()
+        self._runners: dict[str, DetectorRunner | None] = {}  # None: it could not be made
+        self._turns: dict[str, threading.Thread] = {}
+
+    def watch(
+        self,
+        session: HuntSession,
+        engine: PolicyEngine,
+        pod_uid: str,
+        labels: Mapping[str, str] | None,
+    ) -> None:
+        """Give ``session`` its runner. A failure is logged and shown, never raised: the hunt goes
+        on without detectors, and nobody reads that as "nothing found"."""
+        session_id = session.info.session_id
+        runner = None
+        try:
+            runner = DetectorRunner(
+                session,
+                self._profile,
+                self._root / session_id,
+                proposer(engine),
+                pod_uid=pod_uid,
+                labels=labels,
+                allow_negative=lambda: self._require(VERDICT_RESERVE_BYTES),
+            )
+        except Exception as exc:  # noqa: BLE001 - see above
+            logger.error("%s: no detectors: %s", session_id, type(exc).__name__)
+        with self._lock:
+            self._runners[session_id] = runner
+
+    def runner(self, session_id: str) -> DetectorRunner | None:
+        with self._lock:
+            return self._runners.get(session_id)
+
+    def state(self, session_id: str) -> str:
+        """``running``, ``failed``, or ``off`` for a session whose sensor was never named."""
+        with self._lock:
+            if session_id not in self._runners:
+                return "off"
+            runner = self._runners[session_id]
+        return "failed" if runner is None else runner.state
+
+    def forget(self, session_id: str) -> None:
+        with self._lock:
+            self._runners.pop(session_id, None)
+            self._turns.pop(session_id, None)
+
+    def turn(self, open_ids: Iterable[str]) -> None:
+        """Start the turn of each open session whose last one ended. Waits for none."""
+        with self._lock:
+            for session_id in open_ids:
+                runner, last = self._runners.get(session_id), self._turns.get(session_id)
+                if runner is None or (last is not None and last.is_alive()):
+                    continue
+                turn = threading.Thread(
+                    target=runner.turn, name=f"detect-{session_id}", daemon=True
+                )
+                self._turns[session_id] = turn
+                turn.start()
+
+    def join(self, timeout_s: float) -> None:
+        """Wait for the turns that run, at most ``timeout_s`` in all."""
+        with self._lock:
+            turns = list(self._turns.values())
+        end = time.monotonic() + timeout_s
+        for turn in turns:
+            turn.join(max(0.0, end - time.monotonic()))

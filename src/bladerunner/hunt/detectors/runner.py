@@ -1,0 +1,303 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Marcelo Báez Cerda and Bladerunner Contributors
+"""The runner of the two detectors over one live session (TASK-026).
+
+Each ``turn`` reads the evidence written since the last one, runs both detectors on it, writes
+what they say (``HuntSession.record_verdict``) and proposes rung 1 for what they detected. It is
+given a function that proposes and nothing else: it cannot decide, execute or sign.
+
+**What it reads.** A detector is given the context (what coverage depends on: the session's and
+the sensors' events and the heartbeats), the commands and connections of the last
+``correlation_s`` and the events of the batch. Everything else is dropped once it was looked at,
+and what it showed stays: a gap of one batch is a gap of every later ``no_evidence``. So the
+memory of a runner is bounded (``MAX_CONTEXT``, ``MAX_CARRY`` and one batch), whatever the suspect
+does, and so is the work of a turn: one batch of ``BATCH_EVENTS`` events and ``BATCH_BYTES``. If
+the context itself overflows, its start is lost and the detectors say ``no_evidence``.
+
+**What it says.** ``detected`` once per finding (detector, rule and pattern); the same finding is
+said again only when it is seen again ``REPEAT_S`` later with no proposal open, at most
+``MAX_DETECTED`` a session. ``no_evidence`` and ``not_detected`` are written when a heartbeat or
+a new gap changes the last answer, at most ``MAX_NEGATIVES``, and never for a detector that
+already detected something. The sealed evidence is still the whole account: these are what the
+engine knew while it hunted, each up to its own ``to_seq``.
+
+**What it proposes.** Every detection not proposed yet, in one proposal of ``suspend``, when the
+session is ``observing`` and nothing is applied to the pod. The target carries the uid that
+``sensors_ready`` named: the engine refuses it if the pod is another by now. An answer that says
+no is final; with no answer it asks again, ``MAX_ASKS`` times.
+
+**When it fails.** It never raises. The session goes on, and its evidence says so
+(``detectors_failed``, once per code): a detector that could not look at something never says
+``not_detected`` again, and evidence that is not an intact chain stops the runner.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Final, Literal
+
+from bladerunner.hunt.detector_records import TooManyVerdicts
+from bladerunner.hunt.detectors import credential, destructive
+from bladerunner.hunt.detectors.base import Target
+from bladerunner.hunt.detectors.coverage import assess
+from bladerunner.hunt.detectors.profile import DetectorProfile
+from bladerunner.hunt.detectors.reader import EvidenceReader, EvidenceTampered, ReadEvent
+from bladerunner.hunt.detectors.verdicts import MAX_REFS, DetectorVerdict, EvidenceRef, Outcome
+from bladerunner.hunt.heartbeats import HEARTBEAT
+from bladerunner.hunt.lifecycle import State
+from bladerunner.hunt.proposals import TargetRef
+from bladerunner.hunt.session import EvidenceError, HuntSession, SessionBusy
+
+logger = logging.getLogger(__name__)
+
+BATCH_EVENTS: Final = 1024  # of one turn: ten times what a sensor may send in a period
+BATCH_BYTES: Final = 4 * 1024 * 1024
+MAX_CONTEXT: Final = 4096  # a day of heartbeats and over a thousand more
+MAX_CARRY: Final = 256
+MAX_DETECTED: Final = 32
+MAX_NEGATIVES: Final = 32
+MAX_ASKS: Final = 5
+REPEAT_S: Final = 300.0
+MAX_CITED: Final = 32  # of what the rules hit, in a proposal
+EVIDENCE_NOT_READ: Final = "evidence_not_read"
+NOT_PROPOSED: Final = "not_proposed"
+RUNNER_ERROR: Final = "runner_error"
+_JOINED = frozenset({("pod", "exec"), ("pod", "net")})
+# Recomputed from the context at each turn: a silence that ended inside the limit is not a gap.
+_RECOMPUTED = frozenset({"no_heartbeat_proof"})
+
+Answer = Literal["opened", "refused", "ask_again"]
+Propose = Callable[[TargetRef, tuple[str, ...], tuple[tuple[str, str], ...]], Answer]
+
+
+@dataclass(frozen=True)
+class _Found:
+    """A detection on the record: its event, its detector and the observations it hit."""
+
+    citation: str
+    detector: str
+    observed: tuple[str, ...]
+
+
+class _Detector:
+    """What one detector has said so far."""
+
+    def __init__(self) -> None:
+        self.gaps: dict[str, None] = {}
+        self.shown: dict[int, EvidenceRef] = {}  # the events that showed those gaps
+        self.said: tuple[Outcome, tuple[str, ...]] | None = None
+        self.detected = False
+        self.failed = False
+
+
+class DetectorRunner:
+    """See the module. ``turn`` may be called from any thread, one at a time."""
+
+    def __init__(
+        self,
+        session: HuntSession,
+        profile: DetectorProfile,
+        folder: Path,
+        propose: Propose,
+        *,
+        pod_uid: str,
+        labels: Mapping[str, str] | None,
+        allow_negative: Callable[[], None] = lambda: None,
+    ) -> None:
+        """``labels``: the pod's when its sensor was attached, or None if they are not known.
+        ``allow_negative`` raises if the evidence has no room for an answer that found nothing."""
+        self._session, self._profile, self._propose = session, profile, propose
+        scope = session.info.scope
+        self._pod = TargetRef(**scope.model_dump(), uid=pod_uid)
+        self._target = None if labels is None else Target(scope.namespace, labels)
+        self._allow_negative = allow_negative
+        self._binding = session.bind_detectors()
+        session.record_detectors_target(self._binding, pod_uid, labels)
+        self._reader = EvidenceReader(
+            folder,
+            head=lambda: session.detectors_head(self._binding),
+            max_events=BATCH_EVENTS,
+            max_bytes=BATCH_BYTES,
+        )
+        self._now: Callable[[], float] = time.monotonic
+        self._turning = threading.Lock()
+        self._stopped = False
+        self._context: deque[ReadEvent] = deque(maxlen=MAX_CONTEXT)
+        self._carry: list[ReadEvent] = []
+        self._detectors = {m.DETECTOR: _Detector() for m in (credential, destructive)}
+        self._last: dict[tuple[str, str | None, str | None], float] = {}
+        self._detected = self._negatives = self._asked = 0
+        self._waiting: list[_Found] = []
+        self._failures: set[str] = set()
+
+    @property
+    def state(self) -> str:
+        """``running``, or ``failed`` once anything of it failed: it may have missed something."""
+        return "failed" if self._failures else "running"
+
+    def turn(self) -> None:
+        """Read, look, say and propose. Never raises; a turn while another runs does nothing."""
+        if not self._turning.acquire(blocking=False):
+            return
+        try:
+            if self._stopped or self._session.state is State.CLOSED:
+                return
+            self._look()
+            self._ask()
+        except EvidenceTampered:
+            self._stopped = True
+            self._fail(EVIDENCE_NOT_READ)
+        except SessionBusy:  # its close runs CCHIA: the sealed evidence says the rest
+            self._lost()
+        except Exception as exc:  # noqa: BLE001 - the hunt goes on, and its evidence says so
+            if self._session.state is State.CLOSED:
+                return  # it closed meanwhile: there is nothing more to say
+            logger.error("%s: the detectors: %s", self._id, type(exc).__name__)
+            self._lost()
+            self._fail(RUNNER_ERROR)
+        finally:
+            self._turning.release()
+
+    @property
+    def _id(self) -> str:
+        return self._session.info.session_id
+
+    def _lost(self) -> None:
+        """A batch may have gone by unseen: neither detector says ``not_detected`` any more."""
+        for own in self._detectors.values():
+            own.failed = True
+
+    def _fail(self, code: str) -> None:
+        if code in self._failures:
+            return
+        self._failures.add(code)
+        logger.error("%s: the detectors failed: %s", self._id, code)
+        try:
+            self._session.record_detectors_failed(self._binding, code)
+        except Exception as exc:  # noqa: BLE001 - said in the log and in the session's status
+            logger.error("%s: not on the record: %s", self._id, type(exc).__name__)
+
+    # --- look and say ---
+
+    def _look(self) -> None:
+        batch = self._reader.read_new()
+        new = [event for event in batch.events if event.source != "detectors"]
+        if not any(event.source != "session" for event in new):
+            self._keep(new)  # nothing was observed: the answer is the one it gave
+            return
+        every = {event.seq: event for event in (*self._context, *self._carry, *new)}
+        window = [every[seq] for seq in sorted(every)]
+        beat = any((event.source, event.type) == HEARTBEAT for event in new)
+        report = assess(window, head_seq=batch.head_seq, head_sha256=batch.head_sha256)
+        observed = {e.seq: e.ref for e in window if (e.source, e.type) in _JOINED}
+        self._keep(new)
+        for module in (credential, destructive):
+            own = self._detectors[module.DETECTOR]
+            try:
+                verdict = module.evaluate(window, report, self._profile, target=self._target)
+            except Exception as exc:  # noqa: BLE001 - what it could not look at is never "clean"
+                logger.error("%s: %s: %s", self._id, module.DETECTOR, type(exc).__name__)
+                own.failed = True
+                self._fail(module.DETECTOR)
+                continue
+            if verdict.outcome is Outcome.DETECTED:
+                own.detected = True
+                self._say_detected(verdict, observed)
+            elif not own.detected:
+                self._say_nothing_found(own, verdict, beat)
+
+    def _keep(self, new: list[ReadEvent]) -> None:
+        """Hold what later batches need of this one, and drop the rest."""
+        self._context.extend(
+            e for e in new if e.source in ("session", "sensors") or (e.source, e.type) == HEARTBEAT
+        )
+        joined = [e for e in (*self._carry, *new) if (e.source, e.type) in _JOINED]
+        newest = max((e.accepted_at for e in joined if e.accepted_at is not None), default=0)
+        oldest = newest - self._profile.correlation_s * 1_000_000
+        kept = [e for e in joined if e.accepted_at is not None and e.accepted_at >= oldest]
+        self._carry = kept[-MAX_CARRY:]
+
+    def _say_detected(self, verdict: DetectorVerdict, observed: Mapping[int, str]) -> None:
+        key = (verdict.detector, verdict.rule, verdict.pattern_id)
+        now, last = self._now(), self._last.get(key)
+        if last is not None and (
+            now - last < REPEAT_S or self._session.state is not State.OBSERVING
+        ):
+            return
+        if self._detected >= MAX_DETECTED:
+            return
+        citation = self._session.record_verdict(self._binding, verdict)
+        self._detected += 1
+        self._last[key] = now
+        hit = tuple(observed[r.seq] for r in verdict.evidence_refs if r.seq in observed)
+        self._waiting.append(_Found(citation, verdict.detector, hit))
+
+    def _say_nothing_found(self, own: _Detector, verdict: DetectorVerdict, beat: bool) -> None:
+        fresh = [g for g in verdict.gaps if g not in own.gaps and g not in _RECOMPUTED]
+        if fresh:
+            own.gaps.update(dict.fromkeys(fresh))
+            for ref in verdict.evidence_refs:
+                if len(own.shown) < MAX_REFS:
+                    own.shown.setdefault(ref.seq, ref)
+        if own.failed or not (beat or fresh):
+            return
+        if own.gaps:
+            verdict = self._with_earlier_gaps(own, verdict)
+        answer = verdict.outcome, verdict.gaps
+        if answer == own.said or self._negatives >= MAX_NEGATIVES:
+            return
+        try:
+            self._allow_negative()
+            self._session.record_verdict(self._binding, verdict)
+        except (EvidenceError, TooManyVerdicts) as exc:
+            # No room: the sealed evidence will say it. What is detected has its own room.
+            logger.error("%s: an answer was not written: %s", self._id, type(exc).__name__)
+            return
+        self._negatives += 1
+        own.said = answer
+
+    @staticmethod
+    def _with_earlier_gaps(own: _Detector, verdict: DetectorVerdict) -> DetectorVerdict:
+        refs = {ref.seq: ref for ref in verdict.evidence_refs}
+        for seq, ref in own.shown.items():
+            if len(refs) >= MAX_REFS:
+                break
+            refs.setdefault(seq, ref)
+        window = verdict.coverage
+        return replace(
+            verdict,
+            outcome=Outcome.NO_EVIDENCE,
+            gaps=tuple({*verdict.gaps, *own.gaps}),
+            evidence_refs=tuple(refs.values()),
+            coverage=replace(
+                window,
+                from_seq=min(window.from_seq, *refs),
+                to_seq=max(window.to_seq, *refs),
+            ),
+        )
+
+    # --- propose ---
+
+    def _ask(self) -> None:
+        if (
+            not self._waiting
+            or self._session.state is not State.OBSERVING
+            or self._session.applied  # contained already: rung 1 is behind it
+        ):
+            return
+        observed = dict.fromkeys(ref for found in self._waiting for ref in found.observed)
+        said = tuple((found.detector, found.citation) for found in self._waiting)
+        refs = (*list(observed)[:MAX_CITED], *(citation for _, citation in said))
+        answer = self._propose(self._pod, refs, said)
+        self._asked += 1
+        if answer == "ask_again" and self._asked < MAX_ASKS:
+            return
+        self._waiting, self._asked = [], 0
+        if answer == "ask_again":
+            self._fail(NOT_PROPOSED)

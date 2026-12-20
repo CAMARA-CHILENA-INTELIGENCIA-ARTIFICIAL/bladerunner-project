@@ -17,6 +17,7 @@ As ``hunt.sensor_records``, it reads the names of the session module when it run
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
@@ -30,8 +31,12 @@ if TYPE_CHECKING:
 
 DETECTORS: Final = "detectors"
 VERDICT: Final = "verdict"
-# Of a verdict: at most 64 citations, about 8 KiB. All of a session's fit in 3 MiB.
-MAX_VERDICTS: Final = 256
+# What the session says of its detectors, under its own source.
+DETECTOR_TYPES: Final = ("detectors_target", "detectors_failed")
+# A verdict has at most 64 citations: 12 KiB of the volume at most, under 1 MiB a session.
+MAX_VERDICTS: Final = 64
+MAX_FAILURES: Final = 8
+_CODE = re.compile(r"[a-z][a-z0-9_]{0,62}", re.ASCII)
 _TOKEN: Final = object()
 
 
@@ -75,6 +80,7 @@ class _DetectorRecords:
     _detectors: DetectorBinding | None = None
     # By citation, the detector and its outcome; replaced whole, never changed.
     _verdicts: Mapping[str, tuple[str, str]] = MappingProxyType({})
+    _detector_failures = 0
 
     if TYPE_CHECKING:  # what the session defines
         _lock: threading.RLock
@@ -106,8 +112,7 @@ class _DetectorRecords:
         session is closed. Nothing is written then."""
         from bladerunner.hunt.detectors.verdicts import DetectorVerdict  # imports this package
 
-        if type(binding) is not DetectorBinding or binding is not self._detectors:
-            raise NotTheRunner("only the runner of this session's detectors writes a verdict")
+        self._check_runner(binding)
         if type(verdict) is not DetectorVerdict:
             raise TypeError("verdict must be a DetectorVerdict")
         self._check_stored(verdict)
@@ -136,6 +141,48 @@ class _DetectorRecords:
         with self._lock:
             found: str = self._run(store, _session.EvidenceError)
             return found
+
+    def detectors_head(self, binding: DetectorBinding) -> tuple[int, str]:
+        """The number and hash of the last event stored: up to where the runner may read."""
+        self._check_runner(binding)
+        return self._recorder.chain_head()
+
+    def record_detectors_target(
+        self, binding: DetectorBinding, pod_uid: str, labels: Mapping[str, str] | None
+    ) -> str:
+        """Say which pod the detectors look at, and by which labels they choose its pattern."""
+        known = None if labels is None else dict(labels)
+        self._check_runner(binding)
+        payload = {"pod_uid": pod_uid, "labels": known}
+        return self._about_detectors(
+            lambda: self._write(_session._SESSION, "detectors_target", payload)
+        )
+
+    def record_detectors_failed(self, binding: DetectorBinding, code: str) -> str | None:
+        """Say that the detectors failed, with a fixed code. None past ``MAX_FAILURES``."""
+        self._check_runner(binding)
+        if type(code) is not str or _CODE.fullmatch(code) is None:
+            raise ValueError("code must be a fixed code")
+        if self._detector_failures >= MAX_FAILURES:
+            return None
+        self._detector_failures += 1
+        return self._about_detectors(
+            lambda: self._write(_session._SESSION, "detectors_failed", {"code": code})
+        )
+
+    def _about_detectors(self, write: Callable[[], str]) -> str:
+        def store() -> str:
+            if self._current() is State.CLOSED:
+                raise _session.EvidenceError("the session is closed")
+            return write()
+
+        with self._lock:
+            found: str = self._run(store, _session.EvidenceError)
+            return found
+
+    def _check_runner(self, binding: object) -> None:
+        if type(binding) is not DetectorBinding or binding is not self._detectors:
+            raise NotTheRunner("only the runner of this session's detectors may do this")
 
     def _check_stored(self, verdict: DetectorVerdict) -> None:
         """The disk, without the lock: an event written is never changed by this process."""

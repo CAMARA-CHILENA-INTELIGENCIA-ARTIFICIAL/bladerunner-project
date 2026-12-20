@@ -100,6 +100,11 @@ from bladerunner.policy.models import Decision, Outcome
 
 logger = logging.getLogger(__name__)
 
+MAX_LABELS = 64  # of a pod: as many as the controller sends (``k8s.ephemeral``)
+_LABEL_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?"
+_LABEL_KEY = re.compile(rf"(?:[a-z0-9](?:[a-z0-9.-]{{0,251}}[a-z0-9])?/)?{_LABEL_NAME}")
+_LABEL_VALUE = re.compile(rf"(?:{_LABEL_NAME})?")
+
 ACTOR: Final = re.compile(r"^[A-Za-z0-9@._:-]{1,128}$")
 MAX_SIGNATURE_TEXT: Final = 64 * 1024
 CLOSE_DETAIL: Final = "operator_close"
@@ -155,6 +160,20 @@ def _approval(args: Mapping[str, object]) -> ApprovalRequest:
         raise RequestRefused("bad_request") from None
 
 
+def _labels(value: object) -> dict[str, str] | None:
+    """A pod's labels, as Kubernetes writes them, or None."""
+    if value is None:
+        return None
+    if type(value) is not dict or len(value) > MAX_LABELS:
+        raise RequestRefused("bad_request")
+    for key, text in value.items():
+        if type(key) is not str or type(text) is not str:
+            raise RequestRefused("bad_request")
+        if not _LABEL_KEY.fullmatch(key) or not _LABEL_VALUE.fullmatch(text):
+            raise RequestRefused("bad_request")
+    return dict(value)
+
+
 def _decision(decision: Decision) -> dict[str, object]:
     return {
         "decision_id": decision.decision_id,
@@ -194,7 +213,11 @@ class Operations:
             raise RequestRefused("evidence_quota") from None
 
     def _outcome(self, session_id: str, proposal_id: str, **values: object) -> None:
+        open_ids = self._sessions.open_ids()  # before this lock: it has its own
         with self._lock:
+            for memory in (self._outcomes, self._held):  # nobody can ask for a closed session's
+                for gone in [i for i in memory if i not in open_ids and i != session_id]:
+                    del memory[gone]
             found = self._outcomes.setdefault(session_id, {}).setdefault(proposal_id, {})
             found.update(values)
 
@@ -240,8 +263,12 @@ class Operations:
         session's own sensor, ``br-sensor-<session>``, the container whose process namespace it
         shares, and the uid of the pod its attach patch tested, H5), the three go into the
         transition's detail, so the evidence says what was watched. A sensor whose pod is not
-        named is refused: it would be unknown whose processes it sees."""
-        if set(args) == {"session_id", "sensor", "target_container", "pod_uid"}:
+        named is refused: it would be unknown whose processes it sees. The session then gets its
+        detectors (TASK-026); ``labels`` are the pod's at the attach, by which they choose its
+        pattern: without them they have none, and say ``no_evidence``."""
+        uid: str | None = None
+        labels = _labels(args.get("labels"))
+        if set(args) - {"labels"} == {"session_id", "sensor", "target_container", "pod_uid"}:
             session_id = _text(args, "session_id")
             sensor = _text(args, "sensor")
             target = _text(args, "target_container", _CONTAINER)
@@ -257,6 +284,8 @@ class Operations:
             session.apply(Event.SENSORS_READY, actor="controller", detail=detail)
         except TransitionRejected:
             raise RequestRefused("bad_state") from None
+        if uid is not None:
+            self._sessions.watch(session.info.session_id, uid, labels)
         return self._status(session)
 
     def _status(self, session: HuntSession) -> dict[str, object]:
@@ -277,6 +306,7 @@ class Operations:
             "containment": session.containment,
             "release": session.release,
             "outcomes": outcomes,
+            "detectors": self._sessions.detectors_state(info.session_id),
         }
 
     def status(self, args: Mapping[str, object]) -> object:

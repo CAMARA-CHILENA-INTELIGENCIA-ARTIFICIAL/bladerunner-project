@@ -100,7 +100,7 @@ from bladerunner.hunt.corroborations import (
     declared_by,
     signed_verdicts,
 )
-from bladerunner.hunt.detector_records import DETECTORS, _DetectorRecords
+from bladerunner.hunt.detector_records import DETECTOR_TYPES, DETECTORS, _DetectorRecords
 from bladerunner.hunt.engine_gate import ENGINE_TYPES, _EngineGate
 from bladerunner.hunt.events.directed_text import scan, scan_joined
 from bladerunner.hunt.events.normalizer import Limits, Normalized, normalize
@@ -144,6 +144,7 @@ _SESSION_TYPES = (
     *ASSESSMENT_TYPES,
     *PROMOTION_TYPES,
     *RELEASE_TYPES,
+    *DETECTOR_TYPES,
 )
 
 # Source of the events that the session writes about its sensors: that one gave no data

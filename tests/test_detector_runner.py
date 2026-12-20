@@ -15,12 +15,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
-from bladerunner.hunt.detectors.runner import DetectorRunner
 
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine import detection
 from bladerunner.hunt.detectors import credential, destructive, runner
+from bladerunner.hunt.detectors.runner import DetectorRunner
 from bladerunner.hunt.lifecycle import Event, State
+from bladerunner.hunt.session import SessionBusy
 from bladerunner.policy.engine import PolicyEngine
 from tests.detector_hunt import Hunt, real_hunt
 from tests.operator_rig import UID, OperatorRig
@@ -344,7 +345,7 @@ def test_a_detector_that_fails_stops_nothing_and_is_never_read_as_clean(
 
 def test_a_tampered_evidence_stops_the_runner_with_no_verdict(watched: Watched) -> None:
     watched.honey()
-    victim = sorted((watched.hunt.folder / "events").iterdir())[-1]
+    victim = max((watched.hunt.folder / "events").iterdir())
     victim.write_bytes(victim.read_bytes().replace(b"8081", b"8082"))
     watched.turn()
     watched.turn()
@@ -352,6 +353,22 @@ def test_a_tampered_evidence_stops_the_runner_with_no_verdict(watched: Watched) 
         ["evidence_not_read"], [], [],
     )  # fmt: skip
     assert watched.hunt.session.state is State.OBSERVING
+
+
+def test_a_session_busy_with_its_close_is_not_a_failure_of_the_detectors(
+    watched: Watched, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def busy(*args: object) -> str:
+        raise SessionBusy
+
+    watched.hunt.beat()
+    with monkeypatch.context() as patched:
+        patched.setattr(watched.hunt.session, "record_verdict", busy)
+        watched.turn()
+    assert (watched.runner.state, watched.failures()) == ("running", [])
+    watched.hunt.beat()  # the batch was not looked at whole: nothing is "not detected" any more
+    watched.turn()
+    assert watched.verdicts() == []
 
 
 def test_a_runner_that_cannot_be_made_does_not_stop_the_hunt(
