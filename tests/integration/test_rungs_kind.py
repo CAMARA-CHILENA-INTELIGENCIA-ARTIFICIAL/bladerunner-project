@@ -397,17 +397,19 @@ class Hunt:
                 releaser=RemoteReleaser(actuator_url) if release else None,
             )
 
+        self.cancels = CancelSender(k_act, actuator_url)
         self.sessions = EngineSessions(
             policy=policy,
             evidence_root=evidence,
             cluster=CLUSTER_NAME,
             resolver=resolver,
-            cancel_sender=CancelSender(k_act, actuator_url),
+            cancel_sender=self.cancels,
             grant_sender=self.grants,
             engine_factory=factory,
             promotion_verifiers=lambda session: accept_promotion,
             release_verifiers=production_releases(policy, nonces, resolver) if release else None,
         )
+        self.cancels.start()  # as the engine process does: without it no cancel leaves
         self.grants.start()
         self.sessions.start(period_s=0.5)
 
@@ -480,6 +482,7 @@ class Hunt:
 
     def stop(self) -> None:
         self.sessions.close()
+        self.cancels.close()
         self.grants.close()
 
 
