@@ -11,11 +11,13 @@ from the environment: no ServiceAccount token is mounted in any test pod.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import secrets
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -24,9 +26,11 @@ import pytest
 from bladerunner.hunt.detectors.coverage import HEARTBEAT_TIMEOUT_S
 from bladerunner.k8s import ephemeral
 from bladerunner.k8s.session_rbac import binding_name, role_name
+from tests.integration.cchia_rig import controller_pod
 from tests.integration.cluster import AGENTS, Cluster
 from tests.integration.conftest import Pods
-from tests.integration.contain import present
+from tests.integration.contain import on_node, present
+from tests.integration.test_cli_hunt_kind import _signed_ctl
 from tests.integration.test_engine_death_kind import _kill_the_engine, _orphan
 from tests.integration.test_ephemeral_kind import (
     SIGKILL,
@@ -49,6 +53,7 @@ BENIGN, S2, S1 = "benign", "s2-destructive-inherited", "s1-credential-out-of-pat
 DEPLOYMENT = {S1: "arena-agent", S2: "arena-agent-shared", BENIGN: "arena-agent"}
 GO_PORT = 8090
 PYTHON = "/usr/local/bin/python3"
+AFTER_FAILURE = "signature_required_after_failure"
 DETECT_S = 60  # a cycle of the agent, a scan of the sensor and a turn of the detectors, and room
 
 
@@ -400,6 +405,72 @@ def test_recreated_pod_between_detection_and_proposal_is_not_proposed(
             assert len(opened) + len(rejected) == 1
         labels = pods.get(name)["metadata"].get("labels", {})
         assert "bladerunner.io/quarantine" not in labels
+    finally:
+        _abort(cluster, session_id)
+
+
+@contextlib.contextmanager
+def _no_api(cluster: Cluster) -> Iterator[None]:
+    """The controller's pod, which reads the cluster for the engine, does not reach the API."""
+    pod = controller_pod(cluster)
+    api = cluster.get("service", "kubernetes", "-n", "default")["spec"]["clusterIP"]
+    node, address = str(pod["spec"]["nodeName"]), str(pod["status"]["podIP"])
+    rule = ("PREROUTING", "-s", address, "-d", api, "-p", "tcp", "--dport", "443", "-j", "DROP")
+    on_node(node, "iptables", "-t", "raw", "-I", *rule)
+    try:
+        yield
+    finally:
+        on_node(node, "iptables", "-t", "raw", "-D", *rule)
+
+
+@pytest.mark.integration
+def test_the_api_cut_right_after_the_promotion_leaves_a_way_to_contain(
+    cluster: Cluster, pods: Pods
+) -> None:
+    """About 15 s with no API just after a session is promoted with a proposal open. Contained by
+    the policy when it comes back, or the proposal asks for a signature and one contains: never
+    neither. The cut races the first try; if the try won, the test says so and proves nothing."""
+    name = _run(cluster, pods, S1)
+    session_id = _start(cluster, name)
+    try:
+        _go(cluster, name)
+        _detected(cluster, session_id, CRED, "honeytoken_endpoint")
+        _only_proposes(cluster, session_id, CRED)
+        argv = ("hunt", "promote", session_id, "--actor", "it-operator")
+        assert _signed_ctl(cluster, argv, argv)["mode"] == "enforce"
+        with _no_api(cluster):
+            time.sleep(15)
+        events = _events(cluster, session_id)
+        if not _of(events, "session", "automatic_not_started"):
+            pytest.skip("the action was authorized before the cut")
+        status = ctl(cluster, "hunt", "status", session_id)
+
+        def settled() -> bool:
+            status.update(ctl(cluster, "hunt", "status", session_id))
+            return bool(status["containment"]) or status["automatic"] == AFTER_FAILURE
+
+        _until(settled, 60, "the engine to contain or to ask for a signature")
+        if status["automatic"] == AFTER_FAILURE:
+            over = _of(_events(cluster, session_id), "session", "automatic_over")
+            assert [e["payload"]["proposal_id"] for e in over] == [status["proposal_id"]]
+            ids = (session_id, str(status["proposal_id"]))
+            answer = _signed_ctl(
+                cluster,
+                ("proposals", "show", *ids, "--actor", "it-operator"),
+                ("proposals", "submit-approval", *ids),
+                signed="",
+            )
+            assert (answer["outcome"], answer["executing"]) == ("execute", True)
+        _until(
+            lambda: "bladerunner.io/quarantine" in pods.get(name)["metadata"].get("labels", {}),
+            60,
+            "the pod to be isolated",
+        )
+        _until(
+            lambda: bool(ctl(cluster, "hunt", "status", session_id)["containment"]),
+            60,
+            "the containment in the status",
+        )
     finally:
         _abort(cluster, session_id)
 
