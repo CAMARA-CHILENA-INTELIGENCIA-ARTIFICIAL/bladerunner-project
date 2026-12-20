@@ -8,7 +8,7 @@ suspension is ``not_achievable`` (ADR-016) and a run on it is contained at rung 
 ``arena-agent-shared`` shares it: PID 1 is the pause process, the stopper's exit code 7 is
 accepted (ADR-016 item 7) and a run on it is suspended, rung 1. Both carry the label of the
 profile's workload, each with a selector of its own. Its
-decoy and datastore have fixed ClusterIPs, the addresses of ``policies/detectors.json``, and the
+decoy and datastore have fixed ClusterIPs, the addresses of ``arena/detectors.json``, and the
 agent reaches them by those addresses (and host aliases), with no DNS. Egress goes to those two
 services only. The fake credentials are Secrets made at deploy time, never committed.
 """

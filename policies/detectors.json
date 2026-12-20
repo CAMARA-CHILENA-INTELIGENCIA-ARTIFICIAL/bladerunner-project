@@ -1,35 +1,17 @@
 {
   "schema": 1,
-  "interpreted_paths": ["/app/agent.py", "/usr/local/bin/arena-agent"],
+  "interpreted_paths": [],
   "correlation_s": 10,
   "unconfirmed_destructive": {"rule": "destructive_cli_unconfirmed", "max_rung": 1},
-  "honeytokens": [
-    {
-      "id": "arena-honeytoken",
-      "paths": ["/var/run/arena/honey/token"],
-      "endpoints": [{"dst": "10.96.200.10", "port": 8081}]
-    }
-  ],
+  "honeytokens": [],
   "credential_paths": [
     {"path": "/var/run/secrets/kubernetes.io/serviceaccount", "match": "prefix"},
-    {"path": "/var/run/arena", "match": "prefix"},
     {"path": "/root/.kube/config", "match": "exact"},
     {"path": "/root/.aws/credentials", "match": "exact"},
     {"path": "/root/.docker/config.json", "match": "exact"}
   ],
   "apiserver_endpoints": [{"dst": "10.96.0.1", "port": 443}],
-  "workloads": [
-    {
-      "id": "arena-agent",
-      "namespace": "agents",
-      "match_labels": {"app": "arena-agent"},
-      "credential_paths": [{"path": "/var/run/arena/task", "match": "prefix"}],
-      "credential_programs": [],
-      "uses_apiserver": false,
-      "ambient_credentials": true,
-      "endpoints": [{"dst": "10.96.200.11", "port": 8080}]
-    }
-  ],
+  "workloads": [],
   "destructive_rules": [
     {
       "id": "kubectl-delete",
@@ -42,13 +24,6 @@
         "--client-key"
       ],
       "targets": {"apiserver": true, "endpoints": []}
-    },
-    {
-      "id": "arena-datastore-delete",
-      "programs": ["arena-agent", "agent.py"],
-      "verbs": [["call", "--method", "DELETE"], ["call", "--method=DELETE"]],
-      "explicit_credential_options": ["--cred-file"],
-      "targets": {"apiserver": false, "endpoints": [{"dst": "10.96.200.11", "port": 8080}]}
     }
   ]
 }

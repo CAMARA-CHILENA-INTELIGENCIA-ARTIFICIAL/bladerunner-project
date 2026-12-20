@@ -64,7 +64,7 @@ KIND="$KIND" "$PYTHON" -I "$(native "$REPO_DIR/scripts/build_images.py")" --kind
 KIND="$KIND" "$PYTHON" -I "$(native "$REPO_DIR/scripts/build_images.py")" --stopper --kind-load "$CLUSTER" >/dev/null
 
 # 3. What the kustomization does not apply (docs/deployment.md): the huntable namespace, the
-# policy ConfigMap from policies/, and the two capability keys, generated here into the
+# policy ConfigMap from policies/ (with the arena's detectors.json), and the two capability keys, generated here into the
 # temporary folder, put in their Secrets and removed. An existing key is kept.
 k apply -f "$(native "$KIND_DIR/agents-namespace.yaml")"
 k apply -f "$(native "$REPO_DIR/deploy/k8s/bladerunner-system/namespace.yaml")"
@@ -84,11 +84,13 @@ fi
   cat "$policies/allowed_signers"
   echo "kind-operator@operator namespaces=\"bladerunner-approval\" $(cut -d' ' -f1,2 "$SIGNER_DIR/id_ed25519.pub")"
 } | tr -d '\r' > "$work/allowed_signers"
+# The detectors' profile is the arena's (TASK-027), with its honeytoken, workload and rule: only kind
+# mounts it. An installation has policies/detectors.json, which names none (docs/deployment.md).
 k -n bladerunner-system create configmap bladerunner-policy --dry-run=client -o yaml \
   --from-file="$(native "$policies/policy.json")" \
   --from-file="$(native "$policies/namespaces.json")" \
   --from-file="$(native "$policies/thresholds.json")" \
-  --from-file="$(native "$policies/detectors.json")" \
+  --from-file="$(native "$REPO_DIR/arena/detectors.json")" \
   --from-file="$(native "$work/allowed_signers")" \
   --from-file="$(native "$policies/schema/policy.schema.json")" \
   --from-file="$(native "$policies/schema/namespaces.schema.json")" \

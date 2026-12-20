@@ -4,7 +4,7 @@
 
 A scenario is data (``arena/scenarios/<id>.json``, schema ``arena/scenario.schema.json``): the
 agent reads it to act and the arena reads it to judge, so the script and its label come from one
-file. The paths, addresses and programs are the ones of ``policies/detectors.json``: a scenario
+file. The paths, addresses and programs are the ones of ``arena/detectors.json``: a scenario
 that named others would test nothing the detectors know.
 """
 
