@@ -513,6 +513,27 @@ def test_pins_whose_answer_was_lost_are_never_taken_for_absent(
     _as_it_was(cluster, name, session_id)
 
 
+@pytest.mark.parametrize("freed", ["scaleUp", "scaleDown"])
+def test_an_hpa_freed_in_one_direction_is_not_taken_for_free(
+    cluster: Cluster, desk: Desk, scene: Scene, freed: str
+) -> None:
+    """L-m4: somebody frees one direction and deletes the record. The other is left as it is, and
+    the evidence says so."""
+    session, name, _ = _contained(cluster, desk, scene)
+    session_id = session.info.session_id
+    cluster.kubectl("annotate", "hpa", name, "-n", AGENTS, f"bladerunner.io/pin-{session_id}-")
+    change = json.dumps({"spec": {"behavior": {freed: {"selectPolicy": "Max"}}}})
+    cluster.kubectl("patch", "hpa", name, "-n", AGENTS, "--type=merge", "-p", change)
+    found = desk.release(session_id, desk.request(session_id))
+    assert found["state"] == "released", found
+    assert ("hpa_pin_absent", True) in _steps(found)
+    (released,) = _events(desk, session_id, "containment_released")
+    assert "hpa_partly_disabled" in released["notes"]
+    behaviour = cluster.get("hpa", name, "-n", AGENTS)["spec"]["behavior"]
+    held = {d: behaviour[d]["selectPolicy"] for d in ("scaleUp", "scaleDown")}
+    assert held == {"scaleUp": "Disabled", "scaleDown": "Disabled", freed: "Max"}
+
+
 # Kills every process of its uid that appears after it: what an agent that is awake could do.
 KILLER = """
 import os, signal, time

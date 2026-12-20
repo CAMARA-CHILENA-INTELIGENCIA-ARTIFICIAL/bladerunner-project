@@ -329,8 +329,16 @@ def test_an_isolation_pins_nothing(tmp_path: Path, approval_keys: Keys) -> None:
     assert released(bench).uncertain == ()
 
 
+@pytest.mark.parametrize(
+    "hpa",
+    [
+        "hpa_prior_up_disabled_down_disabled",
+        "hpa_prior_up_disabled_down_max",
+        "hpa_prior_up_min_down_disabled",
+    ],
+)
 def test_a_held_object_is_no_prior_value_after_a_pin_nobody_answered_for(
-    tmp_path: Path, approval_keys: Keys
+    tmp_path: Path, approval_keys: Keys, hpa: str
 ) -> None:
     """The pins were applied and their answer lost; the records were deleted and a second
     suspension pinned again: "paused before" is our own pause."""
@@ -341,7 +349,7 @@ def test_a_held_object_is_no_prior_value_after_a_pin_nobody_answered_for(
         "deployment_pinned",
         "deployment_prior_paused",
         "hpa_pinned",
-        "hpa_prior_up_disabled_down_disabled",
+        hpa,
     )
     bench.finish_action(detail="suspended_and_isolated", notes=notes, signal=True)
     bench.driver.verified()
