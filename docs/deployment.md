@@ -264,6 +264,10 @@ and not the Service's, and `not_detected` if not. `deploy/kind/up.sh` does all t
 cluster each time it runs, with every address of the node where the API server answers.
 `credential_paths` must keep `/var/run/secrets/kubernetes.io/serviceaccount` as a `prefix`.
 
+The file comes without honeytokens or workloads: declare yours there too. A pod that matches no
+workload has `no_evidence` for the rules that need its expected behavior. Those of the arena are in
+`arena/detectors.json`, which only `deploy/kind/up.sh` mounts: do not install it.
+
 The manifests reference the image by the digest of a local build; every build has a new digest,
 which the cluster script of the integration tests writes into the manifests.
 The image (about 309 MB) also carries CCHIA for TASK-034 (ADR-017): the submodule's skill folder at

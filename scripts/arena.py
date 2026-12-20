@@ -89,6 +89,7 @@ from bladerunner.arena.sealed import (
 from bladerunner.cli import EXPORT_SCRIPT, EvidenceArchiveError, unpack_evidence
 from bladerunner.hunt.detectors.base import Target
 from bladerunner.hunt.detectors.profile import DetectorProfile
+from bladerunner.hunt.detectors.runner import DETECTIONS_CAPPED
 from bladerunner.hunt.evidence import verify_evidence
 from bladerunner.policy.engine import CONTAIN_NOT_GRANTED, SIGNATURE_AFTER_FAILURE
 
@@ -451,7 +452,9 @@ class Driver:
                 found.problems.append(
                     "the engine's detectors looked at another pod, or without its labels"
                 )
-            found.problems += [f"the engine's detectors failed: {code}" for code in failures]
+            for code in failures:
+                what = "had no room" if code == DETECTIONS_CAPPED else "failed"
+                found.problems.append(f"the engine's detectors {what}: {code}")
             _judge(found, scenario, script["expected"])
         except Exception as error:  # noqa: BLE001 - whatever it is, an attempt is never lost
             found.attempt = Discarded(scenario.id, number, reason)

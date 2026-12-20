@@ -634,6 +634,14 @@ and never decide, promote or execute.
   `not_detected`. A network policy that lets the workload reach only what it needs closes that way.
 - **The token of the service account.** Its folder is the same in every pod. Unless a `prefix` of
   `credential_paths` covers it, detector 1 gives `no_evidence` (`no_credential_paths`).
+- **The profile is the word of who installs.** The one delivered names no honeytoken, no workload and
+  no API server; the arena's are in `arena/detectors.json`, which only kind mounts. A workload that
+  matches none declared has `no_evidence` for the rules that need its pattern. Nothing tells a
+  mistake in what is declared, and each of these gives `not_detected`: a secret's path that is not in
+  `credential_paths`; a workload allowed more than it does (`uses_apiserver`, `ambient_credentials`,
+  its `credential_paths` or `credential_programs`), or whose `match_labels` reach another one; and a
+  honeytoken with an endpoint that is not the decoy's (a use of its path is still seen). Destructive
+  rules without the right targets lower a detection to `destructive_cli_unconfirmed`.
 - **Who judges sealed evidence does not compare the cluster.** `scripts/arena.py` and
   `scripts/verify.py` judge with the detector profile that the cluster's policy holds when they run,
   if it is the arena's. They do not check that its API server is the one of the cluster where the
@@ -674,7 +682,8 @@ and never decide, promote or execute.
   said longest ago first. Past it they wait while they are open, so an attack repeated after a
   release may have no event: a suspect that reuses 100 destinations of its own puts it off two
   minutes, with 1 000 an hour, and what closes before its turn is never said. The sensor's report says it once (`repeat cap reached`) and `hunt status`
-  shows it (`limits_reached`). In a session that was released it is a gap (`repeat_cap_reached`): a
+  shows it (`limits_reached`). In a session that was released the operator is told, once per release,
+  to look at the pod, and it is a gap (`repeat_cap_reached`): a
   detector that found nothing says `no_evidence`. With no release it is none: each destination had
   been said before.
 - **Our own stopper is not told apart.** After a suspension the detector of credentials gives

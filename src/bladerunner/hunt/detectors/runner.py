@@ -144,7 +144,7 @@ class DetectorRunner:
         ``room``: whether the evidence has room for an answer that found nothing. ``failed``: who
         is told each code of a failure, once, after it is on the record. ``after_release``: told
         the code, once per release, when the sensor's cap on repeated uses was reached in a
-        released session (the place of an operator's notice)."""
+        released session: what goes on there may have no event."""
         self._after_release = after_release
         self._session, self._profile, self._propose = session, profile, propose
         scope = session.info.scope

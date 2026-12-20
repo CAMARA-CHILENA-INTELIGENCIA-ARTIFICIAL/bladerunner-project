@@ -179,7 +179,8 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   `authorized` and when it `ended`, when a proposal waits for your signature (`signature_needed`), when
   what held is lost or in doubt (`containment_lost`, `containment_in_doubt`), when a release ended, when
   a sensor stays in the pod (`sensor_left`), when the detectors fail (`detectors_failed`: they may have
-  missed something, so do not wait for a proposal) and when no signature can run the open proposal
+  missed something, so do not wait for a proposal), when the sensor left out repeated uses after a
+  release (`repeat_cap_reached`, once per release: an attack that goes on may have no event) and when no signature can run the open proposal
   (`target_changed`: its pod is gone or was replaced; `proposal_not_run`: the policy does not let it, or there is no contain grant). `contained: false` in an `ended` means that nobody
   can say that the pod is contained. `todo` is what is left for you:
 

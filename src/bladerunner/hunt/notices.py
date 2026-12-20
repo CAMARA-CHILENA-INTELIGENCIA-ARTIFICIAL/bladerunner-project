@@ -46,6 +46,7 @@ TARGET_CHANGED: Final = "target_changed"
 NOT_RUN: Final = "proposal_not_run"
 DOUBTS_NOT_TOLD: Final = "doubts_not_told"
 DETECTORS_FAILED: Final = "detectors_failed"
+REPEAT_CAP: Final = "repeat_cap_reached"
 ABOUT: Final = frozenset(
     {
         AUTHORIZED,
@@ -59,6 +60,7 @@ ABOUT: Final = frozenset(
         NOT_RUN,
         DOUBTS_NOT_TOLD,
         DETECTORS_FAILED,
+        REPEAT_CAP,
     }
 )
 

@@ -79,14 +79,9 @@ class Detection:
         evidence_root: Path,
         fits: Callable[[int], bool],
         then: Callable[[str], None] = lambda session_id: None,
-        after_release: Callable[[str, str], None] = lambda session_id, code: None,
     ) -> None:
         """``fits``: whether the evidence quota has room for that many bytes. ``then``: what the
-        engine does with a session after each turn, on the turn's thread; no runner sees it.
-        ``after_release``: the session and a fixed code, on the turn's thread and once per signed
-        release, when an attack that goes on may have no event (``repeat_cap_reached``). Nobody is
-        told yet: the operator's notice is to be connected here."""
-        self._after_release = after_release
+        engine does with a session after each turn, on the turn's thread; no runner sees it."""
         self._then = then
         self._profile, self._root, self._fits = profile, evidence_root, fits
         self._lock = threading.Lock()
@@ -117,7 +112,7 @@ class Detection:
                 labels=labels,
                 room=lambda: self._fits(VERDICT_RESERVE_BYTES),
                 failed=engine.notify_detectors,  # never raises
-                after_release=lambda code: self._after_release(session_id, code),
+                after_release=engine.notify_repeat_cap,  # nor this
             )
         except Exception as exc:  # noqa: BLE001 - see above
             logger.error("%s: no detectors: %s", session_id, type(exc).__name__)

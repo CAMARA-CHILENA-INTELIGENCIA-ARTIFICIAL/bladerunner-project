@@ -731,7 +731,7 @@ A policy is a directory under version control, `policies/` in this repository:
 | `policy.json` | the version, which actions belong to each rung, which role may sign which rung, the rungs that need a signature or two people, the validity of an approval, the deadlines of `containing` and `verifying`, and the limit on TTL extensions |
 | `namespaces.json` | `huntable`: the namespaces where a hunt may be opened |
 | `thresholds.json` | how many distinct detectors must corroborate each rung (`min_corroborations`); verdicts of the same detector count once |
-| `detectors.json` | the pattern the deterministic detectors (TASK-026) compare evidence with: honeytokens by file path and canary endpoint (never by value), credential paths, the expected behaviour of each workload, the destructive commands and the exact paths of interpreted rule programs; `load_policy` reads it into `Policy.detectors` with `parse_profile`, which also checks what the schema cannot say, so the profile is part of the policy hash (ADR-012 amendment) |
+| `detectors.json` | the pattern the deterministic detectors (TASK-026) compare evidence with: honeytokens by file path and canary endpoint (never by value), credential paths, the expected behaviour of each workload, the destructive commands and the exact paths of interpreted rule programs; `load_policy` reads it into `Policy.detectors` with `parse_profile`, which also checks what the schema cannot say, so the profile is part of the policy hash (ADR-012 amendment). The file here names no honeytoken, no workload and no API server: an installation declares its own (`docs/deployment.md`). `deploy/kind/up.sh` mounts the arena's, `arena/detectors.json` |
 | `allowed_signers` | the public keys of the people who may approve (see [`allowed_signers`](#allowed_signers)); the shipped file lists none, so no approval can be accepted until an adopter adds their own |
 | `schema/*.schema.json` | the schema each JSON file must match |
 
@@ -844,8 +844,8 @@ written since its last turn, one batch at a time, checking the chain, and runs b
 - **The operator's notice** (`policy/notices.py`, `hunt/notices.py`, D41). The engine tells when an action is
   authorized, before the actuator (`authorized`), and once when it ended, well or not (`ended`: `ok`,
   `verification`, `code`, `contained`); when a proposal waits for a person (`signature_needed`); each loss
-  and doubt of `recheck`; the end of a release; a sensor left in the pod; detectors that fail; and a
-  proposal that no signature can run. One call leaves a line
+  and doubt of `recheck`; the end of a release; a sensor left in the pod; detectors that fail; the
+  sensor's cap on repeated uses, once per release; and a proposal that no signature can run. One call leaves a line
   for the log (`log_lines.py`: one bounded queue takes every line of each process, the libraries' too, and a
   thread of its own writes it, so nothing waits for the log, nor does the process that ends), and writes the
   `operator_notice` event and `notice` of `session.status`. Its `todo` comes from the state the session is
@@ -858,7 +858,7 @@ written since its last turn, one batch at a time, checking the chain, and runs b
   that could not look at something never says `not_detected` after that. A turn that takes over
   60 s is a failure too (`turn_late`). Reaching the bound of detections is not: it is `capped`, and
   `detectors_capped` in the evidence. In a released session whose sensor reached its cap on repeated
-  uses, `Detection(after_release=...)` is called once per release: nobody is told yet.
+  uses, the operator is told once per release (the notice `repeat_cap_reached`).
 - **Its work is bounded:** it reads and looks at one batch of at most 1 024 events or 4 MiB a turn,
   however many wait, and every thirtieth turn it reads again all it had read, to see that nobody
   changed it. Between turns it keeps only

@@ -88,7 +88,8 @@ def detectors_said(
     folder: Path, manifest_sha256: str
 ) -> tuple[tuple[dict[str, object], ...], tuple[str, ...]]:
     """What the session says of the engine's own detectors: each pod they looked at, with its uid
-    and labels, and the code of each failure. Nothing, if the engine has no detectors."""
+    and labels, and the code of each failure, or of having no room for more detections. Nothing, if
+    the engine has no detectors."""
     if verify_evidence(folder, expected_manifest_sha256=manifest_sha256):
         raise ValueError("the evidence is not what was sealed")
     targets, failures = [], []
@@ -98,7 +99,7 @@ def detectors_said(
             continue
         if event["type"] == "detectors_target":
             targets.append(event["payload"])
-        elif event["type"] == "detectors_failed":
+        elif event["type"] in ("detectors_failed", "detectors_capped"):
             failures.append(str(event["payload"]["code"]))
     return tuple(targets), tuple(failures)
 
