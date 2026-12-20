@@ -25,7 +25,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,7 +38,10 @@ from bladerunner.engine.operator import Operations, operator_handlers
 from bladerunner.engine.sessions import RECHECK_PERIOD_S
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.session import HuntSession, TransitionRejected
+from bladerunner.k8s.actuator import ContainActuator, make_server
+from bladerunner.k8s.client import ApiConfig, KubeClient
 from bladerunner.k8s.session_rbac import isolation_name
+from bladerunner.k8s.suspend import SuspendSettings
 from bladerunner.policy import remote
 from bladerunner.policy.capability import (
     KIND_ACT,
@@ -453,6 +456,98 @@ def test_a_session_that_closes_during_a_release_says_its_end_is_unknown(
     else:
         assert [end["detail"] for end in ends] == ["containment_released"]
     _never_open_on_a_stopped_agent(cluster, session_id, target)
+
+
+class _Paused(KubeClient):
+    """The actuator's client. Once ``armed`` it holds the answer to the delete of an isolation
+    policy, which the API already made, until ``go``."""
+
+    armed = False
+
+    def __init__(self, config: ApiConfig) -> None:
+        super().__init__(config)
+        self.deleted, self.go = threading.Event(), threading.Event()
+
+    def delete(
+        self, path: str, *, uid: str | None = None, propagation: str | None = None
+    ) -> dict[str, Any]:
+        answer = super().delete(path, uid=uid, propagation=propagation)
+        if self.armed and "networkpolicies" in path:
+            self.deleted.set()
+            assert self.go.wait(15)
+        return answer
+
+
+@pytest.fixture
+def paused_desk(
+    cluster: Cluster, urls: tuple[str, str], tmp_path: Path, approval_keys: dict[str, Path]
+) -> Iterator[tuple[Desk, _Paused]]:
+    """A desk whose orders go to an actuator that runs here: the product's, with the deployed
+    actuator's key, settings and ServiceAccount, and so its rights and its admission."""
+    deployed = cluster.get("deployment", "bladerunner-actuator", "-n", SYSTEM)["spec"]["template"]
+    (named,) = (v["configMap"]["name"] for v in deployed["spec"]["volumes"] if "configMap" in v)
+    config = cluster.get("configmap", named, "-n", SYSTEM)["data"]
+    (settings,) = (json.loads(text) for text in config.values())
+    client = _Paused(cluster.client("bladerunner-actuator", SYSTEM)._config)
+    actuator = ContainActuator(
+        client,
+        OrderKey(cluster.secret("bladerunner-k-act", "k_act").rstrip(b"\r\n")),
+        suspend=SuspendSettings(settings["stopper_image"], settings["ptrace_scope"]),
+    )
+    server = make_server(actuator, ("127.0.0.1", 0))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        for desk in _desk(cluster, (urls[0], url), tmp_path, approval_keys):
+            yield desk, client
+    finally:
+        client.go.set()
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("how", ["abort", "ttl"])
+def test_a_session_that_closes_between_the_policy_and_the_pins_left_no_stopped_agent_open(
+    cluster: Cluster, paused_desk: tuple[Desk, _Paused], scene: Scene, how: str
+) -> None:
+    """The network is open already and nothing more is undone: the agent runs, the pins and the
+    label stay, and the close does not call it verified."""
+    desk, client = paused_desk
+    session, name, pod = _contained(cluster, desk, scene)
+    session_id, target = session.info.session_id, str(pod["metadata"]["name"])
+    request = desk.request(session_id)
+    client.armed = True
+
+    def carry() -> None:
+        with suppress(RequestRefused):  # the session closed: there is no status to read
+            desk.release(session_id, request)
+
+    thread = threading.Thread(target=carry)
+    thread.start()
+    try:
+        assert client.deleted.wait(60), "the policy was not deleted"
+        assert not _policy_there(cluster, session_id)
+        assert "T" not in _states(cluster, target)  # open, and it runs
+        if how == "abort":
+            desk.call("session.abort", session_id=session_id, actor="alice")
+        else:
+            session._expires_at = datetime.now(timezone.utc)
+        assert session.state is State.CLOSED
+        time.sleep(2)  # for the cancel to reach the actuator
+    finally:
+        client.go.set()
+        thread.join(60)
+    assert not thread.is_alive()
+    (end,) = _events(desk, session_id, "release_partial")
+    assert (end["known"], end["detail"]) == (False, "session_closed")
+    (active,) = _events(desk, session_id, "containment_active")
+    assert {rung["status"] for rung in active["rungs"]} == {"release_partial"}
+    assert _events(desk, session_id, "containment_released") == []
+    assert "T" not in _states(cluster, target)
+    assert _labels(cluster, target)[QUARANTINE] == session_id
+    assert cluster.get("deployment", name, "-n", AGENTS)["spec"]["paused"] is True
+    behaviour = cluster.get("hpa", name, "-n", AGENTS)["spec"]["behavior"]
+    assert {behaviour[d]["selectPolicy"] for d in ("scaleUp", "scaleDown")} == {"Disabled"}
 
 
 def test_no_suspension_starts_while_a_release_runs(
