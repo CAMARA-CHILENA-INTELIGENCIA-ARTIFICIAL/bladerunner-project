@@ -916,7 +916,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
     cannot be interpreted counts as allowing, so there are false alarms; one that only denies is
     listed (the count, five names). **A global policy, or a tier the granter cannot read, is not
     seen at all**: with one that allows, the record says held and the traffic passes;
-  - a ReplicaSet that is gone, or a list too long to read whole, leaves only its own fact unknown
+  - a ReplicaSet that is gone or selects by expressions alone, or a list too long to read whole, leaves only its own fact unknown
     (`others_known`, `earlier_known`): the target, its label and the policy are judged all the same.
     Pods that such a ReplicaSet left behind are not looked for;
   - the heartbeats come through the controller, so a compromised one can forge them and earn a
@@ -934,7 +934,13 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
     `verifying` deadline could not hold one verification (90 s) is refused when it is loaded.
     Nobody asks again by itself for one that ended `containment_unverified`; a later `verify` may;
   - a second stopper of ours on a suspended pod counts as a break of the first stillness
-    (`ran_and_stopped_again`): the first is lost, and the second has its own verification.
+    (`ran_and_stopped_again`, written as a loss if a look comes before the second is verified). The
+    second has its own verification, a new fact that takes nothing back: a first suspension that
+    was lost, or in doubt, stays so in `containment_active`. If it was neither, its entry then goes
+    with what the looks say of the second;
+  - the granter reads for four sessions at once, so that readings never take the handlers of a
+    contain or a revoke. With more contained at a time, a look waits its turn 13 s at most; only
+    past that is it a doubt (`readings_busy`).
 - **Nobody execs in a container of ours** (`bladerunner-reserved-exec`). An exec in the sensor's
   container runs as the sensor's uid: it stopped the sensor, wrote heartbeats in its place and had
   a rung 1 verified while the agent worked. In a huntable namespace the API server refuses
@@ -944,7 +950,10 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   with its uid cannot open its output or its memory; it ends, and says so, if it cannot be. What
   stays open: a process with its uid may still stop or kill it, which is `unverified`; whoever can
   change the admission policy, use the kubelet's API (`nodes/proxy`) or enter the node can do
-  anything to it, forge its output included.
+  anything to it, forge its output included. **Nothing checks while it runs that the policy is still
+  there**, or that its binding names every huntable namespace: `deploy/kind/up.sh` does, when it
+  deploys. If it is removed nobody is warned, and only the sensor that cannot be dumped is left.
+  The command to check it is in `docs/operators.md`.
 - **The containment is looked at again every 15 s while its session lives, and never after.** A
   change is `containment_lost`, once per cause, with its part (`isolation`, `suspension`, `pin`) and
   code: the policy deleted or edited, the label gone, the pod replaced (`pod_replaced_isolated`,
@@ -954,8 +963,11 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   contained**: while the last look could not verify everything the rung claims, the isolation or
   the suspension, `conclude` is refused, `containment_active` says `unverified` with its `doubt`,
   and the deadline or an abort closes the session; a look that verifies it all takes the doubt back.
-  After a loss of the isolation or the suspension the session cannot close as `containment_held`
-  either, and `containment_active` says `lost`, for good. A pin undone alone does not block it: it
+  After a loss of something the rung claims the session cannot close as `containment_held`
+  either, and `containment_active` says `lost`, for good. Rung 1 claims the isolation and the
+  suspension; **rung 2 claims the isolation alone**: a `suspend` that only reached rung 2 closes as
+  `containment_held` with the agent running, its entry `verified` with `verified_rung: 2` and the
+  suspension's code in `lost`. Read those two fields, not `status` alone. A pin undone alone does not block it: it
   is written with the entry. The ladder does not go down after a loss, so `proposals show` and
   `session.status` give whoever signs the next rung the state of each containment, its losses and
   its doubts. At most 200 changes are written per session, and the last one says so

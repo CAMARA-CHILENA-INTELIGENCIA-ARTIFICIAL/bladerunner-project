@@ -136,9 +136,26 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
 - A new sensor after `hunt extend` does not make a suspension held again: nobody watched between the
   two (`sensor_changed`). It stays `unverified`, and the session does not close as contained on it;
   propose another `suspend`, which the new sensor can verify, or abort.
+- That other `suspend` is a new fact. The entry of the first one keeps its doubt in `containment`.
+- An entry that is `verified` with `verified_rung: 2` says that the isolation holds, and nothing of
+  the agent: if its suspension failed or was lost (`lost`), the agent may be running.
 - `earlier_policy_present` means that a network policy evaluated before the isolation may let
   traffic through. Read `earlier_policies`; with that policy gone, the next look verifies the
   isolation again.
+- Nothing checks while a session lives that `bladerunner-reserved-exec`, which keeps everybody out
+  of the sensor's container, is still in place. Before a hunt, and after any change to the admission
+  policies or to the huntable namespaces, run:
+
+  ```bash
+  kubectl get validatingadmissionpolicy bladerunner-reserved-exec \
+    -o jsonpath='{.spec.failurePolicy}{"\n"}'
+  kubectl get validatingadmissionpolicybinding bladerunner-reserved-exec \
+    -o jsonpath='{.spec.policyName} {.spec.validationActions} {.spec.matchResources.namespaceSelector}{"\n"}'
+  ```
+
+  The first must print `Fail`. The second must print `bladerunner-reserved-exec ["Deny"]` and a
+  selector whose values are every namespace of `huntable` in `policies/namespaces.json`. Anything
+  else, or `NotFound`: apply the manifests again before you trust a rung 1.
 - `hunt extend` needs a signature of a role allowed to extend (`extend_ttl`); the engine checks
   it with the same verifier, signers and nonces as an approval.
 - `hunt promote` takes a session from `observe` to `enforce`, in `observing` or `proposal`, with a
