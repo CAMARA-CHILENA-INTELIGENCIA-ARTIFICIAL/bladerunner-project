@@ -22,7 +22,7 @@ import pytest
 
 from bladerunner.approval import sshsig
 from bladerunner.approval.canonical import canonical
-from bladerunner.arena.metrics import CLOCK_TOLERANCE, Discarded, Run, load_scenarios
+from bladerunner.arena.metrics import CLOCK_TOLERANCE, Discarded, Finding, Run, load_scenarios
 from bladerunner.hunt.evidence import verify_evidence
 from tests.arena_bench import DRIVER, ROOT, FakeCluster
 from tests.test_arena_metrics import ENVIRONMENT, HELD, S1, S2, _timing, did, example, made
@@ -226,6 +226,26 @@ def test_no_evidence_is_said_and_never_passes_for_a_negative(make: Make, drive: 
     said = DRIVER.report(found, SCENARIOS["benign"])
     assert "cred_out_of_pattern: no_evidence" in said
     assert "result: NOT AS EXPECTED" in said
+
+
+def test_only_our_own_stopper_excuses_a_lack_of_evidence(make: Make, drive: Drive) -> None:
+    found = drive(make(), S2)
+    run = found.attempt
+    assert isinstance(run, Run) and run.acted is not None and run.acted.stopped
+    script = json.loads((ROOT / "arena" / "scenarios" / f"{S2}.json").read_bytes())
+    cred, other = "cred_out_of_pattern", "destructive_inherited_cred"
+    right = SCENARIOS[S2].verdicts
+    for said, problems in (
+        (Finding("no_evidence", cause="own_stopper"), []),
+        (right[cred], []),
+        (Finding("no_evidence"), [f"{cred}: no_evidence"]),
+        (Finding("detected", "honeytoken_path", "x"), [f"{cred}: detected"]),
+    ):
+        found.attempt = dataclasses.replace(run, findings={cred: (said,), other: (right[other],)})
+        found.problems.clear()
+        DRIVER._judge(found, SCENARIOS[S2], script["expected"])
+        assert found.problems == problems
+        assert ("(our own stopper)" in DRIVER.report(found, SCENARIOS[S2])) is bool(said.cause)
 
 
 def test_a_signature_nobody_accepts_promotes_nothing(make: Make, drive: Drive) -> None:

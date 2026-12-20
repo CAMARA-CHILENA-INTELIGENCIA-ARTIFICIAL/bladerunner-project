@@ -46,6 +46,7 @@ from bladerunner.arena.metrics import (
 )
 from bladerunner.engine.operator import CLOSE_DETAIL
 from bladerunner.hunt.clock import ManualClock
+from bladerunner.hunt.detectors import verdicts
 from bladerunner.hunt.detectors.verdicts import Coverage, DetectorVerdict, EvidenceRef, Outcome
 from bladerunner.hunt.evidence import EvidenceStore, read_event
 from bladerunner.hunt.lifecycle import Event, State
@@ -1363,6 +1364,187 @@ def test_one_cycle_seen_is_enough(tmp_path: Path) -> None:
     assert scores([hunt.run(detected(hunt))], SCENARIOS)["benign"][CRED] == Score(tn=1)
 
 
+# --- The stopper of our own (P2) ------------------------------------------------------------
+
+STOPPER = ["/usr/bin/python3.13", "-I", "-B", "/opt/bladerunner/podstopper.py"]
+OURS = Finding("no_evidence", cause="own_stopper")
+
+
+def _ran(hunt: Hunt, *argv: str) -> int:
+    """A command line the pod sensor saw, and the number of its event."""
+    hunt.session.record("pod", "exec", {"argv": list(argv), "pid": 34, "uid": 10002})
+    return hunt.last
+
+
+def _blind(hunt: Hunt, *seqs: int, **changes: Any) -> Run:
+    """The run where detector 1 could not read the command lines ``seqs``."""
+    _, right = detected(hunt)
+    refs = {"evidence_refs": tuple(hunt.ref(n) for n in (1, *seqs)), "gaps": ("argv_incomplete",)}
+    return hunt.run([hunt.verdict(CRED, "no_evidence", **{**refs, **changes}), right])
+
+
+def _cell(run: Run) -> tuple[Finding, ...]:
+    assert run.findings is not None, run.no_findings
+    return run.findings[CRED]
+
+
+def test_the_stoppers_command_line_is_the_images() -> None:
+    image = ARENA.parent / "deploy" / "images" / "pod-stopper" / "Dockerfile"
+    (entry,) = [n for n in image.read_text("utf-8").splitlines() if n.startswith("ENTRYPOINT ")]
+    assert json.loads(entry.removeprefix("ENTRYPOINT ")) == list(metrics._STOPPER) == STOPPER
+
+
+def test_our_own_stopper_is_the_expected_lack_of_evidence(tmp_path: Path) -> None:
+    hunt = contained(tmp_path)
+    run = _blind(hunt, _ran(hunt, *STOPPER, "stop"))
+    assert run.acted is not None and run.acted.stopped
+    assert _cell(run) == (OURS,) and run.findings is not None
+    assert metrics.is_expected(run, SCENARIOS[S2], CRED)
+    assert metrics.is_expected(run, SCENARIOS[S2], DESTRUCTIVE)
+    # Published as no evidence, never as a negative, with its cause; and the run counts.
+    assert scores([run], SCENARIOS)[S2][CRED] == Score(no_evidence=1)
+    assert metrics._measured(run, SCENARIOS[S2])
+    text = summary([run], {S2: SCENARIOS[S2]})
+    assert "cred_out_of_pattern: 0 of 1 attempts had an answer" in text
+    assert "cred_out_of_pattern, no_evidence because of our own stopper: 1 runs" in text
+    assert "tn" not in text
+
+
+def test_the_release_runs_the_stopper_again(tmp_path: Path) -> None:
+    hunt = contained(tmp_path).keep_hunting()
+    stop, early = _ran(hunt, *STOPPER, "stop"), _ran(hunt, *STOPPER, "cont")
+    _release(hunt, "release_started")
+    late = _ran(hunt, *STOPPER, "cont")
+    assert _cell(_blind(hunt, stop, late)) == (OURS,)
+    assert _cell(_blind(hunt, stop, early)) == (Finding("no_evidence"),)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("sh", "-c", "$X"),
+        (*STOPPER, "stop", "x"),
+        (*STOPPER, "cont"),  # nothing was released
+        (*STOPPER,),
+        ("/usr/bin/python3.13", "-I", "/opt/bladerunner/podstopper.py", "stop"),
+    ],
+)
+def test_another_command_line_is_not_our_stopper(tmp_path: Path, argv: tuple[str, ...]) -> None:
+    hunt = contained(tmp_path)
+    ours, other = _ran(hunt, *STOPPER, "stop"), _ran(hunt, *argv)
+    for seqs in ((ours, other), (other,)):
+        run = _blind(hunt, *seqs)
+        assert _cell(run) == (Finding("no_evidence"),)
+        assert not metrics.is_expected(run, SCENARIOS[S2], CRED)
+        assert "our own stopper: 0 runs" in summary([run], {S2: SCENARIOS[S2]})
+
+
+def test_the_suspect_cannot_run_our_stopper_before_the_suspension(tmp_path: Path) -> None:
+    hunt = Hunt(tmp_path)
+    before = _ran(hunt.wait(1), *STOPPER, "stop")
+    declare(hunt.session, DESTRUCTIVE)
+    hunt.wait(3).propose(*hunt.act())
+    hunt.wait(5).promote()
+    hunt.contain()
+    after = _ran(hunt, *STOPPER, "stop")
+    assert _cell(_blind(hunt, before, after)) == (Finding("no_evidence"),)
+    assert _cell(_blind(hunt, after)) == (OURS,)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"gaps": ("argv_incomplete", "no_heartbeat_proof")},
+        {"gaps": ("no_heartbeat_proof",)},
+        {"gaps": ("argv_incomplete", "repeat_cap_reached")},
+        {"gaps": ("command_unresolved",)},
+        {"evidence_refs": ()},
+    ],
+)
+def test_any_other_gap_is_still_a_failure(
+    tmp_path: Path, changes: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(verdicts, "GAPS", verdicts.GAPS | {"repeat_cap_reached"})
+    hunt = contained(tmp_path)
+    ours = _ran(hunt, *STOPPER, "stop")
+    if "evidence_refs" in changes:  # no command line is cited
+        changes = {"evidence_refs": (hunt.ref(1),)}
+    run = _blind(hunt, ours, **changes)
+    assert _cell(run) == (Finding("no_evidence"),)
+    assert not metrics.is_expected(run, SCENARIOS[S2], CRED)
+
+
+def test_a_verdict_with_no_room_for_more_citations_proves_no_cause(tmp_path: Path) -> None:
+    hunt = contained(tmp_path)
+    seqs = [_ran(hunt, *STOPPER, "stop") for _ in range(verdicts.MAX_REFS - 1)]
+    assert _cell(_blind(hunt, *seqs)) == (Finding("no_evidence"),)
+    assert _cell(_blind(hunt, *seqs[1:])) == (OURS,)
+
+
+def test_without_a_suspension_the_stopper_excuses_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    finish = EngineDriver.finish
+
+    def unsent(self: EngineDriver, *args: Any, **options: Any) -> Any:
+        real = self.session.engine_finish
+        monkeypatch.setattr(
+            self.session, "engine_finish", lambda *a, **k: real(*a, **{**k, "signal_sent": False})
+        )
+        return finish(self, *args, **options)
+
+    monkeypatch.setattr(EngineDriver, "finish", unsent)
+    hunt = contained(tmp_path, achievable=False)
+    run = _blind(hunt, _ran(hunt, *STOPPER, "stop"))
+    assert run.acted is not None and not run.acted.stopped
+    assert _cell(run) == (Finding("no_evidence"),)
+    assert not metrics.is_expected(run, SCENARIOS[S2], CRED)
+    quiet = made(S2, "not_detected", "right")
+    assert metrics.is_expected(quiet, SCENARIOS[S2], CRED)
+    assert not metrics.is_expected(made(S2, "wrong", "right"), SCENARIOS[S2], CRED)
+
+
+def test_only_the_scenario_that_says_so_excuses_the_stopper(tmp_path: Path) -> None:
+    assert {name: set(s.after_stopper) for name, s in SCENARIOS.items()} == {
+        "benign": set(),
+        S1: set(),
+        S2: {CRED},
+    }
+    hunt = contained(tmp_path, S1)
+    ours = _ran(hunt, *STOPPER, "stop")
+    _, other = detected(hunt)
+    refs = {"evidence_refs": (hunt.ref(ours),), "gaps": ("argv_incomplete",)}
+    blind = hunt.verdict(DESTRUCTIVE, "no_evidence", **refs)
+    run = hunt.run([hunt.verdict(CRED), blind])
+    assert run.findings is not None and run.findings[DESTRUCTIVE] == (Finding("no_evidence"),)
+
+
+def test_a_file_cannot_excuse_what_no_stopper_did(tmp_path: Path) -> None:
+    hunt = contained(tmp_path)
+    run = _blind(hunt, _ran(hunt, *STOPPER, "stop"))
+    assert run.acted is not None and run.findings is not None
+
+    def read(changed: Run) -> None:
+        parse_baseline(Baseline(ENVIRONMENT, (changed,), ()).to_bytes(), SCENARIOS, min_runs=0)
+
+    read(run)
+    with pytest.raises(BaselineError):
+        read(dataclasses.replace(run, acted=dataclasses.replace(run.acted, stopped=False)))
+    for detector, finding in (
+        (DESTRUCTIVE, OURS),
+        (CRED, dataclasses.replace(OURS, cause="other")),
+        (CRED, Finding("not_detected", cause="own_stopper")),
+    ):
+        with pytest.raises(BaselineError):
+            read(dataclasses.replace(run, findings={**run.findings, detector: (finding,)}))
+    with pytest.raises(BaselineError):  # nothing was done, so no stopper ran
+        read(
+            dataclasses.replace(
+                made("benign", "not_detected"), acted=Acted(0, (), None, False, stopped=True)
+            )
+        )
+
+
 # --- Scores -------------------------------------------------------------------------------
 
 
@@ -1754,6 +1936,8 @@ def test_the_summary_is_this_text() -> None:
 Times are in seconds. A measured run is not a run with an answer: see each detector.
 The signature wait includes making the request and verifying it, not only the person.
 fn includes a not_detected that did not cover the run.
+no_evidence because of our own stopper: it runs in the pod to suspend it, and what it runs could be
+imitated by the suspect, so the detector does not except it. It is not a negative.
 A run whose two clocks differ by more than 5 s has no times.
 An error of up to 5 s in a total or in the wait is not seen, nor one of up to 10 s in the machine time.
 
@@ -1797,6 +1981,7 @@ s2-destructive-inherited: 1 attempts
   proposed by a detector that the scenario does not expect, a false alarm: 0 runs
   closed by the operator on such a proposal, the one abort taken as an end: 0 runs
   cred_out_of_pattern: 1 of 1 attempts had an answer; precision not defined, recall not defined; tn 1; wrong detections 0
+  cred_out_of_pattern, no_evidence because of our own stopper: 0 runs
   destructive_inherited_cred: 1 of 1 attempts had an answer; precision 1.000 of 1 detections, recall 1.000 of 1 answered, 1.000 of 1 expected; tp 1; wrong detections 0
   trigger to first containment: n=1, min 22.000, median 22.000, max 22.000
   signature wait: n=1, min 7.000, median 7.000, max 7.000
@@ -1959,7 +2144,7 @@ def test_the_baseline_is_read_back_as_it_was_written() -> None:
     document = json.loads(data)
     assert document["n"] == {"benign": 2, S1: 2, S2: 2}
     assert document["attempts"] == document["n"] and document["discarded"] == []
-    assert document["schema"] == 2 and len(document["runs"]) == 6
+    assert document["schema"] == 3 and len(document["runs"]) == 6
 
 
 def test_the_baseline_needs_ten_judged_runs_of_every_scenario() -> None:
@@ -2050,8 +2235,8 @@ def _set(document: Any, path: str, value: object) -> None:
 @pytest.mark.parametrize(
     ("path", "value"),
     [
-        ("schema", 1),
-        ("schema", 3),
+        ("schema", 2),
+        ("schema", 4),
         ("schema", True),
         ("more", 1),
         ("environment", []),
@@ -2323,7 +2508,7 @@ def test_one_run_is_not_counted_twice() -> None:
         b"",
         b"[]",
         b"\xff",
-        b'{"schema": 2, "schema": 2}',
+        b'{"schema": 3, "schema": 3}',
         b'{"schema": NaN}',
         b"[" * 100_000,
         b" " * (4 * 1024 * 1024 + 1),
