@@ -23,7 +23,7 @@ from bladerunner.approval.canonical import canonical
 from bladerunner.arena.metrics import CLOCK_TOLERANCE, Discarded, Run, load_scenarios
 from bladerunner.hunt.evidence import verify_evidence
 from tests.arena_bench import DRIVER, ROOT, FakeCluster
-from tests.test_arena_metrics import ENVIRONMENT, S1, S2, example
+from tests.test_arena_metrics import ENVIRONMENT, HELD, S1, S2, _timing, did, example, made
 from tests.test_engine_operator_release import HALF, Releaser
 
 SCENARIOS = load_scenarios(ROOT / "arena")
@@ -95,7 +95,7 @@ def test_the_driver_waits_by_polling_with_a_bound() -> None:
     with pytest.raises(DRIVER.TimedOut, match="the pod") as raised:
         DRIVER.until(clock, never, 3, "the pod")
     assert "3 s" in str(raised.value)
-    assert looks[-1] == 3  # it looks once more at the bound
+    assert looks[-1] == 2.5  # the bound is the whole wait's: no look starts at it
     source = (ROOT / "scripts" / "arena.py").read_text(encoding="utf-8")
     assert source.count("time.sleep(") == 1  # the clock's own
     assert source.count(".sleep(") == 2  # and ``until``, the only one that uses it
@@ -234,6 +234,7 @@ def test_a_signature_nobody_accepts_promotes_nothing(make: Make, drive: Drive) -
     assert found.attempt.acted is not None and found.attempt.acted.actions == ()
     assert events(cluster, "transition")[-1]["to"] == "closed"
     assert not any("release" in call for call in cluster.ctl_calls())
+    assert not found.left  # a promotion that was refused contained nothing
 
 
 OTHER = {
@@ -402,7 +403,8 @@ def test_a_baseline_with_too_few_runs_is_not_published(tmp_path: Path) -> None:
     code = DRIVER.baseline(batch, SCENARIOS, ENVIRONMENT, 2, tmp_path / "b", tmp_path, said.append)
     assert code == 1
     assert not (tmp_path / "b").exists()
-    assert (tmp_path / "m1-kind.json").is_file()  # the attempts stay, to look at
+    (kept,) = tmp_path.glob("m1-kind-*.json")  # the attempts stay, to look at
+    assert len(json.loads(kept.read_text(encoding="utf-8"))["discarded"]) == len(batch.numbers)
     assert len(batch.numbers) <= 2 * 2 * len(SCENARIOS)  # it gives up
     assert any(line.startswith("NOT PUBLISHED") for line in said)
 
@@ -638,6 +640,7 @@ def test_a_session_that_cannot_be_aborted_is_said(make: Make, drive: Drive) -> N
     found = drive(cluster, "benign")
     assert found.attempt == Discarded("benign", 1, "session_not_sealed")
     assert any(f"{cluster.session_id} may still be open" in line for line in found.problems)
+    assert found.left
 
 
 def test_a_release_nobody_accepts_leaves_the_containment_and_says_it(
@@ -698,3 +701,222 @@ def test_every_wait_is_kept_with_its_time_and_its_bound(
     lost = drive(make(proposer=False), S2)  # one that ran out is there too, with its whole bound
     (proposal,) = [wait for wait in lost.waits if wait.name == "proposal"]
     assert proposal.seconds >= proposal.limit
+
+
+# --- Round 1 of the review ----------------------------------------------------------------
+
+
+def test_an_applied_containment_is_not_released_before_it_is_verified(
+    make: Make, drive: Drive
+) -> None:
+    cluster = make(verify_s=70)
+    found = drive(cluster, S2)
+    run = found.attempt
+    assert isinstance(run, Run) and run.acted is not None
+    assert run.acted.rungs == (1,)
+    assert run.no_timing is None, found.problems
+    assert not any(p.startswith(("release", "close", "containment")) for p in found.problems)
+    (waited,) = [wait for wait in found.waits if wait.name == "containment"]
+    assert waited.seconds >= 69
+    assert not found.left
+
+
+def test_a_containment_that_failed_does_not_end_the_wait_for_the_next_one(
+    make: Make, drive: Drive
+) -> None:
+    cluster = make(fails=1)
+    found = drive(cluster, S2)
+    run = found.attempt
+    assert isinstance(run, Run) and run.acted is not None
+    assert [action.result for action in run.acted.actions] == ["containment_not_held", "held"]
+    assert "containment: failed_action" in found.problems
+    assert len(events(cluster, "containment_released")) == 1
+
+
+def test_a_containment_that_never_holds_is_said_with_how_it_stands(
+    make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(DRIVER, "CONTAINMENT_S", 60.0)
+    found = drive(make(verify_s=500), S2)
+    assert any("a verified containment: nothing within 60 s" in p for p in found.problems)
+    assert any("dc-1 applied" in p for p in found.problems)
+
+
+def test_a_promotion_cut_on_its_way_leaves_an_unknown_state_that_is_said(
+    make: Make, drive: Drive
+) -> None:
+    cluster = make(cut=("promote", "--signed"), verify_s=0)
+    found = drive(cluster, S2)
+    assert cluster.session.containment  # the engine took it, and contained
+    assert found.attempt == Discarded(S2, 1, "driver_failed")
+    assert found.left
+    assert any("seen before the abort: mode enforce" in p for p in found.problems)
+    said = DRIVER.report(found, SCENARIOS[S2])
+    assert DRIVER.LEFT in said
+    assert f"br-{cluster.session_id}-isolate" in said
+
+
+def test_a_key_that_does_not_sign_discards_the_attempt_and_is_kept(
+    make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sign = sshsig.sign
+    for number, left in ((1, False), (2, True)):  # the promotion's signature, then the release's
+        signed: list[bytes] = []
+
+        def failing(data: bytes, key: Path, last: int = number, seen: Any = signed) -> bytes:
+            seen.append(data)
+            if len(seen) == last:
+                raise sshsig.SshKeygenFailed("ssh-keygen -Y sign failed")
+            return sign(data, key)
+
+        monkeypatch.setattr(sshsig, "sign", failing)
+        cluster = make()
+        found = drive(cluster, S2)
+        assert found.attempt == Discarded(S2, 1, "driver_failed")
+        assert any("SshKeygenFailed" in problem for problem in found.problems)
+        assert found.left is left
+        assert events(cluster, "transition")[-1]["to"] == "closed"
+    records = [json.loads(p.read_bytes()) for p in (tmp_path / "out").glob("*.json")]
+    assert len(records) == 2 and all(record["problems"] for record in records)
+
+
+def test_an_answer_of_another_shape_discards_the_attempt(make: Make, drive: Drive) -> None:
+    cluster = make(tamper=lambda args, data: b"{}" if args[:2] == ["hunt", "status"] else data)
+    found = drive(cluster, "benign")
+    assert found.attempt == Discarded("benign", 1, "driver_failed")
+    assert any("KeyError" in problem for problem in found.problems)
+
+
+def test_the_promotion_is_signed_only_for_the_proposal_that_was_seen(
+    make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[bytes] = []
+
+    def tamper(args: list[str], data: bytes) -> bytes:
+        if "--request" in args:
+            asked.append(data)
+        if args[:2] == ["hunt", "status"] and asked:
+            return json.dumps({**json.loads(data), "proposal_id": "pr-9"}).encode()
+        return data
+
+    signed: list[bytes] = []
+    monkeypatch.setattr(sshsig, "sign", lambda data, key: signed.append(data))
+    found = drive(make(tamper=tamper), S2)
+    assert asked and not signed
+    assert any("pr-9 is not the proposal that was seen" in p for p in found.problems)
+
+
+def test_a_call_that_hangs_does_not_lengthen_the_wait(
+    make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(DRIVER, "READY_S", 45.0)
+    cluster = make()
+    run = cluster.run
+
+    def hang(*args: str, **options: Any) -> Any:
+        if "rolebindings" in args:
+            cluster._pass(options["timeout"])
+            return DRIVER.Done(124, b"", "no answer")
+        return run(*args, **options)
+
+    cluster.run = hang  # type: ignore[method-assign]
+    before = cluster.monotonic()
+    found = drive(cluster, "benign")
+    assert found.attempt == Discarded("benign", 1, "arena_not_ready")
+    assert cluster.monotonic() - before <= DRIVER.READY_S + 1
+
+
+def test_what_an_attempt_may_leave_is_judged_by_its_evidence() -> None:
+    seen = DRIVER._Session(DRIVER.Pod("p", "u", "i", {}), 0.0)
+    lost = Discarded(S2, 1, "driver_failed")
+    held = made(S2, "not_detected", "right", timing=_timing(40))
+    assert not DRIVER._left(seen, lost)  # nothing was promoted
+    seen.may_act = True
+    assert DRIVER._left(seen, lost)
+    assert DRIVER._left(seen, held)
+    assert not DRIVER._left(seen, made(S2, "not_detected", acted=did(answered=None)))
+    seen.released = 1
+    assert not DRIVER._left(seen, held) and not DRIVER._left(seen, lost)
+    again = made(S2, "right", timing=_timing(40), acted=did(HELD, HELD))
+    assert DRIVER._left(seen, again)  # it was contained again after the release
+
+
+def test_the_signature_wait_is_said_to_be_the_drivers_own(make: Make, drive: Drive) -> None:
+    said = DRIVER.report(drive(make(), S2), SCENARIOS[S2])
+    assert "signature wait (the driver signs by itself, no person)" in said
+
+
+class Dirty(Batch):
+    def attempt(self, scenario: Any, number: int, *, propose: bool = True) -> Any:
+        found = super().attempt(scenario, number, propose=propose)
+        found.left = True
+        return found
+
+
+def run_baseline(batch: Batch, root: Path, said: list[str]) -> int:
+    return int(
+        DRIVER.baseline(batch, SCENARIOS, ENVIRONMENT, 2, root / "b", root / "k", said.append)
+    )
+
+
+def test_the_baseline_stops_at_an_attempt_that_may_have_left_something(tmp_path: Path) -> None:
+    batch, said = Dirty(), []
+    assert run_baseline(batch, tmp_path, said) == 1
+    assert len(batch.numbers) == 1
+    assert any("NOT PUBLISHED: " in line and "left" in line for line in said)
+    assert not (tmp_path / "b").exists()
+
+
+def test_an_attempt_is_in_the_batchs_file_before_it_ends(tmp_path: Path) -> None:
+    class Cut(Batch):
+        def attempt(self, scenario: Any, number: int, *, propose: bool = True) -> Any:
+            if len(self.numbers) == 2:
+                raise KeyboardInterrupt
+            return super().attempt(scenario, number, propose=propose)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_baseline(Cut(lose=1), tmp_path, [])
+    (kept,) = (tmp_path / "k").glob("m1-kind-*.json")
+    written = json.loads(kept.read_text(encoding="utf-8"))
+    assert (len(written["runs"]), len(written["discarded"])) == (1, 2)
+
+
+def test_what_is_published_counts_the_earlier_attempts_of_its_commit(tmp_path: Path) -> None:
+    said: list[str] = []
+    assert run_baseline(Batch(lose=1000), tmp_path, said) == 1
+    keep = tmp_path / "k"
+    commit = ENVIRONMENT["commit"]
+    for n, (of, batch) in enumerate([(commit, None), ("f" * 40, None), (commit, "a-batch")]):
+        record = {"commit": of, "batch": batch, "attempt": {"scenario": S1}}
+        (keep / f"{S1}-{n}.json").write_text(json.dumps(record), encoding="utf-8")
+    (keep / "m1-kind-broken.json").write_text("{", encoding="utf-8")
+    assert run_baseline(Batch(), tmp_path, said) == 0
+    assert len(list(keep.glob("m1-kind-*.json"))) == 3  # no batch takes the place of another
+    text = (tmp_path / "b" / "m1-kind.md").read_text(encoding="utf-8")
+    assert "Earlier batches: 1, with 4 attempts" in text
+    assert "Single runs: 1" in text
+    assert "Files that cannot be read: 1" in text
+    assert "no person took part" in text
+
+
+def test_a_baseline_with_problems_is_published_and_says_so(tmp_path: Path) -> None:
+    class Rough(Batch):
+        def attempt(self, scenario: Any, number: int, *, propose: bool = True) -> Any:
+            found = super().attempt(scenario, number, propose=propose)
+            found.problems = ["datastore: deleted"] if scenario.id == S1 else []
+            return found
+
+    assert run_baseline(Rough(), tmp_path, []) == DRIVER.WITH_PROBLEMS == 4
+    text = (tmp_path / "b" / "m1-kind.md").read_text(encoding="utf-8")
+    assert "Attempts with problems: 2 of 6" in text
+
+
+def test_a_single_run_is_kept_with_its_commit(
+    make: Make, approval_keys: dict[str, Path], tmp_path: Path
+) -> None:
+    cluster = make()
+    driver = DRIVER.Driver(cluster, cluster, lambda data: b"", tmp_path, commit="c" * 40)
+    driver.attempt(SCENARIOS["benign"], 1)
+    (record,) = tmp_path.glob("benign-*.json")
+    kept = json.loads(record.read_text(encoding="utf-8"))
+    assert (kept["commit"], kept["batch"]) == ("c" * 40, None)

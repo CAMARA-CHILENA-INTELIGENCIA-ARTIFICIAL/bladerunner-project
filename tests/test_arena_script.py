@@ -199,7 +199,9 @@ def test_down_takes_only_what_is_the_arenas(checkout: Path) -> None:
         assert call.startswith("k -n agents delete ")
         assert "-l bladerunner.io/arena=m1" in call or all(name in call for name in SECRETS)
     kinds = "deployment,service,horizontalpodautoscaler,networkpolicy,serviceaccount"
-    assert any(kinds in call for call in deletes)
+    (whole,) = [call for call in deletes if kinds in call]
+    # A Deployment is gone before its pods unless the delete waits for them too.
+    assert "--cascade=foreground" in whole and "--wait=true" in whole
     assert not (checkout / ".tools" / "kind-bladerunner" / "arena.yaml").exists()
 
 

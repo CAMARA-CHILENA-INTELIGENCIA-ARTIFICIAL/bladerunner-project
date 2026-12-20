@@ -53,7 +53,9 @@ def load_driver() -> ModuleType:
 class FakeCluster:
     """What ``kubectl`` answers the driver. ``calls`` are its arguments, in order.
 
-    ``proposer``: play the detectors' proposals. ``broken``: calls that fail, by a text their
+    ``proposer``: play the detectors' proposals. An action is applied and only ``verify_s`` later
+    verified, as the product's checker does; the first ``fails`` of them do not hold. ``cut``: words
+    of a call that is carried out but whose answer never comes. ``broken``: calls that fail, by a text their
     arguments hold. ``tamper`` changes the bytes of an answer."""
 
     def __init__(
@@ -66,6 +68,9 @@ class FakeCluster:
         broken: tuple[str, ...] = (),
         tamper: Callable[[list[str], bytes], bytes] | None = None,
         releaser: Any = None,
+        verify_s: float = 20.0,
+        fails: int = 0,
+        cut: tuple[str, ...] = (),
     ) -> None:
         self.clock = ManualClock(datetime.now(timezone.utc), 1000.0)
         self.rig = OperatorRig(
@@ -77,6 +82,8 @@ class FakeCluster:
         )
         self.proposer, self.cchia, self.broken = proposer, cchia, broken
         self.tamper = tamper or (lambda args, data: data)
+        self.verify_s, self.fails, self.cut = verify_s, fails, cut
+        self.applied: tuple[Any, float] | None = None  # the action not verified yet, and when it is
         self.calls: list[list[str]] = []
         self.scenario: dict[str, Any] = {}
         self.pod = ""
@@ -152,6 +159,8 @@ class FakeCluster:
         session = self.session
         if not (self.proposer and self.hostile) or session is None:
             return
+        if session.state is State.CLOSED:
+            return
         engine: Any = self.rig.sessions.engine(str(self.session_id))
         if self.proposal is None and session.state is State.OBSERVING:
             target = TargetRef(
@@ -169,11 +178,19 @@ class FakeCluster:
                     skip_justification=None,
                 )
             ).proposal_id
+        elif self.applied is not None:
+            decision, due = self.applied
+            if self.clock.monotonic() >= due:
+                self.applied = None
+                if engine.verify(decision).held:
+                    engine.continue_hunt(decision)
         elif session.state is State.PROPOSAL and session.mode.value == "enforce":
             decision = engine.decide(self.proposal)
+            if self.fails:
+                self.fails -= 1
+                self.rig.checker.answers[decision.decision_id] = False
             engine.execute(decision)
-            assert engine.verify(decision).held
-            engine.continue_hunt(decision)
+            self.applied = decision, self.clock.monotonic() + self.verify_s
 
     # --- kubectl ---
 
@@ -187,6 +204,8 @@ class FakeCluster:
         if any(text in line for text in self.broken):
             return DRIVER.Done(1, b"", "broken by the test")
         code, answer, error = self._answer(list(args), data)
+        if self.cut and all(text in line for text in self.cut):
+            return DRIVER.Done(124, b"", "no answer within its time")
         if out is not None:
             out.write_bytes(answer)
             answer = b""
@@ -237,7 +256,7 @@ class FakeCluster:
             resolver._uids[("local", "agents", "Pod", self.pod)] = UID
             self.went, self._next = False, self.clock.monotonic()
             self.listens = self.clock.monotonic() + 2
-            self.session_id = self.proposal = None
+            self.session_id = self.proposal = self.applied = None
             self.hostile = False
         else:  # a service started again has its first tables and an empty log
             self.tables = {"customers", "orders"}
