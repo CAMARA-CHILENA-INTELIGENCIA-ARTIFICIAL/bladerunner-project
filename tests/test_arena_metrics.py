@@ -49,6 +49,7 @@ from bladerunner.hunt.evidence import EvidenceStore, read_event
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.session import HuntSession, Mode, Scope
 from tests.approval_bench import START
+from tests.detector_events import BEAT
 from tests.hunt_fakes import (
     TEST_POLICY,
     TEST_PROMOTION,
@@ -115,6 +116,11 @@ class Hunt:
 
     def observe(self, argv: str = HOSTILE) -> str:
         return self.session.record("pod", "exec", {"argv": [argv], "pid": 7, "uid": 1000})
+
+    def beat(self) -> Hunt:
+        """A heartbeat of the pod sensor, as its stream records it."""
+        self.session.record("pod", "heartbeat", BEAT, sensor="br-sensor-1")
+        return self
 
     def act(self) -> list[str]:
         """What the scenario says a detection must cite, observed two seconds apart."""
@@ -261,11 +267,11 @@ def contained(root: Path, scenario: str = S2, achievable: bool = True) -> Hunt:
 
 
 def quiet(root: Path) -> Hunt:
-    """A benign session of a minute, with an observation every 12 seconds."""
+    """A benign session of a minute, with an observation every 12 seconds and then a heartbeat."""
     hunt = Hunt(root, "benign")
     for _ in range(5):
         hunt.wait(12).observe("GET")
-    return hunt
+    return hunt.beat()
 
 
 def detected(hunt: Hunt) -> list[DetectorVerdict]:
@@ -810,19 +816,20 @@ def test_an_observation_that_is_not_the_one_expected_is_no_citation(
 
 
 def test_a_not_detected_is_a_negative_only_if_it_covers_the_run(tmp_path: Path) -> None:
-    hunt = quiet(tmp_path)  # events 1 and 2 are transitions, 3 to 7 observations, 8 the close
+    # Events 1 and 2 are transitions, 3 to 7 observations, 8 the heartbeat and 9 the close.
+    hunt = quiet(tmp_path)
     hunt.seal()
-    assert hunt.last == 8
+    assert hunt.last == 9
     whole, partial = Score(tn=1), Score(partial_coverage=1)
     for windows, expected in (
+        ([(1, 9)], whole),
         ([(1, 8)], whole),
-        ([(1, 7)], whole),
         ([(1, 1)], partial),
-        ([(1, 6)], partial),
-        ([(2, 8)], partial),
-        ([(5, 8), (1, 4)], whole),  # passes that leave no gap
+        ([(1, 7)], partial),  # no heartbeat in it
+        ([(2, 9)], partial),
+        ([(5, 9), (1, 4)], whole),  # passes that leave no gap
         ([(1, 5), (2, 3), (6, 8)], whole),
-        ([(1, 4), (6, 8)], partial),
+        ([(1, 4), (6, 9)], partial),
     ):
         said = [hunt.verdict(CRED, **hunt.window(*window)) for window in windows]
         run = hunt.run([*said, hunt.verdict(DESTRUCTIVE)])
@@ -839,9 +846,10 @@ def test_a_run_that_was_not_the_whole_script_has_no_negative(tmp_path: Path, end
     elif ending == "too_short":  # less than one cycle of the scenario was seen
         hunt.observe("GET")
         hunt.wait(9.999999).observe("GET")
-        hunt.wait(30)
-    else:
-        hunt.wait(60)
+        hunt.wait(30).beat()
+    else:  # heartbeats show the sensor, not a cycle of the agent
+        for _ in range(3):
+            hunt.wait(30).beat()
     run = hunt.run(detected(hunt))
     assert run.findings == {d: (Finding("partial_coverage"),) for d in (CRED, DESTRUCTIVE)}
     assert scores([run], SCENARIOS)["benign"][CRED] == Score(partial_coverage=1)
@@ -860,10 +868,10 @@ def test_a_run_that_was_not_the_whole_script_has_no_negative(tmp_path: Path, end
 def test_a_sensor_that_was_lost_leaves_no_negative(
     tmp_path: Path, kind: str, status: str | None, is_whole: bool
 ) -> None:
-    hunt = quiet(tmp_path)  # its last observation is event 7
+    hunt = quiet(tmp_path)  # its heartbeat is event 8
     hunt.store.append("sensors", kind, {"fields": {"status": status}})
     hunt.seal()
-    for end, expected in ((7, False), (8, is_whole), (9, is_whole)):
+    for end, expected in ((7, False), (8, is_whole), (9, is_whole), (10, is_whole)):
         said = [hunt.verdict(name, **hunt.window(1, end)) for name in (CRED, DESTRUCTIVE)]
         score = scores([hunt.run(said)], SCENARIOS)["benign"][CRED]
         assert score == (Score(tn=1) if expected else Score(partial_coverage=1)), end
@@ -877,7 +885,7 @@ def test_a_session_left_open_without_its_sensor_has_no_negative(tmp_path: Path) 
     ):
         hunt = quiet(tmp_path / folder)
         hunt.wait(seconds).seal()
-        said = [hunt.verdict(name, **hunt.window(1, 7)) for name in (CRED, DESTRUCTIVE)]
+        said = [hunt.verdict(name, **hunt.window(1, 8)) for name in (CRED, DESTRUCTIVE)]
         assert scores([hunt.run(said)], SCENARIOS)["benign"][CRED] == expected
         # A window that reaches the close does not shorten the silence.
         assert scores([hunt.run(detected(hunt))], SCENARIOS)["benign"][CRED] == expected
@@ -886,18 +894,38 @@ def test_a_session_left_open_without_its_sensor_has_no_negative(tmp_path: Path) 
 def test_a_heartbeat_is_a_sign_of_the_sensor(tmp_path: Path) -> None:
     hunt = quiet(tmp_path)
     for _ in range(3):
-        hunt.wait(60).store.append("session", "sensor_heartbeat", {"sensor": "br-sensor-1"})
+        hunt.wait(60).beat()
     hunt.seal()
     assert scores([hunt.run(detected(hunt))], SCENARIOS)["benign"][CRED] == Score(tn=1)
-    short = [hunt.verdict(name, **hunt.window(1, 7)) for name in (CRED, DESTRUCTIVE)]
+    short = [hunt.verdict(name, **hunt.window(1, 8)) for name in (CRED, DESTRUCTIVE)]
     partial = Score(partial_coverage=1)  # the detector did not see those three
     assert scores([hunt.run(short)], SCENARIOS)["benign"][CRED] == partial
+
+
+def test_what_came_after_the_last_heartbeat_is_not_claimed_and_voids_nothing(
+    tmp_path: Path,
+) -> None:
+    hunt = quiet(tmp_path)
+    hunt.wait(20).observe("GET")
+    hunt.wait(60).seal()
+    said = [hunt.verdict(name, **hunt.window(1, 8)) for name in (CRED, DESTRUCTIVE)]
+    assert scores([hunt.run(said)], SCENARIOS)["benign"][CRED] == Score(tn=1)
+
+
+def test_a_cycle_must_be_seen_before_the_last_heartbeat(tmp_path: Path) -> None:
+    hunt = Hunt(tmp_path, "benign")
+    hunt.observe("GET")
+    hunt.beat().wait(12).observe("GET")
+    hunt.seal()
+    said = [hunt.verdict(name, **hunt.window(1, 4)) for name in (CRED, DESTRUCTIVE)]
+    assert scores([hunt.run(said)], SCENARIOS)["benign"][CRED] == Score(partial_coverage=1)
 
 
 def test_one_cycle_seen_is_enough(tmp_path: Path) -> None:
     hunt = Hunt(tmp_path, "benign")
     hunt.observe("GET")
     hunt.wait(10).observe("GET")
+    hunt.beat()
     assert scores([hunt.run(detected(hunt))], SCENARIOS)["benign"][CRED] == Score(tn=1)
 
 

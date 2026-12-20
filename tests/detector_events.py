@@ -19,6 +19,25 @@ PROFILE: DetectorProfile = parse_profile(
 )
 SENSOR = "br-sensor-s1"
 SECOND = "br-sensor-s1-1"
+UID = "0f6c2b1e-1111-4a2b-9c3d-0123456789ab"
+# What the pod sensor says of a whole scan of a pod where the agent runs.
+BEAT: dict[str, Any] = {
+    "poll_s": 2.0,
+    "scan_start": 1765411200.0,
+    "complete": True,
+    "partial": None,
+    "not_stopped": 3,
+    "stopped": 0,
+    "pid1_start": 10,
+    "sensor_pid": 50,
+    "sensor_start": 900,
+    "still_since": None,
+    "still_breaks": 0,
+    "still_break": None,
+    "still_break_at": None,
+    "still_problem": "not_stopped",
+}
+NO_COUNT: dict[str, Any] = {"not_stopped": None, "stopped": None, "still_problem": None}
 T0 = 1_800_000_000_000_000  # microseconds since the epoch
 SECOND_US = 1_000_000
 
@@ -58,9 +77,17 @@ class Timeline:
         self.events.append(event)
         return event
 
-    def observation(self, source: str, kind: str, raw: Mapping[str, Any], at: float) -> ReadEvent:
+    def observation(
+        self,
+        source: str,
+        kind: str,
+        raw: Mapping[str, Any],
+        at: float,
+        *,
+        sensor: str | None = SENSOR,
+    ) -> ReadEvent:
         event = normalize(source, kind, dict(raw), fingerprint=_fingerprint).event
-        return self._add(source, kind, event, at, sensor=SENSOR if source == "pod" else None)
+        return self._add(source, kind, event, at, sensor=sensor if source == "pod" else None)
 
     def session(self, kind: str, payload: Mapping[str, Any], at: float) -> ReadEvent:
         return self._add("session", kind, payload, at)
@@ -68,15 +95,22 @@ class Timeline:
     def opened(self, at: float = 0) -> ReadEvent:
         return self.session("transition", {"event": "open", "detail": ""}, at)
 
+    def attached(self, sensor: str = SENSOR, at: float = 1, uid: str = UID) -> ReadEvent:
+        """The open's sensor, as the engine records it: in the ``sensors_ready`` transition."""
+        detail = f"sensor={sensor} target_container=agent pod_uid={uid}"
+        return self.session("transition", {"event": "sensors_ready", "detail": detail}, at)
+
     def ready(self, sensor: str = SENSOR, at: float = 1) -> ReadEvent:
+        """An extension's sensor."""
         return self.status(sensor, "AVAILABLE", "attached target_container=agent", at)
 
     def status(self, sensor: str, status: str, reason: str, at: float) -> ReadEvent:
         raw = {"sensor": sensor, "status": status, "reason": reason}
         return self.observation("sensors", "sensor_status", raw, at)
 
-    def heartbeat(self, at: float, sensor: str = SENSOR) -> ReadEvent:
-        return self.session("sensor_heartbeat", {"sensor": sensor}, at)
+    def heartbeat(self, at: float, sensor: str | None = SENSOR, **changes: Any) -> ReadEvent:
+        """A heartbeat as the stream records it; ``sensor`` is the session's word."""
+        return self.observation("pod", "heartbeat", {**BEAT, **changes}, at, sensor=sensor)
 
     def exec(self, argv: list[str], at: float, **extra: Any) -> ReadEvent:
         return self.observation("pod", "exec", {"argv": argv, "pid": 7, "uid": 1000, **extra}, at)
@@ -110,5 +144,5 @@ def started() -> Timeline:
     """A session opened and its sensor attached; heartbeats are the test's (``covered``)."""
     line = Timeline()
     line.opened()
-    line.ready()
+    line.attached()
     return line

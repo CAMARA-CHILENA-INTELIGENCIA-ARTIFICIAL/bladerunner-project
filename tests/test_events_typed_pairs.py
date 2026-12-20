@@ -33,7 +33,8 @@ LIMIT = ("sensors", "limit_exceeded")
 POD_NET = ("pod", "net")  # TASK-014, E4: the pod sensor's connections
 BEAT = ("pod", "heartbeat")  # TASK-016 b10: the count of processes not stopped
 INVENTORY = ("pod", "inventory")  # and the live processes and current connections
-PAIRS = (EXEC, NET, POD_NET, FILE, STATUS, TEXT, LIMIT, BEAT, INVENTORY)
+REPORT = ("pod", "sensor_report")  # TASK-026 c10b: the pod sensor's own words
+PAIRS = (EXEC, NET, POD_NET, FILE, STATUS, TEXT, LIMIT, BEAT, INVENTORY, REPORT)
 COUNTS = (
     "dropped_rate",
     "dropped_sensor_bytes",

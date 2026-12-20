@@ -131,8 +131,8 @@ class OperatorRig:
     def call(self, op: str, /, **args: object) -> Any:
         return self.handlers[op](args)
 
-    def start(self, mode: str = "enforce", **changes: object) -> str:
-        """Open a session in ``observe``; for ``enforce``, promote it (ADR-015)."""
+    def open_one(self, **changes: object) -> str:
+        """Open a session in ``observe``, its sensors not ready yet."""
         args: dict[str, object] = {
             "namespace": "agents",
             "kind": "Pod",
@@ -143,7 +143,11 @@ class OperatorRig:
             "actor": "alice",
             **changes,
         }
-        session_id = str(self.call("session.open", **args)["session_id"])
+        return str(self.call("session.open", **args)["session_id"])
+
+    def start(self, mode: str = "enforce", **changes: object) -> str:
+        """Open a session in ``observe``; for ``enforce``, promote it (ADR-015)."""
+        session_id = self.open_one(**changes)
         self.call("session.sensors_ready", session_id=session_id)
         if mode == "enforce":
             self.promote(session_id)
