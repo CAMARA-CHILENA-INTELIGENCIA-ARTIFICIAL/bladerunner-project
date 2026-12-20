@@ -492,7 +492,7 @@ def test_a_contain_grant_made_again_while_it_runs_is_named_too(tmp_path: Path) -
         '    echo "agents bladerunner-granter"; exit 0 ;;\n'
         '  *"delete role br-hs-fedcba9876543210-contain"*) touch "$state/again-gone"; exit 0 ;;',
     )
-    assert again.count("fedcba9876543210") == 3
+    assert again.count("br-hs-fedcba9876543210-contain") == 3
     saved, FAKE_KUBECTL = FAKE_KUBECTL, again
     try:
         done, calls = _run_with_fake_kubectl(tmp_path, "-euo", "pipefail")
