@@ -650,6 +650,19 @@ def test_a_pin_that_comes_after_the_release_found_it_free_is_said() -> None:
     assert held.written("release_rechecked")[-1]["in_place"] == everything
 
 
+def test_a_policy_that_comes_after_the_release_found_none_is_said() -> None:
+    """R2-m1: an isolation nobody answered for leaves no uncertain pin, and may come late too."""
+    absent = ("isolation_policy_absent", "quarantine_label_absent")
+    held = Held(Releaser(notes=(*ALL[:2], *absent, *ALL[4:])))
+    assert held.release().complete
+    assert held.releaser.orders[0]["release"]["uncertain"] == []
+    assert GONE.reading is not None
+    late = dataclasses.replace(GONE.reading, policy=READING.policy, labelled=True)
+    held.checker.now = dataclasses.replace(GONE, reading=late)
+    held.engine.recheck()
+    assert held.written("release_rechecked")[-1]["in_place"] == ["label", "policy"]
+
+
 def test_what_was_absent_and_certain_is_not_said_to_be_left() -> None:
     held = Held(Releaser(notes=(*ALL[:4], "deployment_pin_absent", "hpa_pin_absent")))
     assert held.release().complete
@@ -684,6 +697,26 @@ def test_the_resume_is_seen_only_by_the_sensor() -> None:
     release_state = held.session.release
     assert release_state is not None
     assert release_state["seen"]["resume"] == "seen"
+
+
+@pytest.mark.parametrize(("after_s", "says"), [(1.0, "unverified"), (-1.0, "not_seen")])
+def test_a_lost_heartbeat_may_be_the_one_that_saw_it_run(after_s: float, says: str) -> None:
+    """C-m5: after a still scan the next heartbeat was dropped: nobody knows what it saw. One
+    lost before that scan says nothing of it."""
+    held = Held()
+    held.release()
+    held.checker.now = GONE
+    _after(held, 300.0)
+    still = held.beat(-1.0, None)
+    held.beats(still)
+    held.session._beats_lost = {still.sensor: still.stored_mono + after_s}
+    held.engine.recheck()
+    held.checker.now = dataclasses.replace(
+        GONE,
+        reading=dataclasses.replace(GONE.reading, resumed=False),  # type: ignore[type-var]
+    )  # something to write, whatever the resume says
+    held.engine.recheck()
+    assert held.written("release_rechecked")[-1]["resume"] == says
 
 
 def test_a_heartbeat_from_before_the_release_shows_no_resume() -> None:
