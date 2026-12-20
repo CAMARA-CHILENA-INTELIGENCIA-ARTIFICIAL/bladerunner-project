@@ -261,6 +261,20 @@ def _contained(granter: Granter, wall: list[float]) -> GrantSender:
     return sender
 
 
+def test_a_regrant_that_reads_other_flux_labels_keeps_what_the_grant_declared() -> None:
+    """Labels come and go on a healthy session: it is the same scope, and the suspension is held to
+    what was declared before it."""
+    declared = {"deployment": "no_sign_of_flux", "hpa": "no_sign_of_flux"}
+    other = {**SCOPE, "gitops": dict.fromkeys(declared, "gitops_object_held")}
+    sender = _contained(RegrantGranter(scope=other), [1_000_000.0])
+    try:
+        before = sender.contain_scope(S1)
+        assert sender.ask_regrant(S1, UNTIL + 900, wait_s=5) == ("granted", "regranted")
+        assert sender.contain_scope(S1) == before == SCOPE
+    finally:
+        sender.close()
+
+
 def test_a_granted_regrant_keeps_contain_until_the_new_expiry() -> None:
     wall = [NOW]
     granter = RegrantGranter()

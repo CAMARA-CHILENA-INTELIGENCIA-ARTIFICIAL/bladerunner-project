@@ -15,13 +15,16 @@ from typing import Any
 import pytest
 
 from bladerunner.k8s import pins
+from bladerunner.k8s.actuator import MAX_NOTES, _pins
 from bladerunner.k8s.client import ApiError, KubeError
+from bladerunner.k8s.contain import ScopedCluster
 from bladerunner.k8s.contain_scope import resolve_scope
 from bladerunner.policy import release as vocabulary
 from bladerunner.policy.capability import OrderRelease
 from bladerunner.policy.checker import Answer, ContainmentCheck
 from bladerunner.policy.loader import PolicyError, load_policy
-from bladerunner.policy.remote import read_grant_answer
+from bladerunner.policy.remote import REMOTE_UNANSWERED, read_grant_answer
+from bladerunner.policy.watch import Cited, Watch
 from tests import test_k8s_granter_contain as chain
 from tests.release_bench import PINNED, Contained, done
 from tests.test_hunt_release import released as start_release
@@ -31,12 +34,13 @@ from tests.test_k8s_release import released as run_release
 from tests.test_k8s_rung_pins import (
     KEY,
     _apply,
-    _cluster,
     _obj,
     _patches,
     _spy,
     _uid_test,
+    suspend_order,
 )
+from tests.test_k8s_rung_pins import _cluster as _scoped
 from tests.test_policy_containment_engine import READING, STOPPED, rig_at_rung_1
 from tests.test_policy_loader import policy_dir  # noqa: F401 - the fixture
 
@@ -61,6 +65,11 @@ def _annotations(spy: Any, name: str) -> dict[str, Any]:
 
 def _annotate(spy: Any, name: str, value: str) -> None:
     _obj(spy, OBJECTS[name])["metadata"].setdefault("annotations", {})[RECONCILE] = value
+
+
+def _cluster(spy: Any, declared: tuple[str, ...] = BOTH) -> ScopedCluster:
+    """With the grant's word, before the action, that Flux manages ``declared``."""
+    return _scoped(spy, gitops=declared)
 
 
 # --- the pin ----------------------------------------------------------------------------------
@@ -111,9 +120,48 @@ def test_an_annotation_that_was_there_is_kept(name: str, value: str, code: str) 
     assert _annotations(spy, name)[RECONCILE] == value
 
 
-def test_an_annotation_written_between_the_read_and_the_patch_is_not_overwritten() -> None:
+@pytest.mark.parametrize("name", BOTH)
+def test_an_object_the_grant_did_not_declare_is_pinned_and_not_frozen(name: str) -> None:
+    """Its labels came after the grant, which said there was no sign of Flux: nobody was told that
+    the action freezes it, so it is not frozen, and the record says that Flux may undo the pin."""
+    spy = _spy()
+    _labelled(spy, name)
+    result = PIN[name](_cluster(spy, ()), SESSION)
+    assert (result.pinned, result.gitops) == (True, f"{name}_gitops_not_held")
+    assert RECONCILE not in _annotations(spy, name)
+
+
+def test_the_most_a_suspend_can_say_leaves_room_under_the_limit() -> None:
+    """An answer over the limit would be lost after its writes: the pins here, with Flux on both
+    objects, a scale and a pin not confirmed, and the rest of the action at its longest."""
+    spy = _spy()
+    for name in BOTH:
+        _labelled(spy, name)
+    real = spy.patch
+
+    def forgetful(path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
+        answer = json.loads(json.dumps(real(path, ops)))
+        if path in OBJECTS.values():
+            answer["metadata"]["annotations"].pop(KEY, None)
+        return answer
+
+    spy.patch = forgetful  # type: ignore[method-assign]
+    order = suspend_order(gitops=BOTH)
+    cluster = ScopedCluster(spy, order, lambda _write: None, lambda: None, lambda _exc: None)
+    notes = _pins(cluster, order)
+    assert len(notes) == len(set(notes)) == 10, notes
+    isolation, stop = 5, 3
+    assert len(notes) + isolation + stop < MAX_NOTES
+
+
+@pytest.mark.parametrize("annotations", [None, {"team": "a"}])
+def test_an_annotation_written_between_the_read_and_the_patch_is_not_overwritten(
+    annotations: dict[str, str] | None,
+) -> None:
     spy = _spy()
     _labelled(spy, "deployment")
+    if annotations:
+        _obj(spy, DEPLOY_PATH)["metadata"]["annotations"] = annotations
     real, raced = spy.patch, []
 
     def patch(path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
@@ -177,10 +225,29 @@ def test_one_that_somebody_changed_or_removed_is_left(value: str | None, code: s
         assert spy.metadata(path).get("annotations", {}).get(RECONCILE) == value
 
 
-def test_one_that_may_be_ours_is_not_guessed_and_the_pins_wait() -> None:
-    """The pin's answer was lost: the annotation may be its owner's."""
+@pytest.mark.parametrize("labels", [LABELS, {f"{FLUX}/name": "app"}, {}])
+@pytest.mark.parametrize("pins_undone", [False, True])
+@pytest.mark.parametrize(
+    "what",
+    [
+        OrderRelease(True, uncertain=BOTH, gitops_uncertain=BOTH),
+        OrderRelease(True, *PRIORS, gitops_uncertain=BOTH),  # a later suspension knew the pins
+    ],
+)
+def test_one_that_may_be_ours_is_not_guessed_and_the_pins_wait(
+    labels: dict[str, str], pins_undone: bool, what: OrderRelease
+) -> None:
+    """The pin's answer was lost: the annotation may be its owner's, or ours. The labels are a
+    hint to write it, never a reason to say that it is not ours (G-I1)."""
     spy = _flux_cluster()
-    outcome = run_release(spy, OrderRelease(True, uncertain=BOTH))
+    for path in OBJECTS.values():
+        spy.metadata(path)["labels"] = dict(labels)
+    if pins_undone:
+        spy.spec(DEPLOY_PATH)["paused"] = False
+        spy.spec(HPA_PATH).pop("behavior")
+        for path in OBJECTS.values():
+            spy.metadata(path)["annotations"].pop(KEY)
+    outcome = run_release(spy, what)
     assert (outcome.ok, outcome.detail) == (False, "partial_release_not_complete")
     assert "gitops_release_prior_unknown" in outcome.notes
     assert "deployment_gitops_release_prior_unknown" in outcome.notes
@@ -219,6 +286,52 @@ def test_a_malformed_list_of_annotated_objects_is_refused(gitops: Any) -> None:
 
 
 # --- what the session keeps -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("hpa", "code"), [("enabled", "gitops_changed"), (None, "gitops_absent")])
+def test_what_is_left_on_one_object_is_said_beside_the_other(hpa: str | None, code: str) -> None:
+    spy = _flux_cluster()
+    annotations = spy.metadata(HPA_PATH)["annotations"]
+    if hpa is None:
+        del annotations[RECONCILE]
+    else:
+        annotations[RECONCILE] = hpa
+    outcome = run_release(spy, OrderRelease(True, *PRIORS, gitops=BOTH))
+    assert outcome.ok and {"gitops_released", f"hpa_{code}"} <= set(outcome.notes), outcome
+    assert not any(note.startswith("deployment_gitops") for note in outcome.notes)
+
+
+CITED = Cited("dc-1", 1, "suspend", "uid")
+SECOND = ("deployment_pinned", "hpa_pinned", "deployment_prior_unpaused", "hpa_prior_no_behavior")
+
+
+@pytest.mark.parametrize(
+    ("second", "ours", "doubt"),
+    [
+        ((*SECOND, "deployment_gitops_already_held", "hpa_gitops_already_held"), (), BOTH),
+        (SECOND, (), BOTH),  # the labels were taken away: nothing is said of the annotation
+        ((*SECOND, *HELD), BOTH, ()),  # there was none before this one: it is ours
+        ((*SECOND, HELD[0], "hpa_gitops_already_held"), ("deployment",), ("hpa",)),
+    ],
+)
+def test_a_doubt_of_whose_it_is_outlives_a_second_suspension(
+    second: tuple[str, ...],
+    ours: tuple[str, ...],
+    doubt: tuple[str, ...],
+    tmp_path: Path,
+    approval_keys: Keys,
+) -> None:
+    """G-I1: the first one's answer was lost; the second finds an annotation and knows the pins."""
+    bench = Contained(tmp_path, approval_keys, ok=False, detail=REMOTE_UNANSWERED, notes=())
+    bench.propose()
+    bench.authorize()
+    bench.finish_action(detail="suspended_and_isolated", notes=second, signal=True)
+    plan = start_release(bench)
+    assert (plan.uncertain, plan.gitops, plan.gitops_uncertain) == ((), ours, doubt)
+    (started,) = bench.events("release_started")
+    assert started["gitops_uncertain"] == list(doubt)
+    bench.finish(plan, done("resume", "policy", "label", "gitops"), lifted={"isolation"})
+    assert start_release(bench).gitops_uncertain == ()
 
 
 def test_the_session_keeps_which_annotations_are_ours(tmp_path: Path, approval_keys: Keys) -> None:
@@ -306,7 +419,12 @@ def test_the_pins_of_an_object_flux_manages_are_said_to_hold_once_its_interval_p
     rig = rig_at_rung_1(notes=("deployment_pinned", "hpa_pinned", *HELD, *STOPPED))
     assert _look(rig, _pinned_check(), 60) == []
     (said,) = _look(rig, _pinned_check(), 61)
-    assert said["gitops"] == {"after_s": 121, "held": ["deployment", "hpa"], "not_held": []}
+    assert said["gitops"] == {
+        "after_s": 121,
+        "held": ["deployment", "hpa"],
+        "not_held": [],
+        "unverified": [],
+    }
     assert len(_look(rig, _pinned_check(), 300)) == 1  # once
 
 
@@ -317,11 +435,30 @@ def test_a_pin_that_flux_reverted_is_said_not_to_hold() -> None:
     assert [e["object"] for e in rig.recorder.of_type("containment_lost")] == ["hpa"]
 
 
-def test_a_look_that_reads_nothing_waits_for_the_next() -> None:
+def test_a_look_that_reads_nothing_says_so() -> None:
     rig = rig_at_rung_1(notes=("deployment_pinned", HELD[0], *STOPPED))
     blind = ContainmentCheck(Answer("unverified", "api_unreachable"))
-    assert _look(rig, blind, 121) == []
-    assert len(_look(rig, _pinned_check(), 15)) == 1
+    (said,) = _look(rig, blind, 121)
+    assert said["gitops"] == {
+        "after_s": 121, "held": [], "not_held": [], "unverified": ["deployment"]
+    }  # fmt: skip
+    assert len(_look(rig, _pinned_check(), 15)) == 1  # once
+
+
+def test_one_pin_that_cannot_be_read_does_not_silence_the_other() -> None:
+    rig = rig_at_rung_1(notes=("deployment_pinned", "hpa_pinned", *HELD, *STOPPED))
+    (said,) = _look(rig, _pinned_check("open", "unread"), 121)
+    assert (said["gitops"]["not_held"], said["gitops"]["unverified"]) == (["deployment"], ["hpa"])
+
+
+@pytest.mark.parametrize(("tried", "left"), [(False, True), (True, False)])
+def test_a_release_cut_before_the_annotation_leaves_the_look_for_later(
+    tried: bool, left: bool
+) -> None:
+    check = _pinned_check()
+    watch = Watch(CITED, check, ("deployment_pinned", HELD[0]), True, 0.0)
+    watch.released(frozenset(), (), gitops=tried)
+    assert (watch.flux(check, 121.0, timedelta(seconds=120)) is not None) is left
 
 
 def test_without_a_sign_of_flux_nothing_is_said_again() -> None:

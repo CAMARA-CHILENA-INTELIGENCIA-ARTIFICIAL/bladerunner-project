@@ -21,6 +21,7 @@ WHOLE = (
     "resume_not_needed",
     "isolation_policy_released",
     "quarantine_label_released",
+    "gitops_not_needed",
     "deployment_pin_absent",
     "hpa_not_in_scope",
 )

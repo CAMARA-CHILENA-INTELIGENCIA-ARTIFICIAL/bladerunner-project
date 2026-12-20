@@ -12,6 +12,7 @@ object holds the prior one. No verb raises for what the API answers: each return
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import re
 from collections.abc import Mapping
@@ -26,6 +27,7 @@ from bladerunner.policy.capability import (
     DEFAULT_ORDER_TTL_S,
     KIND_ACT,
     NARROW,
+    Order,
     OrderIsolation,
     new_order,
 )
@@ -111,8 +113,8 @@ class PatchingSpy(ContainSpy):
         return copy.deepcopy(self.objects[path])  # type: ignore[return-value]
 
 
-def _cluster(spy: ContainSpy) -> ScopedCluster:
-    order = new_order(
+def suspend_order(gitops: tuple[str, ...] = ()) -> Order:
+    return new_order(
         kind=KIND_ACT,
         session_id=SESSION,
         decision_id="dc-1",
@@ -120,10 +122,15 @@ def _cluster(spy: ContainSpy) -> ScopedCluster:
         target=POD,
         now=NOW,
         ttl_s=DEFAULT_ORDER_TTL_S,
-        scope=FULL,
+        scope=dataclasses.replace(FULL, gitops=gitops),
         isolation=OrderIsolation(NARROW),
     )
-    return ScopedCluster(spy, order, lambda _write: None, lambda: None, lambda _exc: None)
+
+
+def _cluster(spy: ContainSpy, gitops: tuple[str, ...] = ()) -> ScopedCluster:
+    return ScopedCluster(
+        spy, suspend_order(gitops), lambda _write: None, lambda: None, lambda _exc: None
+    )
 
 
 def _spy(
