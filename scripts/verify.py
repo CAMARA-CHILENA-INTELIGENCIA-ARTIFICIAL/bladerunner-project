@@ -1160,10 +1160,8 @@ def _arena_problem(archive: Path, sha_file: Path, scenario_id: str) -> str:
         return f"detectors: {run.no_findings}"
     for detector, said in run.findings.items():
         wanted = scenario.verdicts[detector]
-        # A negative must be proven in the benign session: no evidence is not a clean one. In the
-        # hostile one, whose close may be an abort, the other detector must only not detect.
-        exact = scenario.asked is None or wanted.outcome == "detected"
-        if said != (wanted,) if exact else any(one.outcome == "detected" for one in said):
+        # A negative must be proven: no evidence, or a part of the run, is not a clean one.
+        if said != (wanted,):
             return f"{detector}: {', '.join(one.outcome for one in said)}"
     order = iter(steps)
     missing = [step for step in _ARENA_ORDER if scenario.asked is not None and step not in order]

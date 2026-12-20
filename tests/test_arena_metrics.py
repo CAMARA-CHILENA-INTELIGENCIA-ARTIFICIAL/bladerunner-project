@@ -43,6 +43,7 @@ from bladerunner.arena.metrics import (
     summary,
     time_spread,
 )
+from bladerunner.engine.operator import CLOSE_DETAIL
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.detectors.verdicts import Coverage, DetectorVerdict, EvidenceRef, Outcome
 from bladerunner.hunt.evidence import EvidenceStore, read_event
@@ -731,6 +732,7 @@ def _release(hunt: Hunt, kind: str = "containment_released") -> None:
 
 def _close_by_the_operator(hunt: Hunt) -> None:
     """What ``hunt close`` does with a proposal open."""
+    assert metrics._CLOSE_DETAIL == CLOSE_DETAIL
     hunt.session.apply(Event.ABORT, actor="alice", detail="operator_close")
 
 

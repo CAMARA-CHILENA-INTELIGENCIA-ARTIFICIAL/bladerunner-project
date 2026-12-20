@@ -890,6 +890,8 @@ def report(found: Attempt, scenario: Scenario) -> str:
             lines.append(f"containment: {contained}")
         else:
             lines.append("containment: not asked for (--without-proposer)")
+        if run.acted is not None and scenario.asked is not None:
+            lines.append(f"proposed again after the release: {run.acted.reattacks}")
         if run.timing is not None:
             timing = run.timing
             lines += [
