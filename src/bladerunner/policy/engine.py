@@ -182,6 +182,7 @@ from bladerunner.policy.models import (
 from bladerunner.policy.release_turn import Releaser, _ReleaseTurn
 from bladerunner.policy.remote import (
     CANCEL_TIMEOUT_S,
+    FLUX_HELD,
     REMOTE_UNANSWERED,
     parse_url,
     post_envelope,
@@ -1487,8 +1488,11 @@ class PolicyEngine(_ReleaseTurn):
             if granted is None:
                 scope = OrderScope(pod=OrderObject(target.name, target.uid))
             else:
-                said = ("isolation_policy", "gitops")  # for the evidence, no part of the order
-                scope = read_scope({k: v for k, v in granted.items() if k not in said})
+                # The policy's name is for the evidence, no part of the order.
+                parts = {k: v for k, v in granted.items() if k != "isolation_policy"}
+                flux = cast("dict[str, object]", parts.get("gitops", {}))
+                declared = [name for name in ("deployment", "hpa") if flux.get(name) == FLUX_HELD]
+                scope = read_scope({**parts, "gitops": declared})
             order = new_order(
                 kind=KIND_ACT,
                 session_id=binding.session_id,

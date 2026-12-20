@@ -240,7 +240,14 @@ class _ReleaseTurn:
                 RELEASE_ACTION,
                 plan.target,
                 choice,
-                OrderRelease(plan.signal, plan.deployment, plan.hpa, plan.uncertain, plan.gitops),
+                OrderRelease(
+                    plan.signal,
+                    plan.deployment,
+                    plan.hpa,
+                    plan.uncertain,
+                    plan.gitops,
+                    plan.gitops_uncertain,
+                ),
             )
         except (ValueError, PermissionError) as exc:
             logger.error("%s: no order for the release: %s", plan.release_id, type(exc).__name__)
@@ -338,7 +345,7 @@ class _ReleaseTurn:
                 self._watch = None
                 return
             pins = [pin for pin in ("deployment", "hpa") if read.lifts_pin(pin)]
-            watch.released(read.lifted, pins)
+            watch.released(read.lifted, pins, gitops=read.code("gitops") is not None)
             if not watch.anything:
                 self._watch = None
 

@@ -110,6 +110,7 @@ class ReleasePlan:
     hpa: str | None
     uncertain: tuple[str, ...] = ()  # pins that may be in place though no answer says so
     gitops: tuple[str, ...] = ()  # the objects whose Flux annotation is ours
+    gitops_uncertain: tuple[str, ...] = ()  # and those where it may be: an answer was lost
 
 
 class _Release:
@@ -123,6 +124,7 @@ class _Release:
     _priors: Mapping[str, str] = {}
     _uncertain: frozenset[str] = frozenset()
     _gitops: frozenset[str] = frozenset()
+    _gitops_doubt: frozenset[str] = frozenset()
     _scales: Mapping[str, str] = {}  # the replicas and the bounds the first pins found
     _contained: TargetRef | None = None  # what the first action of the containment was applied to
 
@@ -317,12 +319,20 @@ class _Release:
             found.setdefault(prior.group(1), note)
         self._priors = found
         self._scales = {**_scales(notes), **self._scales}
-        self._gitops |= {m.group(1) for m in map(_GITOPS.fullmatch, notes) if m is not None}
+        ours = {m.group(1) for m in map(_GITOPS.fullmatch, notes) if m is not None}
+        self._gitops |= ours
         if signal is not None:  # a suspension, the only action that pins
             for pin in _PINS:
                 if not any(f"{pin}_{code}" in notes for code in _NOT_PINNED):
                     self._uncertain |= {pin}
+                if not any(f"{pin}_{code}" in notes for code in (*_NOT_PINNED, "pin_present")) and (
+                    not any(note.startswith(f"{pin}_prior_") for note in notes)
+                ):
+                    self._gitops_doubt |= {pin}
         self._uncertain -= set(found)
+        # Only an answer that wrote it on an object that had none settles whose it is: a later one
+        # that knows the pin may have found our own annotation there.
+        self._gitops_doubt -= ours
 
     def _start_release(
         self, binding: object, actor: str
@@ -374,6 +384,7 @@ class _Release:
             self._priors.get("hpa"),
             tuple(pin for pin in _PINS if pin in self._uncertain),
             tuple(pin for pin in _PINS if pin in self._gitops),
+            tuple(pin for pin in _PINS if pin in self._gitops_doubt - self._gitops),
         )
         head = json.loads(approval.payload)["evidence"]  # canonical and checked by the verifier
         started = {
@@ -388,6 +399,7 @@ class _Release:
             "priors": {pin: self._priors.get(pin) for pin in _PINS},
             "uncertain": list(plan.uncertain),
             "gitops": list(plan.gitops),
+            "gitops_uncertain": list(plan.gitops_uncertain),
             "scales": dict(self._scales),
         }
         self._advance(Event.RELEASE, actor, release_id, extra={"release_id": release_id})
@@ -442,7 +454,7 @@ class _Release:
             self._scales = {p: note for p, note in self._scales.items() if p not in finished}
             self._uncertain -= set(finished)
             if "gitops" in finished:
-                self._gitops = frozenset()
+                self._gitops = self._gitops_doubt = frozenset()
         if complete:
             untouched = [e for e in self._containment if e["decision_id"] not in self._touched]
             self._containment, self._touched = untouched, frozenset()

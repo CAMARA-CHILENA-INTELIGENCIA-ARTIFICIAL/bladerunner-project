@@ -140,15 +140,17 @@ class Watch:
         self._flux = {**earlier._flux, **self._flux}
         self._changes = earlier._changes
 
-    def released(self, lifted: frozenset[str], pins: Sequence[str]) -> None:
-        """Stop watching the parts that a release undid, or may have: ``lifted``, and ``pins``."""
+    def released(self, lifted: frozenset[str], pins: Sequence[str], *, gitops: bool) -> None:
+        """Stop watching the parts that a release undid, or may have: ``lifted``, and ``pins``.
+        ``gitops``: it came to the Flux annotation, so what Flux does next is no loss."""
         if ISOLATION in lifted:
             self.isolated = False
         if SUSPENSION in lifted:
             self.suspension = self.baseline = None
             self._said = replace(self._said, suspension=None)
         self.pins = {name: cited for name, cited in self.pins.items() if name not in pins}
-        self._flux = {}  # the release takes the annotation away before any pin
+        if gitops:
+            self._flux = {}
 
     @property
     def anything(self) -> bool:
@@ -207,18 +209,21 @@ class Watch:
         self, check: ContainmentCheck, now: float, after: timedelta
     ) -> dict[str, object] | None:
         """Whether the pins of what Flux manages hold, once ``after`` passed since the last of
-        them; None before that, with nothing to say, or while a pin could not be read."""
-        if not self._flux or check.reading is None:
+        them; None before that, or with nothing to say. A pin that could not be read then is
+        ``unverified``: no look is no answer, and it is said."""
+        if not self._flux:
             return None
         waited = now - max(self._flux.values())
-        read = {"deployment": check.reading.deployment_pin, "hpa": check.reading.hpa_pin}
-        states = {name: read[name] for name in sorted(self._flux)}
-        if waited < after.total_seconds() or not set(states.values()) <= {PINNED, OPEN, GONE}:
+        if waited < after.total_seconds():
             return None
+        found = check.reading
+        read = {} if found is None else {"deployment": found.deployment_pin, "hpa": found.hpa_pin}
+        states = {name: read.get(name) for name in sorted(self._flux)}
         return {
             "after_s": int(waited),
             "held": [name for name, state in states.items() if state == PINNED],
-            "not_held": [name for name, state in states.items() if state != PINNED],
+            "not_held": [name for name, state in states.items() if state in (OPEN, GONE)],
+            "unverified": [n for n, state in states.items() if state not in (PINNED, OPEN, GONE)],
         }
 
     def flux_said(self) -> None:

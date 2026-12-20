@@ -185,7 +185,8 @@ def read_containment_answer(answer: object) -> tuple[bool, str, Reading | None]:
 _SCOPE_KEYS: Final = frozenset(
     {"pod", "replicaset", "deployment", "hpa", "isolation_policy", "gitops"}
 )
-_GITOPS: Final = frozenset({"gitops_object_held", "no_sign_of_flux"})  # k8s.gitops
+FLUX_HELD: Final = "gitops_object_held"
+_GITOPS: Final = frozenset({FLUX_HELD, "no_sign_of_flux"})  # k8s.gitops
 _OBJECT_NAME: Final = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 _OBJECT_UID: Final = re.compile(r"^[0-9a-f-]{1,64}$")
 _ISOLATION: Final = re.compile(r"^br-hs-[0-9a-f]{16}-isolate$")

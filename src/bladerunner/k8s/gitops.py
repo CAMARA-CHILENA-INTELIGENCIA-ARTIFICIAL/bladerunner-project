@@ -5,7 +5,7 @@
 ``kustomize.toolkit.fluxcd.io/reconcile: disabled`` freezes the whole object: Flux applies no new
 image and no deletion to it, and its Kustomization still reports Ready. So it is written only with
 a pin, in the pin's own patch, and only on an object that carries both labels Flux puts on what it
-applies. Those labels are a hint, not proof: without them there is ``no_sign_of_flux``, never "not
+applies and that the contain grant declared before any action. Those labels are a hint, not proof: without them there is ``no_sign_of_flux``, never "not
 managed". Nothing was measured for Helm, Argo CD or another controller: their objects are not
 annotated, and holding them is a person's step.
 
@@ -48,10 +48,11 @@ def annotation(found: object) -> object:
     return _member(found, "annotations").get(RECONCILE)
 
 
-def hold_ops(found: object) -> list[dict[str, object]]:
+def hold_ops(found: object, *, declared: bool) -> list[dict[str, object]]:
     """The operations that add the annotation, after those that leave an annotations map; none
-    for an object with no sign of Flux, or one that has the annotation already."""
-    if not flux_managed(found) or annotation(found) is not None:
+    for an object with no sign of Flux, one that has the annotation already, or one the grant did
+    not say it would hold (``declared``): its labels came later."""
+    if not declared or not flux_managed(found) or annotation(found) is not None:
         return []
     return [
         {"op": "test", "path": RECONCILE_PATH, "value": None},

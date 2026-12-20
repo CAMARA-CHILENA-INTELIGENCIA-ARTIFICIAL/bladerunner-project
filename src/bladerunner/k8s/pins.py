@@ -64,8 +64,9 @@ changed it meanwhile.
 **The Flux annotation** (``k8s.gitops``, ADR-016 item 8) goes in the pin's own patch, on an object
 with Flux's labels that has none: ``PinResult.gitops`` says whether it is ours. ``release_gitops``
 removes it from both objects before any pin is undone, only where the evidence says it is ours and
-it still has our value. One that may be ours or its owner's (``uncertain``, on an object with
-Flux's labels) is ``gitops_release_prior_unknown``, not done. Flux is not waited for.
+it still has our value. One that may be ours or its owner's (``uncertain``) is
+``gitops_release_prior_unknown``, not done, whatever the object's labels say now. Flux is not
+waited for.
 
 **What the API answers is a code**, never an exception: a 404 of the verb's own object (the
 Deployment or the HPA it pins or releases; the pod, for the ReplicaSet's declaration) is
@@ -93,7 +94,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Final, TypeGuard, TypeVar
 
-from bladerunner.k8s import gitops
 from bladerunner.k8s.client import ApiError, Conflict, Forbidden, KubeError, Unprocessable
 from bladerunner.k8s.contain import (
     PART_DEPLOYMENT,
@@ -104,6 +104,8 @@ from bladerunner.k8s.contain import (
     ScopedCluster,
     refused_by_api,
 )
+from bladerunner.k8s.gitops import DISABLED as FLUX_DISABLED
+from bladerunner.k8s.gitops import annotation, held_code, hold_ops, release_ops
 
 PIN_ANNOTATION_PREFIX: Final = "bladerunner.io/pin-"
 
@@ -310,7 +312,7 @@ def _undone(
 
 
 def _gitops(pin: str, before: dict[str, Any], after: dict[str, Any]) -> str | None:
-    code = gitops.held_code(before, after)
+    code = held_code(before, after)
     return None if code is None else f"{pin}_{code}"
 
 
@@ -398,7 +400,7 @@ def pin_deployment(cluster: ScopedCluster, session_id: str) -> PinResult:
                 },
                 {"op": "add", "path": "/spec/paused", "value": True},
                 *_record_ops(found, key, value),
-                *gitops.hold_ops(found),
+                *hold_ops(found, declared=cluster.declared_flux("deployment")),
             ]
         )
         held = _paused(answer) is True and _record(answer, key) == value
@@ -598,7 +600,8 @@ def pin_hpa(cluster: ScopedCluster, session_id: str) -> PinResult:
                 {"op": "replace", "path": _select(d), "value": DISABLED} for d in _DIRECTIONS
             ]
             ops = [*tests, *pins]
-        answer = cluster.patch_hpa([*ops, *_record_ops(found, key, value), *gitops.hold_ops(found)])
+        hold = hold_ops(found, declared=cluster.declared_flux("hpa"))
+        answer = cluster.patch_hpa([*ops, *_record_ops(found, key, value), *hold])
         held = _hpa_pinned(answer) and _record(answer, key) == value
         code = HPA_PINNED if held else HPA_PIN_UNVERIFIED
         return PinResult(code, recorded, _bounds(found), _gitops("hpa", found, answer))
@@ -691,7 +694,7 @@ GITOPS_FAILED: Final = "gitops_release_failed"
 
 def release_gitops(cluster: ScopedCluster, pin: str, *, ours: bool, uncertain: bool = False) -> str:
     """Remove the Flux annotation from the object of ``pin`` (``deployment`` or ``hpa``) if it is
-    ``ours`` by the evidence; ``uncertain``: the pin may have been applied with no answer. See the
+    ``ours`` by the evidence; ``uncertain``: a pin whose answer was lost may have written it. See the
     module."""
     if not ours and not uncertain:
         return GITOPS_NOT_NEEDED
@@ -701,16 +704,16 @@ def release_gitops(cluster: ScopedCluster, pin: str, *, ours: bool, uncertain: b
 
     def once(sending: Callable[[], None]) -> str:
         found = read()
-        value = gitops.annotation(found)
+        value = annotation(found)
         if value is None:
             return GITOPS_ABSENT
-        if value != gitops.DISABLED:
+        if value != FLUX_DISABLED:
             return GITOPS_CHANGED
-        if not ours:
-            return GITOPS_PRIOR_UNKNOWN if gitops.flux_managed(found) else GITOPS_NOT_NEEDED
+        if not ours:  # whatever its labels say now: they are a hint to write it, not to rule it out
+            return GITOPS_PRIOR_UNKNOWN
         sending()
-        answer = patch(gitops.release_ops())
-        return GITOPS_RELEASED if gitops.annotation(answer) is None else GITOPS_UNVERIFIED
+        answer = patch(release_ops())
+        return GITOPS_RELEASED if annotation(answer) is None else GITOPS_UNVERIFIED
 
     return _undone(
         once,

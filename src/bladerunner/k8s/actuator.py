@@ -138,7 +138,7 @@ DECISION_RETENTION_S: Final = 600
 _DETAIL: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DETAIL_MAX: Final = 64
 MAX_NOTES: Final = (
-    16  # a suspend: eight of the pins, five of the isolation, its stop; a release: 11
+    24  # a suspend says the most: 10 of the pins with Flux, 5 of the isolation, 3 of its stop
 )
 _PARTIAL: Final = "partial_"  # a failure after a write: the cluster may be changed
 DEADLINE_EXCEEDED: Final = "deadline_exceeded"

@@ -62,6 +62,8 @@ GITOPS_CODES: Final = (
     "gitops_not_needed",  # none of ours
 )
 GITOPS_NOT_DONE: Final = frozenset(GITOPS_CODES[:3])
+# Nothing of ours to remove: said of each object, which the code of the step alone would hide.
+GITOPS_LEFT: Final = frozenset({"gitops_changed", "gitops_absent"})
 # Flux is not waited for: our client may stay the owner of a field it restored, and a later
 # removal of that field in Git then has no effect.
 GITOPS_FIELDS_OWNED: Final = "gitops_fields_may_stay_owned"

@@ -342,7 +342,7 @@ def _label(cluster: ScopedCluster, session_id: str) -> str:
 
 def _gitops(cluster: ScopedCluster, order: Order, note: Callable[[str], None]) -> str:
     """The Flux annotation of both objects of the scope: the code that weighs most, and which
-    object was not done."""
+    object was not done or had no annotation of ours left."""
     what, scope = order.release, order.scope
     assert what is not None and scope is not None  # nosec B101 - the order's shape
     found = [codes.GITOPS_CODES[-1]]
@@ -350,9 +350,9 @@ def _gitops(cluster: ScopedCluster, order: Order, note: Callable[[str], None]) -
         if owner is None:
             continue
         code = pin_verbs.release_gitops(
-            cluster, pin, ours=pin in what.gitops, uncertain=pin in what.uncertain
+            cluster, pin, ours=pin in what.gitops, uncertain=pin in what.gitops_uncertain
         )
-        if code in codes.GITOPS_NOT_DONE:
+        if code in codes.GITOPS_NOT_DONE or code in codes.GITOPS_LEFT:
             note(f"{pin}_{code}")
         found.append(code)
     if what.gitops:
