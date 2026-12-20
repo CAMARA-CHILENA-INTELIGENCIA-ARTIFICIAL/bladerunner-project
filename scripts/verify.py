@@ -1139,7 +1139,7 @@ def _arena_problem(archive: Path, sha_file: Path, scenario_id: str) -> str:
     if re.fullmatch(r"[0-9a-f]{64}", sha) is None:
         return "no sha256 of its manifest"
     scenario = load_scenarios(ROOT / "arena")[scenario_id]
-    profile = parse_profile(_json((ROOT / "policies" / "detectors.json").read_text("utf-8")))
+    profile = parse_profile(_json((ROOT / "arena" / "detectors.json").read_text("utf-8")))
     with tempfile.TemporaryDirectory() as tmp:
         try:
             session = unpack_evidence(archive, Path(tmp) / "evidence")
@@ -1370,8 +1370,6 @@ def _pytest_and_coverage() -> list[Result]:
 
 # --- integration: the kind-bladerunner cluster (C22, design D4 and D14) -----------------------
 
-INTEGRATION_CLUSTER = "bladerunner"
-INTEGRATION_CONTEXT = f"kind-{INTEGRATION_CLUSTER}"
 # The isolated kubeconfig the integration tests are given (tests/integration/conftest.py).
 INTEGRATION_KUBECONFIG_ENV = "BLADERUNNER_IT_KUBECONFIG"
 # The pinned copies deploy/kind/lib.sh keeps (excluded from git), one folder per OS.
@@ -1421,19 +1419,36 @@ def _kubeconfig_context(text: str) -> str:
     return ""
 
 
+def integration_cluster() -> str:
+    """The checkout's kind cluster, as its scripts take it (spikes/containment/guard.py):
+    bladerunner, or the one its .tools/kind-cluster names. ``RuntimeError`` for any other."""
+    path = ROOT / "spikes" / "containment" / "guard.py"
+    spec = importlib.util.spec_from_file_location("br_context_guard_gate", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("the context guard cannot be loaded")
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    return str(guard.kind_cluster(ROOT))
+
+
 def integration_kubeconfig(folder: Path) -> tuple[Path | None, str]:
-    """An isolated kubeconfig of kind-bladerunner in ``folder``, written by ``kind get
-    kubeconfig`` (never ``~/.kube/config``) and only if its context is kind-bladerunner and the
+    """An isolated kubeconfig of the checkout's cluster in ``folder``, written by ``kind get
+    kubeconfig`` (never ``~/.kube/config``) and only if its context is that cluster's and the
     API server answers ``/readyz``; else ``None`` and why (fail closed)."""
+    try:
+        cluster = integration_cluster()
+    except (RuntimeError, OSError) as exc:
+        return None, f"no cluster of this checkout: {exc}"
+    wanted = f"kind-{cluster}"
     kind, kubectl = _cluster_tool("kind"), _cluster_tool("kubectl")
     if not kind or not kubectl:
         return None, "kind and kubectl pinned by sha256 are required (--require-integration)"
-    proc = _run([kind, "get", "kubeconfig", "--name", INTEGRATION_CLUSTER], 60)
+    proc = _run([kind, "get", "kubeconfig", "--name", cluster], 60)
     if proc.returncode != 0 or not proc.stdout.strip():
-        return None, f"no {INTEGRATION_CONTEXT} cluster: {_last_line(proc)}"
+        return None, f"no {wanted} cluster: {_last_line(proc)}"
     context = _kubeconfig_context(proc.stdout)
-    if context != INTEGRATION_CONTEXT:
-        return None, f"refusing context {context!r}: only {INTEGRATION_CONTEXT} is allowed"
+    if context != wanted:
+        return None, f"refusing context {context!r}: only {wanted} is allowed"
     path = folder / "kubeconfig"
     path.write_text(proc.stdout, encoding="utf-8")
     path.chmod(0o600)
@@ -1441,7 +1456,7 @@ def integration_kubeconfig(folder: Path) -> tuple[Path | None, str]:
         [kubectl, "--kubeconfig", str(path), "--context", context, "get", "--raw", "/readyz"], 60
     )
     if ready.returncode != 0 or ready.stdout.strip() != "ok":
-        return None, f"{INTEGRATION_CONTEXT} does not answer: {_last_line(ready)}"
+        return None, f"{wanted} does not answer: {_last_line(ready)}"
     return path, ""
 
 

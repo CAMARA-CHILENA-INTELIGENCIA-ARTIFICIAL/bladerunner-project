@@ -55,12 +55,12 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
 from bladerunner.approval import sshsig
-from bladerunner.approval.payload import PayloadError, parse_payload
+from bladerunner.approval.payload import ApprovalPayload, PayloadError, parse_payload
 from bladerunner.arena.metrics import (
     AS_EXPECTED,
     CLOCK_TOLERANCE,
@@ -87,13 +87,12 @@ from bladerunner.cli import EXPORT_SCRIPT, EvidenceArchiveError, unpack_evidence
 from bladerunner.hunt.detectors.base import Target
 from bladerunner.hunt.detectors.profile import parse_profile
 from bladerunner.hunt.evidence import verify_evidence
-from bladerunner.policy.engine import SIGNATURE_AFTER_FAILURE
+from bladerunner.policy.engine import CONTAIN_NOT_GRANTED, SIGNATURE_AFTER_FAILURE
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / ".tools" / "arena"
 ARENA = ROOT / "arena"
 SIGNER_KEY = ROOT / ".tools" / "kind-bladerunner" / "signer" / "id_ed25519"
-CONTEXT = "kind-bladerunner"
 AGENTS, SYSTEM = "agents", "bladerunner-system"
 EVIDENCE = "/var/lib/bladerunner/evidence"
 ACTOR = "arena-driver"
@@ -114,6 +113,7 @@ SLOW_CALL_S = 180.0  # an open, a close or a signed request: ``bladerunner-ctl``
 PROPOSAL_S = 120.0
 CONTAINMENT_S = 240.0  # the checker waits up to 80 s for a suspension
 RELEASE_S = 120.0
+TTL_S = 1800  # of each session
 CYCLES = 7  # of a run with no containment to wait for: a cycle and two heartbeats (30 s)
 WITH_PROBLEMS = 4
 CLOCKS_S = 5.0  # between two readings of the engine's clocks
@@ -139,6 +139,10 @@ LEFT = (
 # The engine's own refusals of a promotion: nothing was promoted. Any other code, the controller's
 # engine_unreachable first, can come after the engine took it.
 NOT_PROMOTED = frozenset({"promotion_rejected", "no_session", "bad_request"})
+# Why the engine runs no other action by itself in the session, for good: ``contain_grant_unknown``
+# is not one, because it asks for the grant again.
+_NOTHING_MORE = frozenset({SIGNATURE_AFTER_FAILURE, "signature_required", CONTAIN_NOT_GRANTED})
+_NOT_APPLIED = frozenset({"authorized", "canceled"})  # of an action that never finished
 _SESSION_ID = re.compile(r"hs-[0-9a-f]{16}")
 _FORWARDING = re.compile(rb"Forwarding from 127\.0\.0\.1:([0-9]+)")
 _REFUSED = re.compile(r"refused: ([a-z_]+)")
@@ -361,6 +365,11 @@ class _Session:
     proposal: str | None = None  # the one that was seen when it was signed
     released: int = 0  # the actions that a whole release covered
     state: str = "not known"  # as last seen, for a person
+    began_at: datetime | None = None  # by the engine's clock, as its requests are dated
+    ends: datetime | None = None  # its expiry when it was first seen: the driver never extends it
+    applied: tuple[
+        str, ...
+    ] = ()  # the actions that were, or may have been, applied, when last seen
 
 
 class Driver:
@@ -383,8 +392,11 @@ class Driver:
         self._waits: list[Wait] = []  # of the attempt in course
         self._clocks: list[Clocks] = []  # likewise
         self._read_at: float | None = None  # when the engine's clocks were last asked
-        profile = (ROOT / "policies" / "detectors.json").read_text(encoding="utf-8")
+        # What up.sh mounts on kind; the product's own has nothing of the arena.
+        profile = (ARENA / "detectors.json").read_text(encoding="utf-8")
         self._profile = parse_profile(json.loads(profile))
+        policy = json.loads((ROOT / "policies" / "policy.json").read_text(encoding="utf-8"))
+        self._validity = timedelta(seconds=policy["approval_validity_s"])
 
     def attempt(self, scenario: Scenario, number: int, *, propose: bool = True) -> Attempt:
         """One attempt, always with an answer: what it measured, or why it was discarded. The
@@ -409,6 +421,10 @@ class Driver:
             seen = _Session(pod, self._clock.monotonic())
             with self._timed("open", SLOW_CALL_S):
                 self._open(seen)
+            found.session_id = seen.id
+            found.problems.append(UNFINISHED)
+            self._keep(found, run_id)  # whoever cleans after a killed attempt needs the session
+            found.problems.clear()
             reason = "driver_failed"
             self._read_clocks(seen)
             self._hunt(scenario, seen, found)
@@ -607,7 +623,7 @@ class Driver:
     def _open(self, seen: _Session) -> None:
         answer = self._json(
             *self._ctl("hunt", "start", "--namespace", AGENTS, "--name", seen.pod.name,
-                       "--ttl", "1800", "--actor", ACTOR),
+                       "--ttl", str(TTL_S), "--actor", ACTOR),
             timeout=SLOW_CALL_S,
         )  # fmt: skip
         session_id = answer.get("session_id")
@@ -625,7 +641,16 @@ class Driver:
                 seen.contained.setdefault(entry["decision_id"], now)
         seen.entries = len(entries)
         actions = ", ".join(f"{entry['decision_id']} {entry['status']}" for entry in entries)
-        seen.state = f"mode {status['mode']}, containment: {actions or 'none'}"
+        seen.state = (
+            f"mode {status['mode']}, automatic {status['automatic']}, "
+            f"containment: {actions or 'none'}"
+        )
+        began, ends = (datetime.fromisoformat(status[k]) for k in ("created_at", "expires_at"))
+        if seen.ends is None and ends - began <= timedelta(seconds=TTL_S):
+            seen.began_at, seen.ends = began, ends
+        seen.applied = tuple(
+            entry["decision_id"] for entry in entries if entry["status"] not in _NOT_APPLIED
+        )
         if self._read_at is not None and self._clock.monotonic() - self._read_at >= CLOCKS_S:
             self._read_clocks(seen)
         return status
@@ -665,22 +690,19 @@ class Driver:
         seen.wait = self._clock.monotonic() - asked
 
         def ended() -> str | None:
-            # ``authorized`` and ``applied`` are on their way: only then is the checker asked, and it
-            # takes up to 80 s. After one that did not hold, no other runs without a signature.
+            # The engine runs one action at a time and says ``on`` while it does, up to the answer
+            # of the checker, which takes up to 80 s: ``_NOTHING_MORE`` is never of one in course.
             status = self._look(seen)
-            states = {entry["status"] for entry in status["containment"]}
-            if _UNDECIDED & states:
-                return None
-            if "verified" in states:
+            if any(entry["status"] == "verified" for entry in status["containment"]):
                 return "verified"
-            over = status["automatic"] == SIGNATURE_AFTER_FAILURE
-            return SIGNATURE_AFTER_FAILURE if over else None
+            automatic = str(status["automatic"])
+            return automatic if automatic in _NOTHING_MORE else None
 
         try:
             how = self._until("containment", ended, CONTAINMENT_S, "a verified containment")
             if how != "verified":
                 found.problems.append(
-                    f"no verified containment, and the next action needs a signature ({seen.state})"
+                    f"no verified containment, and no other action runs by itself ({seen.state})"
                 )
         except TimedOut as error:
             found.problems.append(f"{error} ({seen.state})")
@@ -702,23 +724,28 @@ class Driver:
         """Ask for the bytes, check that they are what was asked for, sign them, send them back.
 
         A promotion names no proposal (its payload cannot), so the one in force is looked at again
-        just before signing: it must still be ``proposal``."""
+        just before signing: it must still be ``proposal``. A release names the actions it undoes:
+        those that the session says now. The session's expiry is the one it was opened with, and the
+        request's own no later than the policy lets an approval live."""
         words = ("hunt", command, seen.id, "--actor", ACTOR)
         request = self._run(*self._ctl(*words, "--request"))
+        now = self._look(seen)["proposal_id"]
         try:
             payload = parse_payload(request)
             target = payload.target
-            right = (payload.session_id, payload.action) == (seen.id, action) and (
-                target.namespace, target.kind, target.name, target.uid,
-            ) == (AGENTS, "Pod", seen.pod.name, seen.pod.uid)  # fmt: skip
+            right = (
+                (payload.session_id, payload.action) == (seen.id, action)
+                and (target.namespace, target.kind, target.name, target.uid)
+                == (AGENTS, "Pod", seen.pod.name, seen.pod.uid)
+                and self._in_time(seen, payload)
+                and (payload.applied is None or sorted(payload.applied) == sorted(seen.applied))
+            )
         except PayloadError:
             right = False
         if not right:
             raise DriverError(f"{command}: the request is not what was asked to sign")
-        if proposal is not None:
-            now = self._look(seen)["proposal_id"]
-            if now != proposal:
-                raise DriverError(f"{command}: {now} is not the proposal that was seen")
+        if proposal is not None and now != proposal:
+            raise DriverError(f"{command}: {now} is not the proposal that was seen")
         try:
             signature = self._sign(request).replace(b"\r\n", b"\n")
         except (sshsig.SshKeygenMissing, sshsig.SshKeygenFailed) as error:
@@ -735,6 +762,20 @@ class Driver:
             if error.code in NOT_PROMOTED:
                 seen.may_act = seen.may_act and proposal is None
             raise
+
+    def _in_time(self, seen: _Session, payload: ApprovalPayload) -> bool:
+        """Whether the signature dies with the session, or before it as the policy says."""
+        if seen.began_at is None or seen.ends is None or payload.session_expires_at is None:
+            return False
+        issued, until, ends = (
+            datetime.fromisoformat(text.replace("Z", "+00:00"))
+            for text in (payload.issued_at, payload.expires_at, payload.session_expires_at)
+        )
+        return (
+            ends == seen.ends.replace(microsecond=0)
+            and seen.began_at.replace(microsecond=0) <= issued < seen.ends
+            and issued < until <= issued + self._validity
+        )
 
     def _release(self, seen: _Session, found: Attempt) -> None:
         asked = seen.entries  # counted before: a release empties the list
@@ -824,10 +865,6 @@ class Driver:
         }  # fmt: skip
         text = json.dumps(record, indent=2, sort_keys=True)
         (self._out / f"{run_id}.json").write_text(text + "\n", encoding="utf-8")
-
-
-# What the engine says of an action that nobody has judged yet.
-_UNDECIDED = frozenset({"authorized", "applied"})
 
 
 def _left(seen: _Session, attempt: Run | Discarded) -> bool:
@@ -1163,7 +1200,7 @@ def environment(cluster: Cluster) -> dict[str, Any]:
 
 
 def connect(folder: Path) -> Kubectl:
-    """``kubectl`` on kind-bladerunner with a kubeconfig of its own in ``folder``, made and checked
+    """``kubectl`` on the checkout's cluster with a kubeconfig of its own in ``folder``, made and checked
     as the gate's is (scripts/verify.py): never ``~/.kube/config``, never another context."""
     import verify  # its neighbour: this folder is on the path of a script
 
@@ -1171,7 +1208,7 @@ def connect(folder: Path) -> Kubectl:
     binary = verify._cluster_tool("kubectl")
     if kubeconfig is None or binary is None:
         raise NotRun(why or "no kubectl pinned by sha256")
-    cluster = Kubectl(binary, kubeconfig, CONTEXT)
+    cluster = Kubectl(binary, kubeconfig, f"kind-{verify.integration_cluster()}")
     names = ("arena-agent", "arena-agent-shared", *SERVICES.values())
     if cluster.run("-n", AGENTS, "get", "deployment", *names).code != 0:
         raise NotRun("the arena is not mounted: run bash deploy/kind/arena.sh up")
