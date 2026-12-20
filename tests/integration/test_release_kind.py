@@ -492,6 +492,8 @@ def _local_desk(
     tmp_path: Path,
     approval_keys: dict[str, Path],
     client: KubeClient,
+    *,
+    checked: bool = False,
 ) -> Iterator[Desk]:
     """A desk whose orders go to an actuator that runs here: the product's, with ``client``, which
     has the deployed actuator's ServiceAccount, and so its rights and its admission, and with
@@ -509,7 +511,7 @@ def _local_desk(
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_address[1]}"
     try:
-        yield from _desk(cluster, (urls[0], url), tmp_path, approval_keys)
+        yield from _desk(cluster, (urls[0], url), tmp_path, approval_keys, checked=checked)
     finally:
         server.shutdown()
         server.server_close()

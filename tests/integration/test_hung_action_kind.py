@@ -78,14 +78,13 @@ def slow_desk(
 ) -> Iterator[tuple[Desk, _Slow]]:
     config = cluster.client("bladerunner-actuator", SYSTEM)._config
     client = _Slow(dataclasses.replace(config, timeout_s=ACTUATOR_CLIENT_TIMEOUT_S))
-    with _local_desk(cluster, urls, tmp_path, approval_keys, client) as desk:
+    # With the engine's own checker: the double says that any isolation held, also one not made.
+    with _local_desk(cluster, urls, tmp_path, approval_keys, client, checked=True) as desk:
         yield desk, client
 
 
-def _swept(desk: Desk, session_id: str) -> bool:
-    """The engine's own sweep, which its process runs every ``SWEEP_PERIOD_S`` and the desk does
-    not, closes what expired: it must not wait for the action either."""
-    desk.hunt.sessions.sweep()
+def _closed(desk: Desk, session_id: str) -> bool:
+    """The sweep closed it and wrote what was left in place. Nobody asks the session here."""
     return bool(_events(desk, session_id, "containment_active"))
 
 
@@ -103,12 +102,9 @@ def test_a_hung_action_ends_by_its_deadline_and_the_session_by_its_ttl(
     assert {"deployment_pinned", "deployment_prior_unpaused"} <= set(result.notes), result.notes
     assert SUSPEND_DEADLINE_S - SLOW_S < took < SUSPEND_WAIT_S, took
     calls = client.calls
-    engine = desk.hunt.sessions.engine(session_id)
-    assert engine is not None
-    engine.continue_hunt(desk.hunt.decision)  # it isolated: the session is not closed by it
-    assert session.state is State.OBSERVING
+    assert session.state is State.PROPOSAL  # the isolation was not made: it did not hold
     session._expires_at = datetime.now(timezone.utc)
-    until(lambda: _swept(desk, session_id), 10, "the close")
+    until(lambda: _closed(desk, session_id), 10, "the close")
     assert session.state is State.CLOSED
     (active,) = _events(desk, session_id, "containment_active")
     assert [rung["decision_id"] for rung in active["rungs"]] == ["dc-1"], active
@@ -139,7 +135,7 @@ def test_a_session_whose_ttl_expires_under_a_hung_action_closes_when_it_is_cut(
     desk.hunt.sessions.sweep()
     swept = time.monotonic() - expired
     assert swept < SLOW_S and thread.is_alive()  # it did not wait for the action
-    until(lambda: _swept(desk, session_id), SUSPEND_DEADLINE_S, "the close")
+    until(lambda: _closed(desk, session_id), SUSPEND_DEADLINE_S, "the close")
     closed = time.monotonic() - expired
     thread.join(SUSPEND_DEADLINE_S)
     print(f"K16: swept in {swept:.2f} s, closed {closed:.1f} s after the TTL, {errors}")
