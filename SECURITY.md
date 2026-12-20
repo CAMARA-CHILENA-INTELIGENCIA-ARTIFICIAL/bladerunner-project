@@ -939,7 +939,8 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
     was lost, or in doubt, stays so in `containment_active`. If it was neither, its entry then goes
     with what the looks say of the second;
   - the granter reads for four sessions at once, so that readings never take the handlers of a
-    contain or a revoke. With more contained at a time, a look waits its turn 13 s at most; only
+    contain or a revoke. With more contained at a time (one per
+    namespace, so never with one huntable namespace), a look waits its turn 13 s at most; only
     past that is it a doubt (`readings_busy`).
 - **Nobody execs in a container of ours** (`bladerunner-reserved-exec`). An exec in the sensor's
   container runs as the sensor's uid: it stopped the sensor, wrote heartbeats in its place and had

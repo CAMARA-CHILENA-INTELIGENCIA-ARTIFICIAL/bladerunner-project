@@ -142,6 +142,11 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
 - `earlier_policy_present` means that a network policy evaluated before the isolation may let
   traffic through. Read `earlier_policies`; with that policy gone, the next look verifies the
   isolation again.
+- M1 hunts **one session per namespace at a time**. A `hunt start` in a namespace that already has
+  one, also on another pod, is refused with `attach_invalid`: nothing is attached, the new session
+  is aborted on the record and the open one goes on. Close or abort that one first. The same refusal
+  can follow an engine that restarted with a session open, until the granter's reaper deletes
+  what is left of it.
 - Nothing checks while a session lives that `bladerunner-reserved-exec`, which keeps everybody out
   of the sensor's container, is still in place. Before a hunt, and after any change to the admission
   policies or to the huntable namespaces, run:
