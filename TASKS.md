@@ -45,7 +45,8 @@
   - [x] Every action has a maximum time: one that hangs cannot keep a session
         open (K16, `tests/integration/test_hung_action_kind.py`), also when nobody answers
         (`test_an_action_state_is_aborted_at_its_deadline`, `tests/test_hunt_session.py`).
-  - [ ] In `observe`, both remain proposals.
+  - [ ] In `observe`, both remain proposals: `tests/test_observe_proposes_only.py`. On the cluster,
+        `tests/integration/test_observe_kind.py` (K15), not run yet.
   - [ ] Integration test on kind or k3d with Calico.
   - [ ] An ADR decides, before rung 2 is deployed, how isolation follows a contained pod that
         is replaced: a pod that gets itself evicted (for example by writing past its `emptyDir`

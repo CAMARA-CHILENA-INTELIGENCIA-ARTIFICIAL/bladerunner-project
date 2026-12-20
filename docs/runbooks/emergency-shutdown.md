@@ -24,7 +24,10 @@ What it does, in order:
    that never terminates (a lost node) does not keep them. Before each pass deletes it prints,
    read only, what each contain Role names (its annotations: the target pod and its uid, the
    ReplicaSet, the Deployment, the HPA and the isolation policy): once the controller is gone,
-   with its evidence, the contain Role is the last place that names them.
+   with its evidence, the contain Role is the last place that names them. A compromised process
+   that still runs may ask for contain again meanwhile, on other objects: that Role is read and
+   deleted too, and named at the end. One that comes and goes between two passes is not seen, so
+   look also at everything that step 5 lists.
 4. Waits at most 90 seconds for the three pods to be gone, reports any pod still there (still
    `Terminating`), and deletes the session bindings again, in case a process that was still
    running put one back.
@@ -38,7 +41,7 @@ What it does, in order:
    network policies; for `bladerunner-cchia`, which no pod runs as and which holds nothing without
    a session: also `list pods` and `list roles`), and
    lists the containment left in place, read only, each item with the command that undoes it:
-   what the contain Roles named (printed again from step 3), the isolation policies, the pods
+   what every contain Role it deleted named (printed again), the isolation policies, the pods
    with the quarantine label, the paused Deployments and the pinned HPAs. It reports the result.
 
 What it does **not** do:
@@ -353,7 +356,7 @@ fi
 
 The shutdown removes rights, never containment. What a promoted session applied to the agent's
 objects stays until a person removes it, one object at a time, after deciding that the agent may
-run again. Step 3 prints what each contain Role named before deleting it, and step 5 prints it
+run again. Each pass of step 3, and of step 4 after the wait, prints what each contain Role named before deleting it, and step 5 prints it
 again with the containment it finds, each item with the command that undoes it. `NS` is the
 agent's namespace, `SESSION` the session id, and `POD`, `DEPLOY` and `HPA` the objects the
 session's contain grant named (as step 3 printed them, and as its `contain_grant` evidence event

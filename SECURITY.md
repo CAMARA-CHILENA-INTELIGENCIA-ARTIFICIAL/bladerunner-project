@@ -263,7 +263,9 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   from then on. An ok to a contain order that names no scope is never read as granted
   (`scope_missing`). Revoke, the reaper and
   the emergency shutdown runbook delete the contain Role and binding, never the containment; the
-  runbook prints what each contain Role named before deleting it.
+  runbook prints what each contain Role named before deleting it, also one that a compromised process
+  asked for again while the runbook ran. A Role that came and went between two of its passes is not
+  seen: what it left shows only in the list of the containment in place.
 - The form of the isolation is decided by the granter, which takes no data from the suspect
   (ADR-016 items 1 to 3). The wide form, which also covers every pod with the target's pod
   template hash so that a replacement is born isolated, needs a Deployment of one replica with no
