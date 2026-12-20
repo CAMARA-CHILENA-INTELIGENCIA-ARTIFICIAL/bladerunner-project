@@ -184,7 +184,7 @@ def test_hunt_abort_closes_the_session_and_its_ingest(deployment: Deployment) ->
 def test_hunt_close_closes_an_idle_session(deployment: Deployment) -> None:
     session_id = deployment.json(*START)["session_id"]
     closed = deployment.json("hunt", "close", session_id, "--actor", "alice")
-    assert closed == {"state": "closed", "closed_by": "close"}
+    assert closed == {"state": "closed", "closed_by": "close", "containment": []}
     assert deployment.ingest.sessions() == []
 
 

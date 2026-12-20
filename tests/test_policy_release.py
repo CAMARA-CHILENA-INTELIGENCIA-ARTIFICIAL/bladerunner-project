@@ -208,6 +208,7 @@ def test_the_order_carries_what_the_evidence_says_was_there_before() -> None:
         "signal": True,
         "deployment": "deployment_prior_unpaused",
         "hpa": "hpa_prior_up_max_down_min",
+        "uncertain": [],
     }
     assert order["exp"] - order["issued_at"] == capability.SUSPEND_ORDER_TTL_S
     (written,) = held.written("containment_released")
@@ -561,7 +562,8 @@ def test_a_retry_after_a_partial_release_names_the_same_form() -> None:
         def contain_scope(self, session_id: str) -> dict[str, object] | None:
             found = super().contain_scope(session_id)
             assert found is not None
-            return found | {"replicaset": {"name": "suspect-7c9d8f6b5d", "uid": UID}}
+            names = {"replicaset": "suspect-7c9d8f6b5d", "deployment": "suspect"}
+            return found | {kind: {"name": name, "uid": UID} for kind, name in names.items()}
 
     held.engine._grant_sender = Owned()  # type: ignore[assignment]
     held.engine._fixed = IsolationChoice(WIDE, "7c9d8f6b5d", None)
@@ -612,7 +614,8 @@ def test_after_an_unanswered_release_what_may_be_in_place_is_still_looked_at() -
     held.checker.now = ContainmentCheck(Answer("unverified", "api_unreachable"))
     held.engine.recheck()
     assert held.written("release_rechecked")[-1]["in_place"] is None
-    held.checker.now = ContainmentCheck(IN_PLACE, None, READING)
+    pinned = dataclasses.replace(READING, deployment_pin="pinned", hpa_pin="pinned")
+    held.checker.now = ContainmentCheck(IN_PLACE, None, pinned)
     held.engine.recheck()
     everything = ["deployment", "hpa", "label", "policy"]
     assert held.written("release_rechecked")[-1]["in_place"] == everything

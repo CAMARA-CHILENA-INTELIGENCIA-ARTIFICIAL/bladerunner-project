@@ -21,7 +21,12 @@ Then, for ``FOLLOW_S`` at most, ``recheck`` also looks at what was released and 
 ``release_rechecked`` when what it says changes, ``MAX_FOLLOWS`` times at most: whether the sensor saw
 the pod run again (``seen``; ``not_seen`` for a whole scan that still finds it stopped; otherwise
 ``unverified``, which is never read as resumed), whether a stopper came late and stopped it again,
-and what is in place again."""
+and what is in place again.
+
+A release whose answer is not whole has no such end while the session lives: any of the four parts
+may still be in place, so ``in_place`` names those that are, None until something was read, and a
+part that goes later is seen there. None of them is said to be lost: the release may have undone
+it."""
 
 from __future__ import annotations
 
@@ -67,6 +72,7 @@ logger = logging.getLogger(__name__)
 
 NO_RELEASER: Final = "no_releaser"
 ORDER_UNSIGNABLE: Final = "order_unsignable"
+NOT_STARTED: Final = "release_not_started"
 FOLLOW_S: Final = 600.0
 MAX_FOLLOWS: Final = 10
 # The only failed answer whose notes are the whole of what was done.
@@ -108,6 +114,7 @@ class After:
     ended_mono: float
     released: frozenset[str]  # of ``policy``, ``label``, ``deployment`` and ``hpa``
     resumes: bool  # there was something to resume
+    known: bool = True  # False: ``released`` is what may be in place, for nobody knows
     last: dict[str, object] = field(default_factory=dict)
     written: int = 0
 
@@ -197,6 +204,18 @@ class _ReleaseTurn:
             if self._grant_sender is not None:
                 self._grant_sender.end_action(binding.session_id, until=until)
 
+    def abandon_release(self, plan: ReleasePlan) -> ReleaseResult:
+        """End a release that nothing carried (its thread did not start) as not done: its
+        signature is spent, and another may be signed."""
+        session, binding = self._bound()
+        try:
+            return self._settle_release(session, binding, plan, None, False, NOT_STARTED, ())
+        finally:
+            with self._lock:
+                self._acting -= 1
+            if self._grant_sender is not None:
+                self._grant_sender.end_action(binding.session_id)
+
     def _release_order(
         self, binding: EngineBinding, plan: ReleasePlan, choice: IsolationChoice | None
     ) -> tuple[bytes, int] | None:
@@ -207,7 +226,7 @@ class _ReleaseTurn:
                 RELEASE_ACTION,
                 plan.target,
                 choice,
-                OrderRelease(plan.signal, plan.deployment, plan.hpa),
+                OrderRelease(plan.signal, plan.deployment, plan.hpa, plan.uncertain),
             )
         except (ValueError, PermissionError) as exc:
             logger.error("%s: no order for the release: %s", plan.release_id, type(exc).__name__)
@@ -265,9 +284,11 @@ class _ReleaseTurn:
             )
         except (TransitionRejected, EvidenceError) as exc:  # closed meanwhile
             logger.error(
-                "%s: the end of the release could not be recorded: %s",
+                "%s: the end of the release could not be recorded: %s; it answered %s %s",
                 plan.release_id,
                 type(exc).__name__,
+                detail,
+                [step["code"] for step in read.steps],
             )
             return ReleaseResult(plan.release_id, False, detail, recorded=False)
         self._disarm(read, known=known, complete=complete)
@@ -280,8 +301,11 @@ class _ReleaseTurn:
             OrderIsolation(NARROW) if choice is None else choice.order(),
             self._clock.now().timestamp(),
             self._clock.monotonic(),
-            frozenset(released[code] for code in codes if code in released),
+            frozenset(released[code] for code in codes if code in released)
+            if known
+            else frozenset(released.values()),
             RESUME_NOT_APPLICABLE not in codes,
+            known,
         )
         return ReleaseResult(plan.release_id, complete, detail)
 
@@ -329,12 +353,14 @@ class _ReleaseTurn:
             logger.error("%s: the checker failed: %s", after.release_id, type(exc).__name__)
             reading = None
         says = _says(after, reading, question)
-        over = self._clock.monotonic() - after.ended_mono >= FOLLOW_S
+        over = self._clock.monotonic() - after.ended_mono >= FOLLOW_S and after.known
         with self._lock:
             if self._after is not after or self._acting:
                 return  # another release, or an action, came meanwhile
-        news = says != (after.last or _NO_NEWS)
-        if (news and reading is not None) or (over and not after.written):
+        news = says != (after.last or (_NO_NEWS if after.known else {}))
+        if (news and (reading is not None or not (after.known or after.last))) or (
+            over and not after.written
+        ):
             session.engine_release_checked(
                 binding, after.release_id, actor=engine.ENGINE_ACTOR, says=says
             )

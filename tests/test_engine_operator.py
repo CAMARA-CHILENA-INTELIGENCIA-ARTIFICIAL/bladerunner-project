@@ -14,7 +14,7 @@ import pytest
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine.operator import CLOSE_DETAIL
 from bladerunner.hunt.lifecycle import State
-from tests.operator_rig import FakeContainmentChecker, OperatorRig, actions_accepted
+from tests.operator_rig import CONTAINED, FakeContainmentChecker, OperatorRig, actions_accepted
 
 
 @pytest.fixture
@@ -149,6 +149,7 @@ def test_close_before_observing_is_still_an_abort(rig: OperatorRig) -> None:
     assert rig.call("session.close", session_id=session_id, actor="alice") == {
         "state": "closed",
         "closed_by": "close",
+        "containment": [],
     }
     (closed,) = [t for t in rig.events(session_id, "transition") if t["event"] == "abort"]
     assert (closed["from"], closed["actor"], closed["detail"]) == (
@@ -171,6 +172,7 @@ def test_close_of_an_observing_session_is_a_close_not_an_abort(rig: OperatorRig)
     assert rig.call("session.close", session_id=session_id, actor="alice") == {
         "state": "closed",
         "closed_by": "close",
+        "containment": [],
     }
     assert rig.sessions.session(session_id) is None
     transitions = rig.events(session_id, "transition")
@@ -237,6 +239,7 @@ def test_close_concludes_a_containment_that_held(
         assert rig.call("session.close", session_id=session_id, actor="alice") == {
             "state": "closed",
             "closed_by": "conclude",
+            "containment": [CONTAINED],
         }
         held = [t for t in rig.events(session_id, "transition") if t["event"] == "containment_held"]
         assert len(held) == 1
@@ -927,6 +930,7 @@ def test_a_close_that_loses_the_race_with_a_proposal_falls_back_to_the_abort(
     assert rig.call("session.close", session_id=session_id, actor="alice") == {
         "state": "closed",
         "closed_by": "close",
+        "containment": [],
     }
     last = rig.events(session_id, "transition")[-1]
     assert (last["event"], last["actor"]) == ("abort", "alice")
@@ -1030,7 +1034,7 @@ def test_a_second_close_while_the_first_waits_is_busy_and_never_cancels_its_pass
         gate.set()
         closing.join(10)
         observer.join(5)
-        assert first == [{"state": "closed", "closed_by": "close"}]
+        assert first == [{"state": "closed", "closed_by": "close", "containment": []}]
         assert assessor.phases == ["before", "after"]
         assert assessor.limits[-1]["cancel"].is_set() is False
     finally:

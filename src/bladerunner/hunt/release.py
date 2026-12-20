@@ -15,7 +15,12 @@ verifier runs outside it, and the release is taken under the lock again only if 
 * **What has to be undone** comes from what the session itself recorded (``action_finished``), never
   from the cluster: whether a stopper may have signalled, and for each pin the prior value of the
   first one that recorded it since it was last released. A pin found in place (``*_pin_present``)
-  never gives a prior value. A pin whose prior value nobody recorded has none: the plan says so.
+  never gives a prior value. A pin whose prior value nobody recorded has none, and the plan says
+  which of them may be there all the same (``uncertain``): a suspension whose answer was lost, or
+  does not say what that pin did. While one is, an object found already held is no prior value: it
+  may be our own pin.
+* **A close that cuts a release** (an abort, the TTL) writes ``release_partial`` with ``known:
+  false`` before ``containment_active``: any of it may be undone, so nothing is listed as verified.
 * ``engine_released`` writes how it ended. ``containment_released`` only if every one of
   ``RELEASE_STEPS`` was done: the verified rung is 0 again and nothing is left in
   ``containment_active``. Anything else is ``release_partial`` with the steps done, and one with no
@@ -78,6 +83,11 @@ RELEASE_PARTIAL: Final = "release_partial"
 
 _PINS: Final = ("deployment", "hpa")
 _PRIOR: Final = re.compile(r"(deployment|hpa)_prior_[a-z_]{1,48}")
+_SCALE: Final = re.compile(r"(deployment)_replicas_\d+|(hpa)_bounds_\d+_\d+")
+_HELD_BEFORE: Final = frozenset({"deployment_prior_paused", "hpa_prior_up_disabled_down_disabled"})
+# What a pin answers when it certainly is not in place: any other answer with no prior value may be.
+_NOT_PINNED: Final = ("pin_not_applicable", "pin_reverted", "pin_refused")
+_CHANGED: Final = {"deployment": "deployment_replicas_changed", "hpa": "hpa_bounds_changed"}
 
 
 class ReleaseRejected(Exception):
@@ -94,6 +104,7 @@ class ReleasePlan:
     signal: bool  # a stopper may have signalled and no resume was seen done since
     deployment: str | None  # the note of the prior value, None when none is known
     hpa: str | None
+    uncertain: tuple[str, ...] = ()  # pins that may be in place though no answer says so
 
 
 class _Release:
@@ -105,6 +116,8 @@ class _Release:
     _touched: frozenset[str] = frozenset()  # the decisions that were, or may have been, applied
     _signal: bool = False
     _priors: Mapping[str, str] = {}
+    _uncertain: frozenset[str] = frozenset()
+    _scales: Mapping[str, str] = {}  # the replicas and the bounds the first pins found
     _contained: TargetRef | None = None  # what the first action of the containment was applied to
 
     if TYPE_CHECKING:  # what the session defines
@@ -293,8 +306,16 @@ class _Release:
             prior = _PRIOR.fullmatch(note)
             if prior is None or f"{prior.group(1)}_pin_present" in notes:
                 continue  # a pin that was there already never says what was before it
+            if note in _HELD_BEFORE and prior.group(1) in self._uncertain:
+                continue  # held by our own pin, for all we know
             found.setdefault(prior.group(1), note)
         self._priors = found
+        self._scales = {**_scales(notes), **self._scales}
+        if signal is not None:  # a suspension, the only action that pins
+            for pin in _PINS:
+                if not any(f"{pin}_{code}" in notes for code in _NOT_PINNED):
+                    self._uncertain |= {pin}
+        self._uncertain -= set(found)
 
     def _start_release(
         self, binding: object, actor: str
@@ -344,6 +365,7 @@ class _Release:
             self._signal,
             self._priors.get("deployment"),
             self._priors.get("hpa"),
+            tuple(pin for pin in _PINS if pin in self._uncertain),
         )
         head = json.loads(approval.payload)["evidence"]  # canonical and checked by the verifier
         started = {
@@ -356,6 +378,8 @@ class _Release:
             "target_uid": contained.uid,
             "signal": plan.signal,
             "priors": {pin: self._priors.get(pin) for pin in _PINS},
+            "uncertain": list(plan.uncertain),
+            "scales": dict(self._scales),
         }
         self._advance(Event.RELEASE, actor, release_id, extra={"release_id": release_id})
         self._decisions += 1
@@ -385,6 +409,10 @@ class _Release:
         if release_id != self._releasing:
             self._refuse("no release of this session with that id runs", actor, "released")
         known = ended["known"] is True
+        # Somebody else's change of the scale is left as it is, and said.
+        now = _scales(cast("list[str]", ended["notes"]))
+        changed = [_CHANGED[p] for p in _PINS if now.get(p, "") != self._scales.get(p, now.get(p))]
+        ended["notes"] = [*cast("list[str]", ended["notes"]), *(changed if known else ())]
         finished = [str(step["step"]) for step in tried if step["done"] is True]
         complete = known and finished == list(RELEASE_STEPS)
         kind = "containment_released" if complete else "release_partial"
@@ -402,6 +430,8 @@ class _Release:
             self._signal = False
         if known:
             self._priors = {p: note for p, note in self._priors.items() if p not in finished}
+            self._scales = {p: note for p, note in self._scales.items() if p not in finished}
+            self._uncertain -= set(finished)
         if complete:
             untouched = [e for e in self._containment if e["decision_id"] not in self._touched]
             self._containment, self._touched = untouched, frozenset()
@@ -413,6 +443,17 @@ class _Release:
         if complete or not known or lifted & {"isolation", "suspension"}:
             self._highest_verified = 0
         return complete
+
+    def _listed(self) -> list[dict[str, object]]:
+        """The lines of ``containment_active`` of a session that closes now. See the module."""
+        if self._releasing is not None:
+            release = {"release_id": self._releasing, "detail": SESSION_CLOSED}
+            ended = {"actor": "session", "known": False, "steps": [], "notes": [], **release}
+            self._write(_session._SESSION, "release_partial", ended)
+            self._releasing = None
+            self._release = {**release, "state": UNKNOWN, "steps": [], "notes": []}
+            self._partly(UNKNOWN, frozenset(engine_gate.LOST_PARTS))
+        return [dict(entry) for entry in self._containment]
 
     def _partly(self, state: str, lifted: frozenset[str]) -> None:
         for entry in self._in_place():
@@ -446,6 +487,11 @@ class _Release:
             self._record_rejection("release_rejected", reason, actor, detail)
             self._charge_rejection(None)
         raise ReleaseRejected(reason)
+
+
+def _scales(notes: Sequence[str]) -> dict[str, str]:
+    found = {note: _SCALE.fullmatch(note) for note in notes}
+    return {str(m.group(1) or m.group(2)): note for note, m in found.items() if m is not None}
 
 
 def _checked_steps(steps: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:

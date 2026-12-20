@@ -15,7 +15,7 @@ import pytest
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.hunt.lifecycle import State
 from bladerunner.policy.engine import DecisionRefused
-from tests.operator_rig import FakeContainmentChecker, OperatorRig
+from tests.operator_rig import CONTAINED, FakeContainmentChecker, OperatorRig
 
 WHOLE = (
     "resume_not_needed",
@@ -112,6 +112,7 @@ def test_a_containment_that_held_leaves_the_session_hunting(make: Make) -> None:
     assert rig.call("session.close", session_id=session_id, actor="alice") == {
         "state": "closed",
         "closed_by": "close",
+        "containment": [CONTAINED],
     }
 
 
@@ -128,7 +129,7 @@ def test_a_session_that_cannot_go_on_keeps_its_containment_to_conclude(
     session_id = contained(rig)
     assert rig.sessions.session(session_id).state is State.VERIFYING  # type: ignore[union-attr]
     closed = rig.call("session.close", session_id=session_id, actor="alice")
-    assert closed == {"state": "closed", "closed_by": "conclude"}
+    assert closed == {"state": "closed", "closed_by": "conclude", "containment": [CONTAINED]}
 
 
 def test_the_bytes_to_sign_name_the_pod_and_what_was_applied(make: Make) -> None:

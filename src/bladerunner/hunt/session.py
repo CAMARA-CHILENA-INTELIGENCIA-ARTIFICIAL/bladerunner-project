@@ -1610,7 +1610,7 @@ class HuntSession(_EngineGate, _ApprovalGate, _SensorRecords, _Promotion, _Relea
             if self._containment:
                 # Nothing reverts a containment: what was authorized stays listed with how far
                 # it got, whichever way the session closes.
-                rungs = [dict(entry) for entry in self._containment]
+                rungs = self._listed()
                 self._write(_SESSION, "containment_active", {"rungs": rungs})
             self._close_passes(event)
         others = [other for other in self._closing if other is not request]
