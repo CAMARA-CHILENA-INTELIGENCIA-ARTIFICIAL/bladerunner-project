@@ -129,7 +129,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `deploy/kind/up.sh`, turns it on, with the risk stated in `SECURITY.md`. Off, its container does
   not run, its account gets nothing and each session records `cchia_off`. Every order carries
   `issued_at`, and the granter and the actuator refuse one issued before they started; their
-  receivers give a new connection the handler of the one that has been sending for longest.
+  receivers give a new connection the handler of the one that has been sending for longest. The
+  kind tests that need CCHIA on are groups of their own (`pytest -m cchia_on`, `-m
+  cchia_turn_off`, `docs/testing.md`): the gate never counts them, and with CCHIA off they fail.
 - `policies/detectors.json` and its schema (TASK-026, ADR-012 amendment): the pattern the
   deterministic detectors compare evidence with (honeytokens by file path and canary endpoint,
   credential paths, expected behavior per workload, destructive commands, the exact paths of

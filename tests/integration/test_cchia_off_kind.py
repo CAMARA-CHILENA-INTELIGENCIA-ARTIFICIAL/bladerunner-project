@@ -4,63 +4,65 @@
 
 from __future__ import annotations
 
-import json
+from pathlib import Path
 
 import pytest
 
-from bladerunner.k8s.session_rbac import binding_name, role_name
-from tests.integration.cluster import AGENTS, SYSTEM, Cluster, cchia_is_on
+from bladerunner.cchia import runner
+from bladerunner.hunt.lifecycle import Event
+from tests.integration import cchia_rig as rig
+from tests.integration import test_cchia_kind as workstation
+from tests.integration.cluster import AGENTS, SYSTEM, Cluster
 from tests.integration.conftest import Pods
-from tests.integration.test_cli_hunt_kind import _bound, _until, ctl
+from tests.integration.test_cchia_kind import private  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.integration
 
-_EVENTS = """
-import json, sys
-from pathlib import Path
-from bladerunner.hunt.evidence import timeline
-events = timeline(Path(sys.argv[1]) / sys.argv[2], source="session")
-print(json.dumps([[e["type"], e["payload"]] for e in events if e["type"].startswith("cchia")]))
-"""
+
+@pytest.fixture(autouse=True)
+def cchia_off(cluster: Cluster) -> None:
+    rig.require_cchia_off(cluster)
+
+
+def test_the_default_deployment_holds_nothing_of_cchia(cluster: Cluster) -> None:
+    rig.assert_nothing_of_cchia_is_left(cluster)
+    account = f"system:serviceaccount:{SYSTEM}:{rig.ACCOUNT}"
+    may = cluster.kubectl(
+        "auth", "can-i", "list", "pods", "-n", AGENTS, f"--as={account}", check=False
+    )
+    assert may.stdout.strip() == "no", may.stderr
 
 
 def test_a_session_of_the_default_deployment_runs_no_cchia_and_says_so(
     cluster: Cluster, pods: Pods
 ) -> None:
-    if cchia_is_on(cluster):
-        pytest.fail("this cluster has CCHIA turned on: run deploy/kind/up.sh without CCHIA=on")
-    (pod,) = cluster.get(
-        "pods", "-n", SYSTEM, "-l", "app.kubernetes.io/name=bladerunner-controller"
-    )["items"]
-    assert {c["name"] for c in pod["spec"]["containers"]} == {"controller", "engine"}
-    assert ctl(cluster, "status")["engine"]["cchia"] == "off"
     name = "it-cchia-off"
     pods.create(name)
-    opened = ctl(
-        cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
-        "--ttl", "600", "--actor", "it-operator",
-    )  # fmt: skip
-    session_id = opened["session_id"]
-    try:
-        # CCHIA's pair would be made right after observe's, in the same order: once the engine has
-        # the granter's answer there is nothing more to come.
-        _until(lambda: _bound(cluster, session_id), 30, "the observe binding")
-        config = json.loads(
-            cluster.exec("engine", "cat", "/etc/bladerunner/engine/config.json").stdout
-        )
-        found = cluster.exec(
-            "engine", "python", "-I", "-c", _EVENTS, config["evidence_dir"], session_id
-        )
-        assert json.loads(found.stdout) == [
+    with rig.session(cluster, name) as session_id:
+        assert rig.ask_token(cluster, session_id, name) == (None, "cchia_off")
+        assert rig.close(cluster, session_id)["state"] == "closed"
+        found = rig.evidence(cluster, session_id)
+        assert found["events"] == [
             ["cchia_off", {"status": "not_run", "reason": "disabled_by_configuration"}]
         ]
-        closed = ctl(cluster, "hunt", "close", session_id, "--actor", "it-operator")
-        assert closed["state"] == "closed"
-        for kind, named in (("role", role_name), ("rolebinding", binding_name)):
-            done = cluster.kubectl(
-                "get", kind, named(session_id, "cchia"), "-n", AGENTS,
-                "--ignore-not-found", "-o", "name",
-            )  # fmt: skip
-            assert done.stdout.strip() == "", kind
-    finally:
-        ctl(cluster, "hunt", "abort", session_id, "--actor", "it-operator", check=False)
+        assert found["passes"] == {} and found["problems"] == []
+        assert rig.pair(cluster, session_id) == set()
+
+
+def test_without_the_pin_the_collectors_are_refused(
+    cluster: Cluster,
+    tmp_path: Path,
+    private: Path,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CCHIA as a library, from the workstation: refused before it starts, never "clean"."""
+    config = workstation._config(cluster, private)
+    monkeypatch.setattr(runner, "PINS_FILE", tmp_path / "no-pins" / "k8s_pins.json")
+    root = tmp_path / "evidence"
+    session = workstation._hunt(root, config)
+    events = workstation._cchia_events(root, session)
+    assert [(kind, payload["reason"]) for kind, payload in events] == [
+        ("cchia_unavailable", "not_started")
+    ]
+    assert not (root / session.info.session_id / "cchia" / "before").exists()
+    session.apply(Event.ABORT, actor="it-operator")

@@ -82,7 +82,7 @@ def _collected(*selection: str) -> set[tuple[str, str]]:
 def test_the_gate_selects_the_tests_of_the_default_deployment_only() -> None:
     gate = _collected("-m", "integration")  # as scripts/verify.py runs it
     on, turn_off = _collected("-m", "cchia_on"), _collected("-m", "cchia_turn_off")
-    assert {file for file, _ in gate} == {"test_cchia_kind.py", "test_cchia_off_kind.py"}
+    assert {file for file, _ in gate} == {"test_cchia_off_kind.py"}
     assert {file for file, _ in on} == {"test_cchia_kind.py", "test_cchia_on_kind.py"}
     assert {file for file, _ in turn_off} == {"test_cchia_turn_off_kind.py"}
     assert not gate & on and not (gate | on) & turn_off

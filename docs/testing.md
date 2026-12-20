@@ -60,6 +60,19 @@ fails the job. `tests/integration/test_without_a_policy_binding_kind.py` deletes
 policy binding at a time and restores it; its name sorts after every other module, so it runs
 last.
 
+CCHIA is off in that deployment. The kind tests that need it on are two groups of their own, which
+the gate neither runs nor counts. Asked for on a deployment with CCHIA off they fail, they are
+never skipped. In this order:
+
+| Group | Deployment | Command |
+|---|---|---|
+| Default, CCHIA off (the gate) | `bash deploy/kind/up.sh` | `python scripts/verify.py --integration-only`, or `python -m pytest -m integration` |
+| CCHIA on | `CCHIA=on bash deploy/kind/up.sh` | `python -m pytest -m cchia_on -s` |
+| From on to off | the same, left on | `python -m pytest -m cchia_turn_off` |
+
+The second prints two measurements (`-s`). The third runs `up.sh` itself and leaves CCHIA off. They
+need CCHIA's virtual environment (`python scripts/cchia_env.py`) and the submodule.
+
 The integration tests signal a pod sensor from a forked child of the `kubectl exec`, after the
 exec has ended: the sensor is its container's main process, and when it dies the runtime kills
 every process left in that container, an exec included (exit 137).

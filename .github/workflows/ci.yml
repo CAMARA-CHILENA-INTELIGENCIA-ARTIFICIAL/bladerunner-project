@@ -78,7 +78,7 @@ jobs:
       - run: pip install --require-hashes --no-deps -r requirements-gate.txt
       - run: pip install --no-deps --no-build-isolation -e .
       - run: pip check
-      # tests/integration/test_cchia_kind.py runs CCHIA (TASK-014 E7b): its isolated venv.
+      # tests/integration/test_cchia_off_kind.py needs CCHIA's isolated venv (TASK-014 E7b).
       - run: python scripts/cchia_env.py
       - name: Install kind v0.33.0 and kubectl v1.36.1 (pinned by sha256, spikes/containment/pins.json)
         env:

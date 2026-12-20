@@ -252,7 +252,9 @@
         runs the after-pass with the session's rights and leaves no CCHIA Role
         or binding; an abort records no after-pass; the CCHIA account has no
         rights outside an open session and cannot read secrets
-        (`tests/integration/test_cchia_kind.py`).
+        (`tests/integration/test_cchia_on_kind.py`, `test_cchia_kind.py`); turning it off again
+        takes its container and its right away (`test_cchia_turn_off_kind.py`). Written, not run
+        yet: `pytest -m cchia_on` and `-m cchia_turn_off` (`docs/testing.md`).
 - **Documents to update:** `docs/decisions.md` (ADR-017), `docs/architecture.md`
   (lifecycle diagram, CCHIA in deployed sessions), `SECURITY.md`,
   `docs/deployment.md`, `CHANGELOG.md`.
