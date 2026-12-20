@@ -210,7 +210,7 @@ k get validatingadmissionpolicies,validatingadmissionpolicybindings -o json > "$
 # one must be a session's own, br-<session>-<mode>, with a hash only on a contain Role.
 while IFS=' ' read -r ns name mode session hash; do
   [ -n "$name" ] || continue
-  [[ "$session" =~ ^hs-[0-9a-f]{16}$ && "$mode" =~ ^(observe|contain)$ &&
+  [[ "$session" =~ ^hs-[0-9a-f]{16}$ && "$mode" =~ ^(observe|contain|cchia)$ &&
     "$name" == "br-$session-$mode" ]] || die "Role $ns/$name has the mode label but is not a session's"
   [[ -z "$hash" || ( "$mode" == contain && "$hash" =~ ^[a-z0-9]{1,63}$ ) ]] ||
     die "Role $ns/$name carries a template hash of another shape: $hash"
@@ -219,6 +219,12 @@ done < <(k get roles --all-namespaces -l bladerunner.io/mode -o jsonpath='{range
 # session's own Roles replaced them); a server-side apply never prunes them.
 k delete clusterrole bladerunner-session-observe --ignore-not-found
 k delete clusterrole bladerunner-session-contain --ignore-not-found
+# TASK-034: CCHIA's static Role of earlier deployments (a session's own Role replaced it), and what
+# its component added, if this deployment has CCHIA off: neither is pruned by the apply.
+k -n agents delete role,rolebinding bladerunner-cchia-read --ignore-not-found
+if [[ "${CCHIA:-off}" == off ]]; then
+  k -n bladerunner-system delete role,rolebinding bladerunner-granter-cchia-token --ignore-not-found
+fi
 # The policy files are mounted with subPath, which never sees a ConfigMap update: restart the
 # pods that read it so a policy change takes effect (docs/deployment.md).
 k -n bladerunner-system rollout restart deploy/bladerunner-controller deploy/bladerunner-granter

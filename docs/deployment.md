@@ -247,16 +247,20 @@ CCHIA is **off** as shipped (ADR-017, amendment 2). One line decides it, `compon
 |---|---|---|
 | The `cchia` container and its volumes | not in the pod | run |
 | CCHIA's Role, RoleBinding and token | the granter makes and issues none | one pair per session, a token per run |
+| The granter's right to create that token (Role and RoleBinding `bladerunner-granter-cchia-token`) | not applied | applied |
 | A session's evidence | one `cchia_off` event: `not_run`, `disabled_by_configuration` | `cchia_assessment`, or `cchia_unavailable` with a reason |
 | `status` of the engine | `cchia: "off"` | `cchia: "on"` |
 
-The component (`deploy/k8s/bladerunner-system/cchia/`) adds the container and sets
+The component (`deploy/k8s/bladerunner-system/cchia/`) adds the container and
+that right, and sets
 `BLADERUNNER_CCHIA=on` in the engine and in the granter. Do not set that variable by hand: an engine
 told to use a container that is not there records `container_unavailable`, and one whose granter
 was not told records `no_credential`. To change it, edit the line and apply the manifests with no
 session open: the controller pod is recreated and its evidence does not outlive it. On the local
 cluster, `CCHIA=on bash deploy/kind/up.sh` turns it on and `bash deploy/kind/up.sh` turns it off,
-without editing the repository. Either way CCHIA's ServiceAccount, its ConfigMap and the admission
+without editing the repository. Applying the manifests does not prune what the component added, so
+after turning it off by hand also run `kubectl -n bladerunner-system delete role,rolebinding
+bladerunner-granter-cchia-token` (`up.sh` does it). Either way CCHIA's ServiceAccount, its ConfigMap and the admission
 policies that bound its Role are applied; on their own they give it no right.
 
 **What you accept by turning it on.** In M1 CCHIA shares the network of the controller pod. If a

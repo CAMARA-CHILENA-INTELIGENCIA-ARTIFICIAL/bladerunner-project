@@ -2420,8 +2420,8 @@ This is a simulation on a development machine, not a measurement in the cluster.
 
 **Decision: A.** One line of the deployment turns CCHIA on (the `cchia` component
 of the kustomization, `docs/deployment.md`). Off means that its container does not
-run, that the granter makes no Role or RoleBinding for its account and issues it no
-token, and that the engine runs no pass. Three states stay apart in the evidence:
+run, that the granter makes no Role or RoleBinding for its account, issues it no
+token and has no right to create one, and that the engine runs no pass. Three states stay apart in the evidence:
 
 | State | Event |
 |---|---|

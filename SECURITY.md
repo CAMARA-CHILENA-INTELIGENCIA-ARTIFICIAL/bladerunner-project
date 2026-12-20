@@ -643,7 +643,8 @@ proposer's claim.
 
 - **CCHIA is off as shipped** (ADR-017, amendment 2): containment must always work, and a
   compromised CCHIA could hinder it while it runs. Off, its container does not run, the granter
-  gives its account nothing in any session and issues no token, and every session records
+  gives its account nothing in any session and issues no token (its right to create one is not
+  applied either), and every session records
   `cchia_off` (`not_run`, `disabled_by_configuration`): not a pass that failed, and never "no
   findings". What stays is inert: its ServiceAccount, its ConfigMap and the admission policies that
   bound its Role. Everything below is what whoever turns it on accepts (`docs/deployment.md`).
