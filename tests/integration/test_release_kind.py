@@ -35,7 +35,7 @@ import pytest
 from bladerunner.approval import sshsig
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine.operator import Operations, operator_handlers
-from bladerunner.engine.sessions import RECHECK_PERIOD_S
+from bladerunner.engine.sessions import RECHECK_PERIOD_S, engine_handlers
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.session import HuntSession, TransitionRejected
 from bladerunner.k8s.actuator import ContainActuator, make_server
@@ -93,7 +93,8 @@ class Desk:
         self.hunt = hunt
         self._key = key
         operations = Operations(hunt.sessions, run=lambda job: job())
-        self._handlers = operator_handlers(operations)
+        # Both groups, as the engine process joins them: an abort is not the operator module's.
+        self._handlers = {**engine_handlers(hunt.sessions), **operator_handlers(operations)}
 
     def call(self, command: str, **args: object) -> Any:
         return self._handlers[command](args)
