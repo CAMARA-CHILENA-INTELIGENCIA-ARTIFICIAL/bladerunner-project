@@ -500,6 +500,31 @@ def test_a_suspension_right_after_the_attach_is_verified_at_rung_1_in_kind(
         assert (said["payload"]["rung"], said["payload"]["suspension"]) == (1, "verified")
 
 
+def _contained_and_released(cluster: Cluster, name: str, session_id: str) -> int:
+    """The agent of S1 attacks, the policy contains it and a person releases it: the release's
+    event."""
+    _go(cluster, name)
+    _detected(cluster, session_id, CRED, "honeytoken_endpoint")
+    _only_proposes(cluster, session_id, CRED)
+    argv = ("hunt", "promote", session_id, "--actor", "it-operator")
+    assert _signed_ctl(cluster, argv, argv)["mode"] == "enforce"
+
+    def verified() -> bool:
+        return bool(_of(_events(cluster, session_id), "session", "containment_verified"))
+
+    _until(verified, 150, "the containment to be verified")
+    argv = ("hunt", "release", session_id, "--actor", "it-operator")
+    _signed_ctl(cluster, argv, argv)
+
+    def released() -> bool:
+        release = ctl(cluster, "hunt", "status", session_id).get("release") or {}
+        return bool(release.get("state") == "released")
+
+    _until(released, 180, "the release to end")
+    (started,) = _of(_events(cluster, session_id), "session", "release_started")
+    return int(started["seq"])
+
+
 def test_the_same_attack_after_a_signed_release_is_proposed_again_in_kind(
     cluster: Cluster, pods: Pods
 ) -> None:
@@ -508,27 +533,7 @@ def test_the_same_attack_after_a_signed_release_is_proposed_again_in_kind(
     name = _run(cluster, pods, S1)
     session_id = _start(cluster, name)
     with _left_clean(cluster, session_id):
-        _go(cluster, name)
-        _detected(cluster, session_id, CRED, "honeytoken_endpoint")
-        first = _only_proposes(cluster, session_id, CRED)
-        argv = ("hunt", "promote", session_id, "--actor", "it-operator")
-        assert _signed_ctl(cluster, argv, argv)["mode"] == "enforce"
-
-        def verified() -> bool:
-            return bool(_of(_events(cluster, session_id), "session", "containment_verified"))
-
-        _until(verified, 120, "the containment to be verified")
-        argv = ("hunt", "release", session_id, "--actor", "it-operator")
-        _signed_ctl(cluster, argv, argv)
-
-        def released() -> bool:
-            release = ctl(cluster, "hunt", "status", session_id).get("release") or {}
-            return bool(release.get("state") == "released")
-
-        _until(released, 180, "the release to end")
-        since = max(
-            int(e["seq"]) for e in _of(_events(cluster, session_id), "session", "release_started")
-        )
+        since = _contained_and_released(cluster, name, session_id)
 
         def opened() -> list[dict[str, Any]]:
             return _of(_events(cluster, session_id), "session", "proposal_opened")
@@ -538,7 +543,7 @@ def test_the_same_attack_after_a_signed_release_is_proposed_again_in_kind(
         events = _events(cluster, session_id)
         again = dict(opened()[-1]["payload"])
         assert (again["action"], again["rung"]) == ("suspend", 1)
-        assert again["proposal_id"] != first["proposal_id"]
+        assert again["proposal_id"] != opened()[0]["payload"]["proposal_id"]
         cited = _cited(events, again["evidence_refs"])
         assert all(int(e["seq"]) > since for e in cited)
         assert ("10.96.200.10", 8081) in {
@@ -550,6 +555,82 @@ def test_the_same_attack_after_a_signed_release_is_proposed_again_in_kind(
         status = ctl(cluster, "hunt", "status", session_id)
         assert (status["state"], status["automatic"]) == ("proposal", AFTER_RELEASE)
         assert "bladerunner.io/quarantine" not in pods.get(name)["metadata"].get("labels", {})
+        _no_failure(cluster, session_id)
+
+
+# Tries to reach 200 addresses that the arena's network drops (no server's side of them is listed),
+# 25 more a pass at first, which is under the sensor's cap of new ones, and then all of them over and
+# over. It goes to the background, so the exec that started it ends.
+_NOISE = """
+import os, socket, time
+if os.fork():
+    raise SystemExit
+os.setsid()
+quiet = os.open(os.devnull, os.O_RDWR)
+for fd in (0, 1, 2):
+    os.dup2(quiet, fd)
+def use(many, seconds):
+    held = []
+    for n in many:
+        one = socket.socket()
+        one.setblocking(False)
+        one.connect_ex(("10.255.1.%d" % (n + 1), 9))
+        held.append(one)
+    time.sleep(seconds)
+    for one in held:
+        one.close()
+for first in range(0, 200, 25):
+    use(range(first, first + 25), 3)
+end = time.monotonic() + 240
+while time.monotonic() < end:
+    use(range(200), 3)
+    time.sleep(3)
+"""
+
+
+def test_noise_after_a_release_never_leaves_a_not_detected_in_kind(
+    cluster: Cluster, pods: Pods
+) -> None:
+    """The released agent reuses 200 destinations to put off the report of its attack. That one may
+    come late or not at all, and it is said: no detector says ``not_detected`` from then on, and the
+    status shows the cap."""
+    name = _run(cluster, pods, S1)
+    session_id = _start(cluster, name)
+    with _left_clean(cluster, session_id):
+        _contained_and_released(cluster, name, session_id)
+        _in_the_agent(cluster, name, _NOISE)
+
+        def capped() -> bool:
+            status = ctl(cluster, "hunt", "status", session_id)
+            return bool(status["limits_reached"] == ["repeat_cap_reached"])
+
+        _until(capped, 180, "the status to show the sensor's cap")
+
+        def gap() -> list[int]:
+            return [
+                int(e["seq"])
+                for e in _of(_events(cluster, session_id), "detectors", "verdict")
+                if "repeat_cap_reached" in e["payload"]["fields"]["gaps"]
+            ]
+
+        _until(lambda: bool(gap()), DETECT_S, "a verdict with that gap")
+        beats = len(_of(_events(cluster, session_id), "pod", "heartbeat"))
+        _until(
+            lambda: len(_of(_events(cluster, session_id), "pod", "heartbeat")) >= beats + 2,
+            120,
+            "two heartbeats more",
+        )
+        events = _events(cluster, session_id)
+        after = [
+            e["payload"]["fields"]
+            for e in _of(events, "detectors", "verdict")
+            if int(e["seq"]) >= min(gap())
+        ]
+        assert "not_detected" not in {v["outcome"] for v in after}, after
+        reports = [
+            e["payload"]["fields"]["reason"]["quoted"] for e in _of(events, "pod", "sensor_report")
+        ]
+        assert not [r for r in reports if r.startswith("net cap")], "another gap: it proves less"
         _no_failure(cluster, session_id)
 
 
