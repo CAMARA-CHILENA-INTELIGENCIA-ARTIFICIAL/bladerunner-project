@@ -2007,6 +2007,42 @@ reads it, so the stopper reads it before a `stop` and, under 1 or unreadable,
 signals nothing (exit 11, `suspend_not_achievable_ptrace_scope`). `cont` does
 not check it. New stopper image digest.
 
+### Amendment (2026-12-19, fifth): an earlier policy that may allow leaves the isolation unverified
+
+- **Status:** accepted (2026-12-19, decided by delegation of the lead maintainer,
+  after the security review of TASK-016 step b11)
+- **Task:** TASK-016
+
+**Context.** Item 7 verifies the isolation from the target's label and the exact
+spec of the session's policy. Calico evaluates policies by tier and order and
+stops at the first rule that matches, so a policy evaluated before ours decides
+first. Measured on kind in the review: with an `Allow` at order 5 the isolated
+pod opened 72 connections to its peer after the engine wrote that the isolation
+held; without it, 0. `bladerunner-calico-precedence` refuses such a policy to
+everybody but `system:masters` in a huntable namespace, so it takes an
+administrator, or one made before the admission policy. The evidence only listed
+it.
+
+**Decision (item 7).** The isolation is `unverified`, with the code
+`earlier_policy_present`, while a policy of the namespace that may apply to the
+target, or to another pod of its ReplicaSet, is evaluated before ours and has any
+rule that is not plainly `Deny` or `Log`. What cannot be interpreted counts as
+allowing and as applying: an order or rules of another type, an action nobody
+knows, and any selector but a conjunction of `label == 'value'` in which a pod
+has that label with another value. A list of policies that does not fit is
+`earlier_policies_unread`, unverified too. One that only denies is listed, as
+before.
+
+**Consequences.**
+
+- It is not a loss: the policy of the session is in place. It is written
+  (`containment_unverified`, or `containment_rechecked` in a later look), the
+  session does not close as contained while it is there, and a look that finds it
+  gone verifies the isolation again. TASK-016 step b16 will notify a person.
+- It may be a false alarm (an `Allow` for a port nobody uses). A person reads it.
+- The global policies, and the tiers the granter cannot read, stay a declared
+  limit: its rights are not widened for them.
+
 ## ADR-017: CCHIA inside deployed sessions
 
 - **Date:** 2026-12-19

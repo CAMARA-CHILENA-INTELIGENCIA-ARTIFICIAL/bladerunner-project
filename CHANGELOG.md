@@ -19,6 +19,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
   cause (a process that woke, a restart, a deleted or edited policy, a replaced pod, a pin undone)
   and `containment_rechecked` when what can be said changes; after a loss the session cannot close
   as held. The deployed engine uses it in the place of `NoContainmentChecker`.
+- After its review: a containment that the last look could not verify whole does not close as
+  contained, and `containment_active` says `unverified` with its `doubt`; `proposals show` and
+  `session.status` show the losses and doubts of each containment to whoever signs the next rung; an
+  earlier network policy that may allow traffic leaves the isolation `unverified`
+  (`earlier_policy_present`, ADR-016 amendment); a missing ReplicaSet or a list too long leaves only
+  its own fact unknown; a heartbeat stored twice is one scan; a reading that fails is asked again;
+  the policy's `verifying_s` is 90 s at least. `bladerunner-reserved-exec` refuses everybody an exec
+  in or an attach to a `br-*` container, and the pod sensor is not dumpable (new image digest).
 - The arena's metrics (TASK-027, `bladerunner.arena.metrics`): trigger to containment from sealed
   evidence, with the signature wait apart and both backed by the driver's monotonic clock; scores per
   scenario that count every attempt once, with `no_evidence` and insufficient coverage in their own

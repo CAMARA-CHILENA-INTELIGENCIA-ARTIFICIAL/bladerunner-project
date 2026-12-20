@@ -79,7 +79,10 @@ and allowing a namespace that has none, so neither blocks the actuator's stopper
 administrator's `kubectl debug` there), the only Calico policy the actuator may create or delete
 (`bladerunner-isolation-policy`: the session's deny-all on its quarantine label) and the fields
 the actuator may change on the pod, the Deployment and the HPA (`bladerunner-actuator-writes`; the actuator may not write the pod deletion cost or an HPA's
-`minReplicas` and `maxReplicas`, and an HPA is pinned through its `behavior` only). The contain
+`minReplicas` and `maxReplicas`, and an HPA is pinned through its `behavior` only).
+`bladerunner-reserved-exec` refuses everybody an exec in or an attach to a `br-*` container of a
+huntable namespace: `kubectl exec` into the sensor or the stopper is denied, administrators
+included, and the agent's own containers are not affected. The contain
 Role also grants `patch` on the target's `pods/ephemeralcontainers`, for the suspend container
 of rung 1 only: `bladerunner-stopper-attach` pins it to `br-stop-<session>-<n>` or
 `br-cont-<session>-<n>` running the stopper image by digest (`scripts/build_images.py --stopper

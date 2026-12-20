@@ -327,8 +327,9 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     allow `--as-group=system:masters` (some managed providers restrict it); if it does not, a
     configurable break-glass group needs an ADR, not a name fixed in the YAML. What they
     write, global policies and cluster-wide tiers remain the administrator's: the isolation's
-    verification lists the policies of the namespace evaluated before ours (`earlier_policies`),
-    not the global ones, which the granter has no right to read. A policy with
+    verification lists the policies of the namespace evaluated before ours (`earlier_policies`)
+    and does not hold while one of them may let traffic through, but it does not see the global
+    ones, which the granter has no right to read. A policy with
     no order is evaluated last and admitted;
   - those two policies do not cover a user with rights on Calico policies who deletes or edits
     `br-<session>-isolate` at an order above 10, deletes the contain Role or binding (the actuator
@@ -855,7 +856,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   session's label and the session's policy has the exact spec of the form decided. The
   suspension's needs that reading and the pod sensor's **stored** heartbeats: the stopper ended as
   a stop, no container restarted, the sensor runs in that very pod and was scanning before the
-  stop, two whole scans a second or more after it found nothing running with the same `still_since`
+  stop, two different whole scans a second or more after it found nothing running with the same `still_since`
   and `still_breaks`, and the last heartbeat is at most 90 s old by every clock. Whatever is
   missing, late, partial, from another sensor or from the future is `unverified`: never held, and
   never "clean". The isolation alone is rung 2 at most. An isolation nobody could read is
@@ -863,31 +864,62 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   `unverified_action`. Limits:
   - what holds is named `isolation_policy_in_place`, not "no traffic": the record always says
     `established_connections_may_persist`, and nobody checks that Calico programmed the dataplane;
-  - the Calico policies of the namespace evaluated before ours are listed (the count, five names),
-    and do not make the isolation unverified: what they allow is for a person to read. A global
-    policy is not listed;
+  - a Calico policy of the namespace evaluated before ours that may let traffic of the pods
+    through leaves the isolation `unverified` (`earlier_policy_present`; ADR-016, amendment of
+    2026-12-19): with one, the isolated pod opened 72 connections on kind, without it none. What
+    cannot be interpreted counts as allowing, so there are false alarms; one that only denies is
+    listed (the count, five names). **A global policy, or a tier the granter cannot read, is not
+    seen at all**: with one that allows, the record says held and the traffic passes;
+  - a ReplicaSet that is gone, or a list too long to read whole, leaves only its own fact unknown
+    (`others_known`, `earlier_known`): the target, its label and the policy are judged all the same.
+    Pods that such a ReplicaSet left behind are not looked for;
   - the heartbeats come through the controller, so a compromised one can forge them and earn a
     false rung 1; it cannot forge the isolation, which the granter reads. A compromised granter can
     forge the isolation's reading. Either alone is enough to lie about its own half;
   - what woke, worked and stopped again before the first reading of its threads is not seen (the gap
-    of the count, below). The same second as the stopper's end counts as before it, and a container
-    that started in the same second as the stopper counts as restarted;
+    of the count, below). The kubelet's times are whole seconds. A break of the stillness counted
+    around the second in which the stopper ended is `break_order_unknown`, and a container that
+    started in the same second as the stopper is `container_start_unknown`: both `unverified`,
+    neither held nor lost;
   - the sensor must have been scanning before the stop: one attached after it never verifies that
     stop, and a sensor of a later generation (an extension) after a suspension that held makes it
     `unverified` (`sensor_changed`), since nobody watched between the two;
   - a suspension takes about a minute to be verified (two heartbeats, 80 s at most). A policy whose
-    `verifying` deadline is shorter closes the session before the answer.
+    `verifying` deadline could not hold one verification (90 s) is refused when it is loaded.
+    Nobody asks again by itself for one that ended `containment_unverified`; a later `verify` may;
+  - a second stopper of ours on a suspended pod counts as a break of the first stillness
+    (`ran_and_stopped_again`): the first is lost, and the second has its own verification.
+- **Nobody execs in a container of ours** (`bladerunner-reserved-exec`). An exec in the sensor's
+  container runs as the sensor's uid: it stopped the sensor, wrote heartbeats in its place and had
+  a rung 1 verified while the agent worked. In a huntable namespace the API server refuses
+  `pods/exec` and `pods/attach` on every `br-*` container, to everybody, administrators included;
+  a request that names no container reaches the pod's own, never an ephemeral one. The agent's
+  containers are not matched. The sensor is also not dumpable (`PR_SET_DUMPABLE`), so a process
+  with its uid cannot open its output or its memory; it ends, and says so, if it cannot be. What
+  stays open: a process with its uid may still stop or kill it, which is `unverified`; whoever can
+  change the admission policy, use the kubelet's API (`nodes/proxy`) or enter the node can do
+  anything to it, forge its output included.
 - **The containment is looked at again every 15 s while its session lives, and never after.** A
   change is `containment_lost`, once per cause, with its part (`isolation`, `suspension`, `pin`) and
   code: the policy deleted or edited, the label gone, the pod replaced (`pod_replaced_isolated`,
   `pod_replaced_not_isolated`, `target_lost`), something that ran since the stop (`ran_*`, or
   `container_restarted`), a pin undone (`pin_reverted`, `pinned_object_gone`). A source that goes
-  silent is `containment_rechecked` with `unverified`, not a loss. After a loss the session cannot
-  close as `containment_held`, and `containment_active` says `lost`; the ladder does not go down.
+  silent is `containment_rechecked` with `unverified`, not a loss. **A doubt does not close as
+  contained**: while the last look could not verify everything the rung claims, the isolation or
+  the suspension, `conclude` is refused, `containment_active` says `unverified` with its `doubt`,
+  and the deadline or an abort closes the session; a look that verifies it all takes the doubt back.
+  After a loss of the isolation or the suspension the session cannot close as `containment_held`
+  either, and `containment_active` says `lost`, for good. A pin undone alone does not block it: it
+  is written with the entry. The ladder does not go down after a loss, so `proposals show` and
+  `session.status` give whoever signs the next rung the state of each containment, its losses and
+  its doubts. At most 200 changes are written per session, and the last one says so
+  (`last_change`); losses have no such cap and doubts go on reaching the session.
   It is detection, up to a period and a reading late, not prevention: nothing is contained again by
   itself, and nobody is notified yet. An `exec` by a person into a suspended pod is a loss
   too. **Once the session closes, whichever way, nobody watches**: what was contained stays in
-  place, and a person must look at it.
+  place, and a person must look at it. **The same happens when the engine restarts**: its sessions
+  are gone, what they contained stays in place with nobody looking, and no event says so, since
+  there is nowhere to leave one yet.
 - **What the pod sensor sees, and when it is silent.** The sensor polls `/proc` every 2 s or
   more: shorter-lived processes are not seen (its AVAILABLE status says so). A scan's work is
   bounded whatever the agent runs: a process's argv is parsed and redacted once, when the

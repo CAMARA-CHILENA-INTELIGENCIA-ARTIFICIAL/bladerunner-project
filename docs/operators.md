@@ -121,13 +121,24 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   for an abort, so a burst of signed commands (each may take up to 30 seconds) cannot fill it.
   If the controller does not answer at all, use the emergency-shutdown runbook.
 - `hunt close` refuses a session with an action in progress or a containment that was not
-  verified, or that was lost since (`not_closable`): use `hunt abort`. A suspension takes about a
-  minute to be verified. `containment_verified` says the rung reached, with `suspension_reason` when
+  verified, that was lost since, or that the last look could not verify whole (`not_closable`): wait
+  for the next look if a source was silent, or use `hunt abort`. A suspension takes about a minute
+  to be verified. `containment_verified` says the rung reached, with `suspension_reason` when
   only the isolation held; one that nobody could read is `containment_unverified`, and the session
   closes at its verifying deadline.
 - While the session lives its containment is looked at again every 15 s: look for
   `containment_lost` (something does not hold any more) and `containment_rechecked` (a source went
-  silent, or came back) in the evidence. Once the session closes nobody watches it.
+  silent, or came back) in the evidence. Once the session closes, or the engine restarts, nobody
+  watches it.
+- A loss does not lower the ladder. Before you sign the next rung, read `containment` in the answer
+  of `proposals show`: each entry has its `status` and, if any, what was `lost` and what is in
+  `doubt`.
+- A new sensor after `hunt extend` does not make a suspension held again: nobody watched between the
+  two (`sensor_changed`). It stays `unverified`, and the session does not close as contained on it;
+  propose another `suspend`, which the new sensor can verify, or abort.
+- `earlier_policy_present` means that a network policy evaluated before the isolation may let
+  traffic through. Read `earlier_policies`; with that policy gone, the next look verifies the
+  isolation again.
 - `hunt extend` needs a signature of a role allowed to extend (`extend_ttl`); the engine checks
   it with the same verifier, signers and nonces as an approval.
 - `hunt promote` takes a session from `observe` to `enforce`, in `observing` or `proposal`, with a
