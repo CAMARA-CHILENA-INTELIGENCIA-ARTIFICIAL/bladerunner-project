@@ -141,11 +141,16 @@ def test_ci_has_an_integration_job_on_kind_bladerunner() -> None:
     assert not [line for line in job if "pytest" in line and line.startswith("run:")]
     assert "if: always()" in job and "run: bash deploy/kind/down.sh" in job
     assert not [line for line in job if line.startswith("permissions:")]
-    # the two rows of kind tests at their limits, with a quarter of an hour for the rest
+    # the two rows of kind tests and the two demos at their limits, and a quarter of an hour for
+    # the cluster, the tools and the end
     (minutes,) = [int(line.split()[1]) for line in job if line.startswith("timeout-minutes:")]
     verify = (CI.parents[2] / "scripts" / "verify.py").read_text(encoding="utf-8")
-    rows = re.findall(r"^(?:INTEGRATION|ENGINE_DEATH)_TIMEOUT_S = (\d+)$", verify, re.MULTILINE)
-    assert len(rows) == 2 and minutes * 60 >= sum(map(int, rows)) + 900
+    rows = re.findall(
+        r"^(?:INTEGRATION|ENGINE_DEATH|CLUSTER_DEMO|ARENA_DEMO)_TIMEOUT_S = (\d+)$",
+        verify,
+        re.MULTILINE,
+    )
+    assert len(rows) == 4 and minutes * 60 >= sum(map(int, rows)) + 900
 
 
 def test_the_integration_job_installs_kind_and_kubectl_by_their_pinned_sha256() -> None:

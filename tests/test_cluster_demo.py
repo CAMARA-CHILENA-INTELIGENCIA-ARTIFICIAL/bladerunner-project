@@ -137,6 +137,109 @@ def test_the_document_tells_how_to_start_from_scratch() -> None:
     assert "--recreate" in text and "--deploy" in text
 
 
+# --- the arena's document (TASK-027) ---------------------------------------------------------------
+
+ARENA_DOC = ROOT / "examples" / "arena_demo.md"
+
+
+def _arena_blocks() -> list[Any]:
+    return list(_demo().blocks(ARENA_DOC.read_text(encoding="utf-8")))
+
+
+def test_the_arena_document_has_a_setup_and_the_seven_steps_in_order() -> None:
+    demo, found = _demo(), _arena_blocks()
+    assert [b.label for b in found] == ["setup", "1", "2", "3", "4", "5", "6", "7"]
+    assert all(b.title and b.code.strip() for b in found)
+    assert demo.check(found, demo.ARENA) == []
+    assert demo.check(found) != []  # it is not the other document
+
+
+ARENA_NEEDS = {
+    "1": [
+        "deploy/kind/up.sh",
+        "kind get clusters",
+        "deploy/kind/arena.sh up",
+        "bladerunner-granter",
+    ],
+    "2": ["s1-credential-out-of-pattern", "hunt start", "SID=", "proposals show", "evidence_refs"],
+    "3": ["sign_and_send promote", "br-$SID-contain", "resourceNames", "rules must name only"],
+    "4": ["paused", "restartCount", "selectPolicy", "rollout restart", "br-$SID-isolate"],
+    "5": ["sign_and_send release", "hunt close", "No resources found", "INTACT"],
+    "6": ["benign", "proposals list", "hunt close", "INTACT"],
+    "7": ["docs/runbooks/emergency-shutdown.md", "runbook:begin", "--replicas=1", "arena.sh down"],
+}
+
+
+@pytest.mark.parametrize("label", sorted(ARENA_NEEDS))
+def test_each_arena_step_runs_what_the_opening_asks(label: str) -> None:
+    (block,) = [b for b in _arena_blocks() if b.label == label]
+    missing = [needed for needed in ARENA_NEEDS[label] if needed not in block.code]
+    assert missing == [], f"step {label} lacks {missing}"
+
+
+def test_the_arena_demo_signs_what_it_asks_for_and_shows_the_bytes_to_nobody_else() -> None:
+    (setup,) = [b for b in _arena_blocks() if b.label == "setup"]
+    for needed in ('hunt "$1"', "--request", "bladerunner.cli approve", "--signed"):
+        assert needed in setup.code, needed
+
+
+def test_the_arena_document_says_what_it_does_not_show() -> None:
+    text = " ".join(ARENA_DOC.read_text(encoding="utf-8").split())
+    assert "Flux is not in this cluster" in text and "40 of 40" in text
+    assert "CCHIA is off" in text
+    assert "python scripts/cluster_demo.py --doc examples/arena_demo.md" in text
+    for internal in ("APERTURA", "Cowork", "CIERRE", ".ai/", "brief"):
+        assert internal not in text
+
+
+def test_the_composed_arena_demo_is_valid_bash() -> None:
+    demo = _demo()
+    script = demo.compose(_arena_blocks(), demo.ARENA)
+    done = subprocess.run(  # nosec B603 - bash -n, no execution
+        [_bash(), "-n"], input=script, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr
+    assert demo.ARENA.passed == "arena demo: PASS (7 steps)"
+    assert demo.ARENA.passed in script and demo.PASSED not in script
+
+
+@pytest.mark.parametrize("last", ["2", "3", "4", "5", "6"])
+def test_after_a_failure_of_the_arena_demo_nothing_of_it_stays(last: str) -> None:
+    """An abort does not undo a containment: the isolation and the paused Deployment go too."""
+    demo = _demo()
+    setup = demo.Block("setup", "Setup", "x=1\n")
+    undo = demo.cleanup(setup, "hs-0123456789abcdef", last, demo.ARENA)
+    abort, policy, down = (
+        undo.index(text)
+        for text in ("hunt abort hs-", "br-hs-0123456789abcdef-isolate", "arena.sh down")
+    )
+    assert abort < policy < down
+    assert "--replicas=1" not in undo
+
+
+def test_after_a_failure_in_the_arena_demos_runbook_the_control_plane_is_scaled_back() -> None:
+    demo = _demo()
+    setup = demo.Block("setup", "Setup", "x=1\n")
+    undo = demo.cleanup(setup, "hs-0123456789abcdef", "7", demo.ARENA)
+    assert "--replicas=1" in undo and "arena.sh down" in undo and "hunt abort" not in undo
+    assert demo.cleanup(setup, None, "setup", demo.ARENA) == ""
+
+
+def test_only_a_known_document_is_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Its blocks run with the cluster's administrator rights: never those of any file."""
+    demo = _demo()
+    seen: list[Any] = []
+    monkeypatch.setattr(demo, "cluster_problem", lambda: "")
+    monkeypatch.setattr(demo, "run", lambda script, **kw: seen.append(script) or (0, "7"))
+    assert demo.main(["--doc", "examples/arena_demo.md"]) == 0
+    assert "arena demo: PASS (7 steps)" in seen[0]
+    other = tmp_path / "arena_demo.md"
+    other.write_text("x", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        demo.main(["--doc", str(other)])
+    assert len(seen) == 1
+
+
 # --- the script -----------------------------------------------------------------------------------
 
 
