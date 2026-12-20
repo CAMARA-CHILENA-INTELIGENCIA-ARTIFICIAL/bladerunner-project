@@ -17,6 +17,7 @@ import pytest
 from bladerunner.engine import operator
 from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.lifecycle import State
+from bladerunner.hunt.session import HuntSession
 from bladerunner.policy.actuators import ActionOrder, ActionResult
 from bladerunner.policy.engine import DecisionRefused, PolicyEngine
 from bladerunner.policy.models import ActionName
@@ -402,6 +403,19 @@ def _approve(it: Contain, *signers: str) -> dict[str, Any]:
     return answer
 
 
+def test_after_a_release_a_proposal_cites_nothing_from_before(make: Make) -> None:
+    """Who signs must not read as a reason what was already released."""
+    it = make()
+    it.detected()
+    it.promote()
+    send(it.rig, it.id, ask(it.rig, it.id)["request"])
+    released = it.hunt.session.released_at
+    it.detected()
+    it.turn()
+    refs = it.events("proposal_opened")[-1]["evidence_refs"]
+    assert refs and all(int(ref.removeprefix("events/")) > released for ref in refs)
+
+
 @pytest.mark.parametrize("signer", ["alice@operator", "carol@security"])
 def test_after_a_release_one_signature_contains_once(make: Make, signer: str) -> None:
     it = make()
@@ -580,6 +594,139 @@ def test_a_signed_try_that_is_refused_can_be_signed_again(
     _once_by_signature(it, 1)
 
 
+# Every end of a run that is not a containment that held: how it is brought about, what the
+# evidence says of it, and who has the way out, a signature or a release.
+
+Broken = Callable[[Contain, pytest.MonkeyPatch], None]
+
+
+def _raises(owner: Any, name: str, error: Exception) -> Broken:
+    def breaks(it: Contain, patched: pytest.MonkeyPatch) -> None:
+        def broken(*args: Any, **kwargs: Any) -> Any:
+            raise error
+
+        patched.setattr(owner if owner is not None else it.rig.operations, name, broken)
+
+    return breaks
+
+
+def _answers(detail: str) -> Broken:
+    def breaks(it: Contain, patched: pytest.MonkeyPatch) -> None:
+        def answer(order: ActionOrder) -> ActionResult:
+            return ActionResult(order.decision_id, ActionName.SUSPEND, False, detail, ())
+
+        patched.setattr(it.rig.spies[ActionName.SUSPEND], "_apply", answer)
+        it.rig.checker.held = False
+
+    return breaks
+
+
+def _not_held(it: Contain, patched: pytest.MonkeyPatch) -> None:
+    it.rig.checker.held = False
+
+
+def _not_checked(it: Contain, patched: pytest.MonkeyPatch) -> None:
+    it.rig.checker.checked = False
+
+
+def _breaks_inside(it: Contain, patched: pytest.MonkeyPatch) -> None:
+    _raises(PolicyEngine, "_contain_refusal", RuntimeError())(it, patched)
+    it.rig.checker.held = False
+
+
+THREAD = _raises(None, "_run", RuntimeError("can't start new thread"))
+ENDS: dict[str, tuple[Broken, str, str, str]] = {
+    "the thread does not start": (THREAD, "automatic_not_started", "refused", "signature"),
+    "raised before it was authorized": (
+        _raises(PolicyEngine, "execute", RuntimeError()),
+        "automatic_not_started", "refused", "signature",
+    ),
+    "refused": (
+        _raises(PolicyEngine, "execute", DecisionRefused("regrant_in_progress")),
+        "automatic_not_started", "refused", "signature",
+    ),
+    "not decided": (
+        _raises(PolicyEngine, "decide", RuntimeError()), "automatic_over", "", "signature",
+    ),
+    "broken once authorized": (
+        _breaks_inside, "containment_verified", "finished", "signature",
+    ),
+    "failed with nothing written": (
+        _answers("api_unreachable"), "containment_verified", "finished", "signature",
+    ),
+    "no answer": (
+        _answers("partial_remote_unanswered"), "containment_verified", "finished", "signature",
+    ),
+    "did not hold": (_not_held, "containment_verified", "finished", "signature"),
+    "nobody could check it": (_not_checked, "containment_unverified", "finished", "release"),
+    "its end was not recorded": (
+        _raises(HuntSession, "engine_finish", RuntimeError()),
+        "action_not_settled", "error", "release",
+    ),
+    "its check broke": (
+        _raises(PolicyEngine, "verify", RuntimeError()),
+        "action_not_settled", "finished", "release",
+    ),
+    "the hunt did not go on": (
+        _raises(PolicyEngine, "continue_hunt", RuntimeError()),
+        "action_not_settled", "finished", "release",
+    ),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("end", ENDS)
+def test_every_end_that_is_no_containment_is_written_shown_and_has_a_way_out(
+    make: Make, monkeypatch: pytest.MonkeyPatch, end: str
+) -> None:
+    breaks, evidence, status, way = ENDS[end]
+    it = make()
+    said: list[str] = []
+    monkeypatch.setattr(
+        it.rig.operations, "_notice", lambda _id, moment, *rest: said.append(moment)
+    )
+    it.detected()
+    proposal_id = it.hunt.session.current_proposal.proposal_id  # type: ignore[union-attr]
+    with monkeypatch.context() as patched:
+        breaks(it, patched)
+        assert it.promote()["mode"] == "enforce"  # accepted, whatever came of the containment
+        for _ in range(operator.MAX_AUTOMATIC_TRIES + 1):
+            it.turn()
+    it.rig.checker.held = it.rig.checker.checked = True
+    assert it.events(evidence)
+    shown = it.status()
+    if status:
+        assert shown["outcomes"][proposal_id]["action"]["status"] == status
+    assert said in ([], ["authorized", "ended"])  # whoever heard of the start hears of the end
+    if way == "signature":
+        _once_by_signature(it, it.suspended)
+        return
+    assert it.hunt.session.state is not State.PROPOSAL
+    assert it.hunt.session.applied != ()  # what may be there can be undone
+    assert ask(it.rig, it.id)["request"]
+
+
+@pytest.mark.parametrize("end", [name for name in ENDS if ENDS[name][1] == "automatic_not_started"])
+def test_a_signed_run_that_does_not_start_is_written_shown_and_signed_again(
+    make: Make, monkeypatch: pytest.MonkeyPatch, end: str
+) -> None:
+    it = make()
+    it.rig.checker.held = False
+    it.detected()
+    it.promote()
+    it.rig.checker.held = True
+    with monkeypatch.context() as patched:
+        ENDS[end][0](it, patched)
+        answer = _approve(it)
+    assert answer["outcome"] == "execute"
+    if end == "the thread does not start":
+        assert (answer["executing"], answer["not_executing"]) == (False, "thread_not_started")
+    (written,) = it.events("action_not_settled")
+    assert written["stage"] == "start"
+    proposal_id = it.hunt.session.current_proposal.proposal_id  # type: ignore[union-attr]
+    assert it.status()["outcomes"][proposal_id]["action"]["status"] == "refused"
+    _once_by_signature(it, 1)
+
+
 def test_an_execute_that_does_not_execute_says_why(make: Make) -> None:
     jobs = Jobs()
     it = make(run=jobs)
@@ -724,7 +871,7 @@ def test_a_release_that_was_refused_stops_nothing(make: Make) -> None:
 # --- the notice (D41) -----------------------------------------------------------------------
 
 
-def test_the_notice_comes_when_authorized_and_when_verified(
+def test_the_notice_comes_when_authorized_and_when_it_ended(
     make: Make, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     said: list[tuple[str, str, int]] = []
@@ -740,5 +887,5 @@ def test_the_notice_comes_when_authorized_and_when_verified(
     it.detected()
     it.promote()
     decision_id = it.decisions()[0]["decision_id"]
-    assert said == [("authorized", decision_id, 0), ("verified", decision_id, 1)]
+    assert said == [("authorized", decision_id, 0), ("ended", decision_id, 1)]
     assert it.hunt.session.state is State.OBSERVING

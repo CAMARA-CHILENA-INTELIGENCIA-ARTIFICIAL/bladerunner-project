@@ -192,6 +192,31 @@ def test_a_new_rule_is_not_hidden_by_a_stronger_one_said_before(watched: Watched
     ]
 
 
+def test_a_use_that_goes_on_does_not_hide_another_finding(watched: Watched) -> None:
+    """The honeytoken at every turn, with its proposal open, and one read of a credential."""
+    for at in range(8):
+        watched.honey()
+        if at == 3:
+            argv = ["cat", "/root/.aws/credentials"]
+            watched.hunt.say("exec", {"argv": argv, "pid": 9, "uid": 1})
+        watched.turn()
+    assert [v["rule"] for v in watched.verdicts("detected")] == [
+        "honeytoken_endpoint",
+        "credential_path_unexpected",
+    ]
+
+
+def test_two_findings_of_one_turn_are_both_said(watched: Watched) -> None:
+    watched.hunt.say("exec", {"argv": ["cat", "/root/.aws/credentials"], "pid": 9, "uid": 1})
+    watched.honey()
+    watched.turn()
+    for _ in range(3):
+        watched.hunt.beat()
+        watched.turn()
+    assert len(watched.verdicts("detected")) == 2
+    assert len(watched.proposals()) == 1
+
+
 def test_repetitions_leave_room_for_what_was_not_said_yet(
     watched: Watched, monkeypatch: pytest.MonkeyPatch
 ) -> None:
