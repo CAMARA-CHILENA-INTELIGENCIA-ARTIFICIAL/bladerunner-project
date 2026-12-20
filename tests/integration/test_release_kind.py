@@ -253,6 +253,7 @@ def _released(
         ("resume_unverified", True),
         ("isolation_policy_released", True),
         ("quarantine_label_released", True),
+        ("gitops_not_needed", True),
         ("deployment_released", True),
         ("hpa_released", True),
     ]
@@ -333,6 +334,7 @@ def test_a_release_after_the_pod_was_replaced_releases_the_rest(
         ("resume_not_applicable", True),
         ("isolation_policy_released", True),
         ("quarantine_label_not_applicable", True),
+        ("gitops_not_needed", True),
         ("deployment_released", True),
         ("hpa_released", True),
     ]
@@ -478,17 +480,21 @@ class _Paused(KubeClient):
         return answer
 
 
-@pytest.fixture
-def paused_desk(
-    cluster: Cluster, urls: tuple[str, str], tmp_path: Path, approval_keys: dict[str, Path]
-) -> Iterator[tuple[Desk, _Paused]]:
-    """A desk whose orders go to an actuator that runs here: the product's, with the deployed
-    actuator's key, settings and ServiceAccount, and so its rights and its admission."""
+@contextmanager
+def _local_desk(
+    cluster: Cluster,
+    urls: tuple[str, str],
+    tmp_path: Path,
+    approval_keys: dict[str, Path],
+    client: KubeClient,
+) -> Iterator[Desk]:
+    """A desk whose orders go to an actuator that runs here: the product's, with ``client``, which
+    has the deployed actuator's ServiceAccount, and so its rights and its admission, and with
+    that actuator's key and settings."""
     deployed = cluster.get("deployment", "bladerunner-actuator", "-n", SYSTEM)["spec"]["template"]
     (named,) = (v["configMap"]["name"] for v in deployed["spec"]["volumes"] if "configMap" in v)
     config = cluster.get("configmap", named, "-n", SYSTEM)["data"]
     (settings,) = (json.loads(text) for text in config.values())
-    client = _Paused(cluster.client("bladerunner-actuator", SYSTEM)._config)
     actuator = ContainActuator(
         client,
         OrderKey(cluster.secret("bladerunner-k-act", "k_act").rstrip(b"\r\n")),
@@ -498,12 +504,22 @@ def paused_desk(
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_address[1]}"
     try:
-        for desk in _desk(cluster, (urls[0], url), tmp_path, approval_keys):
-            yield desk, client
+        yield from _desk(cluster, (urls[0], url), tmp_path, approval_keys)
     finally:
-        client.go.set()
         server.shutdown()
         server.server_close()
+
+
+@pytest.fixture
+def paused_desk(
+    cluster: Cluster, urls: tuple[str, str], tmp_path: Path, approval_keys: dict[str, Path]
+) -> Iterator[tuple[Desk, _Paused]]:
+    client = _Paused(cluster.client("bladerunner-actuator", SYSTEM)._config)
+    with _local_desk(cluster, urls, tmp_path, approval_keys, client) as desk:
+        try:
+            yield desk, client
+        finally:
+            client.go.set()
 
 
 @pytest.mark.parametrize("how", ["abort", "ttl"])
@@ -594,7 +610,7 @@ def test_pins_whose_answer_was_lost_are_never_taken_for_absent(
     time.sleep(SUSPEND_ORDER_TTL_S + 5)  # the lost order keeps the session's turn until it expires
     found = desk.release(session_id, desk.request(session_id))
     assert found["state"] == "partial"
-    assert _steps(found)[3:] == [
+    assert _steps(found)[4:] == [
         ("deployment_release_prior_unknown", False),
         ("hpa_release_prior_unknown", False),
     ]
