@@ -37,11 +37,14 @@
         captured first.
   - [x] GitOps reconcilers are paused and verification confirms the
         containment held: Flux, by an annotation on the pinned object (ADR-016 item 8;
-        `tests/integration/test_gitops_kind.py`, without Flux). Helm, Argo CD and others are
-        `not_achievable`: a person pauses them.
+        `tests/integration/test_gitops_kind.py`, without Flux). That the pins held is said by the
+        second look (`tests/test_gitops.py`), and that a real Flux respects the annotation by the
+        measurement in ADR-016 item 8. Helm, Argo CD and others are `not_achievable`: a person
+        pauses them.
   - [ ] The suspend mechanism is the one chosen by the TASK-025 ADR.
   - [x] Every action has a maximum time: one that hangs cannot keep a session
-        open (K16, `tests/integration/test_hung_action_kind.py`).
+        open (K16, `tests/integration/test_hung_action_kind.py`), also when nobody answers
+        (`test_an_action_state_is_aborted_at_its_deadline`, `tests/test_hunt_session.py`).
   - [ ] In `observe`, both remain proposals.
   - [ ] Integration test on kind or k3d with Calico.
   - [ ] An ADR decides, before rung 2 is deployed, how isolation follows a contained pod that

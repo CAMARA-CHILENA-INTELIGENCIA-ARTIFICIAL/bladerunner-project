@@ -1821,6 +1821,34 @@ def test_the_hpa_pin_vap_takes_its_values_from_the_contain_role() -> None:
     assert _kustomized("vap-hpa-pin.yaml")
 
 
+def test_the_actuator_writes_vap_takes_a_pin_in_both_directions_only() -> None:
+    """By itself: on kind bladerunner-hpa-pin refuses a half pin too, and the API names one of the
+    two, so only this says that the rule is here."""
+    policy, _ = _policy_and_binding("bladerunner-actuator-writes")
+    variables = {v["name"]: " ".join(v["expression"].split()) for v in policy["spec"]["variables"]}
+    assert variables["hpaPin"] == (
+        "has(object.spec.behavior) && has(object.spec.behavior.scaleUp) && "
+        "has(object.spec.behavior.scaleDown) && "
+        "has(object.spec.behavior.scaleUp.selectPolicy) && "
+        "object.spec.behavior.scaleUp.selectPolicy == 'Disabled' && "
+        "has(object.spec.behavior.scaleDown.selectPolicy) && "
+        "object.spec.behavior.scaleDown.selectPolicy == 'Disabled' && "
+        "(has(oldObject.spec.behavior) ? (variables.scaleUpKept && variables.scaleDownKept) : "
+        "(variables.scaleUpDefault && variables.scaleDownDefault))"
+    )
+    (hpa,) = [
+        " ".join(v["expression"].split())
+        for v in policy["spec"]["validations"]
+        if "spec.behavior" in v["expression"]
+    ]
+    assert hpa.startswith("variables.kind != 'horizontalpodautoscalers' || ( ")
+    assert hpa.endswith(  # no other way to change the behaviour
+        "&& ((has(object.spec.behavior) == has(oldObject.spec.behavior) && "
+        "(!has(object.spec.behavior) || object.spec.behavior == oldObject.spec.behavior)) || "
+        "variables.hpaPin || variables.hpaRelease))"
+    )
+
+
 def test_the_actuator_writes_vap_admits_the_return_of_a_pin_and_nothing_else_of_it() -> None:
     policy, _ = _policy_and_binding("bladerunner-actuator-writes")
     variables = {v["name"]: " ".join(v["expression"].split()) for v in policy["spec"]["variables"]}
