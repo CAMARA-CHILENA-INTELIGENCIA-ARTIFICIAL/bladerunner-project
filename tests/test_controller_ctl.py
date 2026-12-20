@@ -296,3 +296,47 @@ def test_hunt_release_prints_the_bytes_to_sign_and_reads_them_signed(
     for wrong in (base, [*base, "--request", "--signed"]):
         with pytest.raises(SystemExit):
             ctl.main(wrong)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["proposals", "show", SID, "pr-2", "--actor", "carol", "--request"],
+        ["hunt", "release", SID, "--actor", "carol", "--request"],
+        ["hunt", "promote", SID, "--actor", "carol", "--request"],
+    ],
+)
+def test_who_asks_for_the_bytes_to_sign_is_told_what_was_lost(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> None:
+    """``--request`` prints only the bytes: the loss goes apart from them, escaped."""
+    entry = {"decision_id": "dc-1", "rung": 1, "action": "suspend", "status": "lost"}
+    answer = {
+        "request": "{the bytes}",
+        "containment": [{**entry, "lost": ["isolation_policy_missing", "x\n\x1b[2J"]}],
+        "notice": {"about": "containment_lost", "todo": ["look_at_the_pod"]},
+    }
+    monkeypatch.setattr(ctl, "call", lambda *a, **k: answer)
+    ends = socket.socketpair()
+    try:
+        assert ctl.main(argv, connect=lambda: ends[0]) == 0
+    finally:
+        ends[1].close()
+    said = capsys.readouterr()
+    assert said.out == "{the bytes}"
+    assert "isolation_policy_missing" in said.err and "look_at_the_pod" in said.err
+    assert "\x1b" not in said.err and "x\n" not in said.err
+
+
+def test_who_signs_with_nothing_to_tell_reads_nothing_more(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answer = {"request": "{the bytes}", "containment": [], "notice": None}
+    monkeypatch.setattr(ctl, "call", lambda *a, **k: answer)
+    ends = socket.socketpair()
+    try:
+        argv = ["proposals", "show", SID, "pr-2", "--actor", "carol", "--request"]
+        assert ctl.main(argv, connect=lambda: ends[0]) == 0
+    finally:
+        ends[1].close()
+    assert capsys.readouterr().err == ""
