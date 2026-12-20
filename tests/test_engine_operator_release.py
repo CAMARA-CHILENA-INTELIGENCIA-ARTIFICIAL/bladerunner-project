@@ -60,9 +60,9 @@ def make(tmp_path: Path, approval_keys: dict[str, Path]) -> Iterator[Make]:
 
 
 def contained(rig: OperatorRig) -> str:
-    """A session in ``enforce`` with a containment of rung 2 that held."""
+    """A session in ``enforce`` with a containment that held."""
     session_id = rig.start()
-    proposal_id = rig.propose(session_id, rung=2)
+    proposal_id = rig.propose(session_id)
     shown = rig.call(
         "proposals.show", session_id=session_id, proposal_id=proposal_id, actor="carol"
     )
@@ -152,7 +152,6 @@ def test_the_bytes_name_the_pod_that_was_contained_even_after_it_was_replaced(ma
     rig = make()
     session_id = contained(rig)
     before = json.loads(ask(rig, session_id)["request"])["target"]
-    rig.resolver.uids.clear() if hasattr(rig.resolver, "uids") else None
     rig.resolver.current_uid = lambda target: None  # type: ignore[method-assign]
     assert json.loads(ask(rig, session_id)["request"])["target"] == before
 
@@ -193,8 +192,16 @@ def test_a_partial_release_is_said_and_needs_a_new_signature(make: Make) -> None
     assert rig.call("session.status", session_id=session_id)["release"]["state"] == "released"
 
 
-@pytest.mark.parametrize("case", ["edited", "other_action", "other_session", "unsigned_role"])
-def test_a_compromised_controller_never_releases(make: Make, case: str) -> None:
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("edited", "bad_signature"),
+        ("other_action", "wrong_action"),
+        ("other_session", "wrong_session"),
+        ("bad_signature", "bad_signature"),
+    ],
+)
+def test_a_compromised_controller_never_releases(make: Make, case: str, reason: str) -> None:
     """It relays any bytes it likes: without a valid signature over this session and this
     containment nothing is sent to the actuator, and the refusal is a fixed code."""
     rig = make()
@@ -202,7 +209,7 @@ def test_a_compromised_controller_never_releases(make: Make, case: str) -> None:
     request = ask(rig, session_id)["request"]
     signatures = rig.sign(request, "carol@security")
     if case == "edited":
-        request = request.replace('"rung":0', '"rung":1')
+        request = request.replace('"dc-1"', '"dc-2"')
     elif case == "other_action":
         request = rig.call("session.promotion_request", session_id=session_id, actor="carol")[
             "request"
@@ -226,6 +233,7 @@ def test_a_compromised_controller_never_releases(make: Make, case: str) -> None:
     assert rig.releaser.sent == []
     assert rig.events(session_id, "containment_released") == []
     assert len(rig.events(session_id, "release_rejected")) == 1
+    assert [e["reason"] for e in rig.events(session_id, "approval_rejected")] == [reason]
 
 
 @pytest.mark.parametrize(

@@ -80,6 +80,7 @@ from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.promotion import PromotionRejected, PromotionVerifier
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolver
 from bladerunner.hunt.redaction import Redacted
+from bladerunner.hunt.release import ReleaseVerifier
 from bladerunner.hunt.sensor_names import parse_sensor_name
 from bladerunner.hunt.session import (
     Assessor,
@@ -340,13 +341,15 @@ class EngineSessions:
         max_sessions: int = MAX_SESSIONS,
         extension_verifiers: Callable[[HuntSession], ExtensionVerifier] | None = None,
         promotion_verifiers: Callable[[HuntSession], PromotionVerifier] | None = None,
+        release_verifiers: Callable[[HuntSession], ReleaseVerifier] | None = None,
         signer_config: str | None = None,
         evidence_quota: int = EVIDENCE_QUOTA_BYTES,
         assessor: Assessor | None = None,
         cchia_off: bool = False,
     ) -> None:
         """``extension_verifiers`` gives each session its extension verifier; without it every
-        extension is denied. ``promotion_verifiers`` gives each its promotion verifier (ADR-015);
+        extension is denied. ``promotion_verifiers`` gives each its promotion verifier (ADR-015) and
+        ``release_verifiers`` its release verifier (ADR-016 item 9), without which none is released;
         without it no session is ever promoted to ``enforce``. ``signer_config`` is the path the
         process loaded its signer configuration from: every session records it in
         ``session.json``.
@@ -372,6 +375,7 @@ class EngineSessions:
         self._grants = grant_sender
         self._extensions = extension_verifiers
         self._promotions = promotion_verifiers
+        self._releases = release_verifiers
         self._signer_config = signer_config
         self._quota = EvidenceQuota.on_disk(evidence_root, evidence_quota)
         self._checkpoints: dict[str, int] = {}  # relayed checkpoints taken, per open session
@@ -492,6 +496,8 @@ class EngineSessions:
                 engine.bind(session)
                 if self._promotions is not None:
                     session.bind_promotion_verifier(self._promotions(session))
+                if self._releases is not None:
+                    session.bind_release_verifier(self._releases(session))
             except Exception:
                 session.apply(Event.ABORT, actor="engine", detail="engine_not_built")
                 raise
