@@ -136,6 +136,18 @@ def test_an_orphan_whose_scope_cannot_be_read_is_declared_not_passed_over(
     assert orphan["namespace"] is None
 
 
+def test_an_orphan_whose_opening_time_cannot_be_read_is_revoked_until_acknowledged(
+    make: RigMaker,
+) -> None:
+    """Without the time its rights end, nothing but the granter's answer ends the asking."""
+    session_id = make().start("observe")
+    rig, granter = _restarted(make)
+    _edit(rig.root / session_id, lambda s: s.update(created_at="yesterday"))
+    rig.sessions.revoke_orphans()
+    assert session_id not in rig.sessions._grants._expiry
+    assert _orders(rig, granter) == [(session_id, "revoke")]
+
+
 def _edit(folder: Path, change: Callable[[dict[str, Any]], object]) -> None:
     path = folder / "session.json"
     content = json.loads(path.read_bytes())
