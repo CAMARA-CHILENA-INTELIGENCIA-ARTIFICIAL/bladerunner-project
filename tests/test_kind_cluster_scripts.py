@@ -481,7 +481,7 @@ def _find(docs: list[dict[str, Any]], kind: str, name: str) -> dict[str, Any]:
 
 def test_the_admission_check_accepts_what_the_api_server_holds_after_the_apply() -> None:
     docs = _rendered_admission()
-    assert len(docs) == 20  # ten policies, ten bindings
+    assert len(docs) == 22  # eleven policies, eleven bindings
     assert _admission().spec_errors(docs, _as_served(docs)) == []
 
 

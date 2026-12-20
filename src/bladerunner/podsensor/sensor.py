@@ -84,7 +84,11 @@ Durations and waits use the monotonic clock; the wall clock only stamps. If it i
 
 It takes no argument and no environment (the admission policy forbids both): it stops by itself
 ``LIFETIME_S`` after it starts, the longest a hunt session can last. The controller knows the
-session from the container's name. With a service account token mounted it stops at once with a
+session from the container's name. Before anything else it makes itself not dumpable
+(``prctl(PR_SET_DUMPABLE, 0)``), or reports nothing: its ``/proc/<pid>/fd``, its memory and ptrace
+are then closed to every process without capabilities, also of its own uid (a ``kubectl exec`` in
+its container), which could otherwise write heartbeats into its output. Such a process can still
+stop or kill it: its silence is then ``unverified``. With a service account token mounted it stops at once with a
 declared status: a sensor must hold no credential. Standard library only, no network, no
 subprocess, no ``bladerunner`` import: the sensor image copies this file alone.
 """
@@ -132,6 +136,8 @@ EXIT_USAGE = 2
 EXIT_TOKEN_PRESENT = 3
 EXIT_NO_PROC = 4
 EXIT_FS_ERROR = 5
+EXIT_DUMPABLE = 6
+PR_SET_DUMPABLE = 4
 
 _SENSITIVE = re.compile(r"pass|secret|token|key|credential|auth|cookie|session", re.IGNORECASE)
 # The high-confidence shapes, redacted before anything is written: the kubelet keeps this
@@ -1016,10 +1022,25 @@ def _loop(
         sleep(INTERVAL_S)
 
 
+def _undumpable() -> bool:
+    """``prctl(PR_SET_DUMPABLE, 0)`` on this process: True when it took effect."""
+    import ctypes
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        args = [ctypes.c_ulong(value) for value in (PR_SET_DUMPABLE, 0, 0, 0, 0)]
+        return int(libc.prctl(*args)) == 0
+    except (OSError, AttributeError, TypeError):  # TypeError: no C library by that name (Windows)
+        return False
+
+
 def main(argv: list[str]) -> int:
     if argv:
         sys.stderr.write("the pod sensor takes no arguments\n")
         return EXIT_USAGE
+    if not _undumpable():
+        _Emitter(sys.stdout, time.time).status("UNAVAILABLE", "cannot become not dumpable")
+        return EXIT_DUMPABLE
     started = time.time()
     return run(
         proc=Path("/proc"),

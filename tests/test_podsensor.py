@@ -309,10 +309,34 @@ def test_the_module_imports_no_network_process_or_bladerunner_code() -> None:
         "bladerunner",
         "__import__",
         "importlib",
-        "ctypes",
         "os",
     } & names
     assert forbidden == set()
+
+
+def test_the_only_call_into_the_c_library_is_prctl() -> None:
+    """``ctypes`` reaches anything, so it is there for ``_undumpable`` alone, and for ``prctl``."""
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    uses = [
+        node
+        for node in ast.walk(tree)
+        if (isinstance(node, ast.Import) and any(a.name == "ctypes" for a in node.names))
+        or (isinstance(node, ast.ImportFrom) and node.module == "ctypes")
+        or (isinstance(node, ast.Name) and node.id in ("ctypes", "libc"))
+    ]
+    (allowed,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_undumpable"
+    ]
+    inside = list(ast.walk(allowed))
+    assert uses and all(node in inside for node in uses)
+    called = {
+        (node.value.id, node.attr)
+        for node in inside
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+    }
+    assert called == {("ctypes", "CDLL"), ("ctypes", "c_ulong"), ("libc", "prctl")}
 
 
 def test_it_never_reads_environ_exe_cwd_or_fd() -> None:
