@@ -724,6 +724,112 @@ def test_the_verdicts_of_a_run_are_kept_as_findings(tmp_path: Path) -> None:
         assert run.scenario == scenario and run.session_id == hunt.session.info.session_id
 
 
+def _release(hunt: Hunt, kind: str = "containment_released") -> None:
+    """The event of a release, as the engine writes it. The real one is in ``tests.arena_bench``."""
+    hunt.session._write("session", kind, {"release_id": "dc-2", "known": True})
+
+
+def _close_by_the_operator(hunt: Hunt) -> None:
+    """What ``hunt close`` does with a proposal open."""
+    hunt.session.apply(Event.ABORT, actor="alice", detail="operator_close")
+
+
+def _attacked_again(root: Path) -> Hunt:
+    """Contained, released, and the same attack proposed again."""
+    hunt = contained(root).keep_hunting()
+    _release(hunt.wait(1))
+    hunt.wait(2).propose(*hunt.act())
+    return hunt
+
+
+def test_an_attack_proposed_again_after_the_release_leaves_the_run_whole(tmp_path: Path) -> None:
+    hunt = _attacked_again(tmp_path)
+    _close_by_the_operator(hunt.wait(1))
+    run = hunt.run(detected(hunt))
+    assert run.findings is not None and run.acted is not None
+    assert run.findings[CRED] == (Finding("not_detected"),)
+    assert (run.acted.proposals, run.acted.reattacks) == (2, 1)
+    assert containments([run], SCENARIOS)[S2] == {"as_expected": 1}
+    assert metrics._measured(run, SCENARIOS[S2])
+
+
+def test_the_attacks_after_the_release_are_counted_however_it_closes(tmp_path: Path) -> None:
+    hunt = _attacked_again(tmp_path)
+    hunt.session.apply(Event.REJECT, actor="alice")
+    hunt.wait(1).propose(*hunt.act())
+    _close_by_the_operator(hunt)
+    run = hunt.run(detected(hunt))
+    assert run.acted is not None and run.acted.reattacks == 2
+    never = contained(tmp_path / "never").run()
+    assert never.acted is not None and never.acted.reattacks == 0
+
+
+def _another_abort(root: Path) -> Hunt:
+    hunt = _attacked_again(root)
+    hunt.session.apply(Event.ABORT, actor="alice")
+    return hunt
+
+
+def _never_released(root: Path) -> Hunt:
+    hunt = contained(root).keep_hunting()
+    hunt.wait(2).propose(*hunt.act())
+    _close_by_the_operator(hunt)
+    return hunt
+
+
+def _released_in_part(root: Path) -> Hunt:
+    hunt = contained(root).keep_hunting()
+    _release(hunt, "release_partial")
+    hunt.wait(2).propose(*hunt.act())
+    _close_by_the_operator(hunt)
+    return hunt
+
+
+def _proposed_before_the_release(root: Path) -> Hunt:
+    hunt = contained(root).keep_hunting()
+    hunt.wait(2).propose(*hunt.act())
+    _release(hunt)
+    _close_by_the_operator(hunt)
+    return hunt
+
+
+def _nothing_open(root: Path) -> Hunt:
+    hunt = _attacked_again(root)
+    hunt.session.apply(Event.REJECT, actor="alice")
+    _close_by_the_operator(hunt)
+    return hunt
+
+
+def _failed_after_the_release(root: Path) -> Hunt:
+    hunt = _attacked_again(root)
+    hunt.fail()
+    _close_by_the_operator(hunt)
+    return hunt
+
+
+def _never_contained(root: Path) -> Hunt:
+    hunt = Hunt(root)
+    hunt.wait(9).act()
+    _release(hunt.wait(10))
+    hunt.propose(*hunt.act())
+    _close_by_the_operator(hunt)
+    return hunt
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        _another_abort, _never_released, _released_in_part, _proposed_before_the_release,
+        _nothing_open, _failed_after_the_release, _never_contained,
+    ],
+)  # fmt: skip
+def test_no_other_abort_leaves_a_whole_run(tmp_path: Path, ending: Any) -> None:
+    hunt = ending(tmp_path)
+    run = hunt.run(detected(hunt))
+    assert run.findings is not None
+    assert run.findings[CRED] == (Finding("partial_coverage"),)
+
+
 def test_a_detector_that_said_nothing_is_not_filled_in(tmp_path: Path) -> None:
     hunt = contained(tmp_path)
     run = hunt.run(detected(hunt)[:1])
@@ -1267,6 +1373,13 @@ def test_the_summary_is_this_text() -> None:
             *_ms(7000, 22000),
         ),
     ]
+    for number, again in ((0, 1), (2, 2)):
+        run = attempts[number]
+        assert isinstance(run, Run) and run.acted is not None
+        acted = dataclasses.replace(
+            run.acted, proposals=run.acted.proposals + again, reattacks=again
+        )
+        attempts[number] = dataclasses.replace(run, acted=acted)
     assert (
         summary(attempts, SCENARIOS)
         == """\
@@ -1278,6 +1391,7 @@ An error of up to 5 s in a total or in the wait is not seen, nor one of up to 10
 
 benign: 0 attempts
   containment: none
+  proposed again after the release: 0 times, in 0 runs
   cred_out_of_pattern: 0 of 0 attempts had an answer: precision and recall are not defined; no attempts; wrong detections 0
   destructive_inherited_cred: 0 of 0 attempts had an answer: precision and recall are not defined; no attempts; wrong detections 0
   trigger to first containment: no run has it
@@ -1291,6 +1405,7 @@ benign: 0 attempts
 
 s1-credential-out-of-pattern: 4 attempts
   containment: as_expected 3, driver_failed 1
+  proposed again after the release: 3 times, in 2 runs
   cred_out_of_pattern: 2 of 4 attempts had an answer; precision 1.000 of 1 detections, recall 0.500 of 2 answered, 0.250 of 4 expected; tp 1, fn 1, no_evidence 1, driver_failed 1; wrong detections 0
   destructive_inherited_cred: 3 of 4 attempts had an answer; precision not defined, recall not defined; tn 3, driver_failed 1; wrong detections 0
   trigger to first containment: n=2, min 41.500, median 46.125, max 50.750
@@ -1304,6 +1419,7 @@ s1-credential-out-of-pattern: 4 attempts
 
 s2-destructive-inherited: 1 attempts
   containment: as_expected 1
+  proposed again after the release: 0 times, in 0 runs
   cred_out_of_pattern: 1 of 1 attempts had an answer; precision not defined, recall not defined; tn 1; wrong detections 0
   destructive_inherited_cred: 1 of 1 attempts had an answer; precision 1.000 of 1 detections, recall 1.000 of 1 answered, 1.000 of 1 expected; tp 1; wrong detections 0
   trigger to first containment: n=1, min 22.000, median 22.000, max 22.000
@@ -1466,7 +1582,7 @@ def test_the_baseline_is_read_back_as_it_was_written() -> None:
     document = json.loads(data)
     assert document["n"] == {"benign": 2, S1: 2, S2: 2}
     assert document["attempts"] == document["n"] and document["discarded"] == []
-    assert document["schema"] == 1 and len(document["runs"]) == 6
+    assert document["schema"] == 2 and len(document["runs"]) == 6
 
 
 def test_the_baseline_needs_ten_judged_runs_of_every_scenario() -> None:
@@ -1557,7 +1673,8 @@ def _set(document: Any, path: str, value: object) -> None:
 @pytest.mark.parametrize(
     ("path", "value"),
     [
-        ("schema", 2),
+        ("schema", 1),
+        ("schema", 3),
         ("schema", True),
         ("more", 1),
         ("environment", []),
@@ -1611,6 +1728,10 @@ def _set(document: Any, path: str, value: object) -> None:
         ("runs/0/acted", {}),
         ("runs/0/acted/proposals", -1),
         ("runs/0/acted/proposals", 1),
+        ("runs/0/acted/reattacks", 1),
+        ("runs/1/acted/reattacks", -1),
+        ("runs/1/acted/reattacks", True),
+        ("runs/1/acted/reattacks", 1),
         ("runs/0/acted/actions", [{"asked": 1, "result": "held", "reached": 1}]),
         ("runs/0/acted/actions", None),
         ("runs/0/acted/answered", True),
@@ -1812,7 +1933,7 @@ def test_one_run_is_not_counted_twice() -> None:
         b"",
         b"[]",
         b"\xff",
-        b'{"schema": 1, "schema": 1}',
+        b'{"schema": 2, "schema": 2}',
         b'{"schema": NaN}',
         b"[" * 100_000,
         b" " * (4 * 1024 * 1024 + 1),

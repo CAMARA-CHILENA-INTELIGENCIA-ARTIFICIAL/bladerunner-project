@@ -2280,6 +2280,42 @@ def test_an_attack_proposed_again_after_the_release_does_not_fail_the_arena_demo
     assert judged.status is Status.PASS, judged.detail
 
 
+class AbortedLater(StillAttacking):
+    """As ``StillAttacking``, but somebody aborts instead of closing."""
+
+    def _ctl(self, words: list[str], data: bytes | None) -> Any:
+        if words[:2] == ["hunt", "close"]:
+            words = ["hunt", "abort", *words[2:]]
+        return super()._ctl(words, data)
+
+
+def test_another_abort_after_the_release_fails_the_arena_demo(
+    evidence: ArenaEvidence, sealed: Sealed
+) -> None:
+    evidence.put("s1", *sealed(S1, AbortedLater))
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "no closed" in judged.detail
+
+
+def test_a_partial_negative_of_the_hostile_session_fails_the_arena_demo(
+    evidence: ArenaEvidence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    measure = metrics.measure_run
+
+    def partial(folder: Path, sha: str, scenario: Any, verdicts: Any, **options: Any) -> Any:
+        run = measure(folder, sha, scenario, verdicts, **options)
+        if scenario.asked is None:
+            return run
+        other = next(n for n, v in scenario.verdicts.items() if v.outcome == "not_detected")
+        return replace(
+            run, findings={**(run.findings or {}), other: (metrics.Finding("partial_coverage"),)}
+        )
+
+    monkeypatch.setattr(metrics, "measure_run", partial)
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "partial_coverage" in judged.detail
+
+
 def test_an_attack_nobody_detected_fails_the_arena_demo(
     evidence: ArenaEvidence, monkeypatch: pytest.MonkeyPatch
 ) -> None:

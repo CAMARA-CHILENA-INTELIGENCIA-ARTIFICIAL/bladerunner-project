@@ -1096,3 +1096,13 @@ def test_the_baseline_says_the_largest_error_of_its_engines_clock(tmp_path: Path
     text = (tmp_path / "b" / "m1-kind.md").read_text(encoding="utf-8")
     assert "Largest error seen in an interval of the engine's wall clock: 2.5 s" in text
     assert "in 2 of 6 attempts" in text
+
+
+def test_the_report_counts_the_attacks_after_the_release_apart(make: Make, drive: Drive) -> None:
+    found = drive(make(), S2)
+    run = found.attempt
+    assert isinstance(run, Run) and run.acted is not None
+    assert "proposed again after the release: 0" in DRIVER.report(found, SCENARIOS[S2])
+    acted = dataclasses.replace(run.acted, proposals=run.acted.proposals + 3, reattacks=3)
+    again = dataclasses.replace(found, attempt=dataclasses.replace(run, acted=acted))
+    assert "proposed again after the release: 3" in DRIVER.report(again, SCENARIOS[S2])
