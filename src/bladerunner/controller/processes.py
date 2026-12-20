@@ -36,7 +36,7 @@ from typing import Any, Protocol, TypeVar
 from bladerunner.controller.server import ControlServer, allow_uids, unix_listener
 from bladerunner.controller.wire import Handler
 from bladerunner.k8s.client import DEFAULT_TIMEOUT_S, ApiConfig, KubeClient
-from bladerunner.log_lines import installed
+from bladerunner.log_lines import install, last_lines
 
 # The engine's and the resolver's sockets are shared between the two containers of the
 # controller pod through its fsGroup; each answers only the other container's uid.
@@ -140,9 +140,12 @@ def _main(
     parser = argparse.ArgumentParser(prog=prog)
     parser.add_argument("--config", required=True, type=Path)
     args = parser.parse_args(argv)
-    with installed():  # before anything of the process runs
+    install()  # before anything of the process runs, and until it ends
+    try:
         try:
             runtime = build(load(args.config))
         except Exception as exc:  # noqa: BLE001 - anything at startup is a refusal to start
             return _refuse(exc)
         return run(runtime)
+    finally:
+        last_lines()

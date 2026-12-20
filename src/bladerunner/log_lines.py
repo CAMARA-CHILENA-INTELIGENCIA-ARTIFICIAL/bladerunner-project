@@ -24,15 +24,15 @@ import os
 import queue
 import sys
 import threading
-import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from typing import Final, TextIO
 
 logger = logging.getLogger(__name__)
 
-MAX_WAITING: Final = 256
-MAX_LINE: Final = 16 * 1024  # characters; the rest is cut, and said
+BLOCK: Final = 1024  # characters
+MAX_WAITING: Final = 4096  # blocks: as many short lines, or 4 Mi characters of long ones
+MAX_LINE: Final = 16 * BLOCK  # characters; the rest is cut, and said
 LAST_LINES_S: Final = 2.0
 _STDERR: Final = 2
 
@@ -45,68 +45,98 @@ def _to_logging(level: int, line: str) -> None:
 
 
 class LogLines:
-    """Thread safe. Nothing here raises or waits for the log, but ``drain``."""
+    """Thread safe. Nothing here raises or waits for the log, but ``drain``.
+
+    A finalizer may write in the middle of any call here, in the same thread. So a lock is one that
+    its thread may take again, and the lines are in a ``SimpleQueue``, whose ``put`` is reentrant.
+    ``size`` is in blocks of ``BLOCK`` characters, and a line takes at least one: ``_room`` holds
+    the free ones."""
 
     def __init__(self, size: int = MAX_WAITING, write: Write = _to_logging) -> None:
         self.write = write
         self.dropped = 0  # in all
         self._unsaid = 0  # dropped since the last line that was written
-        self._waiting: queue.Queue[tuple[int, str]] = queue.Queue(size)
-        self._lock = threading.Lock()
+        self._waiting: queue.SimpleQueue[tuple[int, str] | threading.Event] = queue.SimpleQueue()
+        self._room: queue.SimpleQueue[None] = queue.SimpleQueue()
+        self._free(size)
+        self._lock = threading.RLock()
+        self._starting = False
         self._writer: threading.Thread | None = None
 
     def put(self, level: int, line: str) -> bool:
         """Leave ``line`` to be written. False if it was dropped, or if nobody can write it now."""
         if len(line) > MAX_LINE:
-            line = f"{line[:MAX_LINE]}... ({len(line)} characters)"
-        with self._lock:
-            kept = True
-            try:
-                self._waiting.put_nowait((level, line))
-            except queue.Full:
+            said = f"... ({len(line)} characters)"
+            line = line[: MAX_LINE - len(said)] + said
+        kept = self._take(_blocks(line))
+        if kept:
+            self._waiting.put((level, line))
+        else:
+            with self._lock:
                 self.dropped += 1
                 self._unsaid += 1
-                kept = False
-            return self._has_writer() and kept
+        return self._has_writer() and kept
+
+    def _take(self, blocks: int) -> bool:
+        for taken in range(blocks):
+            try:
+                self._room.get_nowait()
+            except queue.Empty:
+                self._free(taken)
+                return False
+        return True
+
+    def _free(self, blocks: int) -> None:
+        for _ in range(blocks):
+            self._room.put(None)
 
     def _has_writer(self) -> bool:
         """Start the thread if there is none; with none to be had the next line tries again."""
-        if self._writer is None or not self._writer.is_alive():
-            writer = threading.Thread(target=self._write, name="log-lines", daemon=True)
+        with self._lock:
+            if self._writer is not None and self._writer.is_alive():
+                return True
+            if self._starting:  # a finalizer, inside the start below
+                return False
+            self._starting = True
             try:
+                writer = threading.Thread(target=self._write, name="log-lines", daemon=True)
                 writer.start()
             except RuntimeError:
                 return False
+            finally:
+                self._starting = False
             self._writer = writer
-        return True
+            return True
 
     def drain(self, timeout_s: float) -> bool:
         """Wait until every line left so far was written, at most ``timeout_s``."""
-        end = time.monotonic() + timeout_s
-        with self._waiting.all_tasks_done:
-            while self._waiting.unfinished_tasks:
-                left = end - time.monotonic()
-                if left <= 0:
-                    return False
-                self._waiting.all_tasks_done.wait(left)
-        return True
+        written = threading.Event()
+        self._waiting.put(written)
+        return self._has_writer() and written.wait(timeout_s)
 
     def _write(self) -> None:
         while True:
-            level, line = self._waiting.get()
+            item = self._waiting.get()
+            if isinstance(item, threading.Event):
+                item.set()
+                continue
+            level, line = item
+            self._write_one(level, line)
+            self._free(_blocks(line))
+            # Once its room is free: whatever is dropped after this has another line behind it.
             with self._lock:
                 unsaid, self._unsaid = self._unsaid, 0
-            try:
-                self.write(level, line)
-                if unsaid:
-                    said = (
-                        f"{unsaid} lines of the log were dropped before this one: it was too slow"
-                    )
-                    self.write(logging.ERROR, said)
-            except Exception:  # noqa: BLE001, S110  # nosec B110 - there is no other place to say it
-                pass
-            finally:
-                self._waiting.task_done()
+            if unsaid:
+                said = f"{unsaid} lines of the log were dropped: it was too slow"
+                self._write_one(logging.ERROR, said)
+
+    def _write_one(self, level: int, line: str) -> None:
+        with suppress(Exception):  # there is no other place to say it
+            self.write(level, line)
+
+
+def _blocks(line: str) -> int:
+    return max(1, -(-len(line) // BLOCK))
 
 
 LINES: Final = LogLines()
@@ -130,7 +160,7 @@ class _Stream(io.TextIOBase):
 
     def __init__(self) -> None:
         self._part = ""
-        self._part_lock = threading.Lock()
+        self._part_lock = threading.RLock()  # a finalizer may write in the middle of a write
 
     def writable(self) -> bool:
         return True
@@ -174,8 +204,28 @@ def _to_descriptor(level: int, line: str) -> None:
 
 @contextmanager
 def installed(write: Write | None = None) -> Iterator[None]:
-    """Every line of the process goes through ``LINES`` in this block, and to ``write`` (its
-    standard error if None). At its end the last ones have ``LAST_LINES_S`` to be written."""
+    """``install`` for this block."""
+    undo = install(write)
+    try:
+        yield
+    finally:
+        last_lines()
+        undo()
+
+
+def last_lines() -> None:
+    """What is left has ``LAST_LINES_S`` to be written."""
+    if isinstance(sys.stderr, _Stream):
+        sys.stderr.last()
+    LINES.drain(LAST_LINES_S)
+
+
+def install(write: Write | None = None) -> Callable[[], None]:
+    """Every line of the process goes through ``LINES`` from now on, and to ``write`` (its standard
+    error if None). What it returns undoes it. A process that ends does not: a thread that still
+    writes would take the lock of the real ``sys.stderr``, which the interpreter flushes last."""
+    if write is None and isinstance(sys.stderr, _Stream):  # it is installed: never to itself
+        return lambda: None
     root, stderr, stream = logging.getLogger(), sys.stderr, _Stream()
     taken = [(log, list(log.handlers), log.propagate) for log in (root, *_loggers())]
     before = LINES.write
@@ -187,11 +237,8 @@ def installed(write: Write | None = None) -> Iterator[None]:
     ours = _Handler()
     root.addHandler(ours)
     sys.stderr = stream
-    try:
-        yield
-    finally:
-        stream.last()
-        LINES.drain(LAST_LINES_S)
+
+    def undo() -> None:
         sys.stderr = stderr
         root.removeHandler(ours)
         for log, handlers, propagate in taken:
@@ -199,6 +246,8 @@ def installed(write: Write | None = None) -> Iterator[None]:
                 log.addHandler(handler)
             log.propagate = propagate
         LINES.write = before
+
+    return undo
 
 
 def _loggers() -> list[logging.Logger]:

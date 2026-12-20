@@ -306,8 +306,12 @@ delete_session_bindings() {
       if [[ "$kind" == role && "$name" == *-contain ]]; then
         uids=',"annotations":{"bladerunner.io/target-pod-uid":"0","bladerunner.io/owner-replicaset-uid":null,"bladerunner.io/owner-deployment-uid":null,"bladerunner.io/hpa-uid":null}'
       fi
-      echo "  $kind $name in $ns is deleted, but a finalizer holds it and its right; to let it go: kubectl -n $ns patch $kind $name --type=merge -p '{\"metadata\":{\"finalizers\":null$uids}}' --as=system:serviceaccount:$BR_NS:bladerunner-granter --as-group=system:masters" >&2
-      echo "    if an admission policy still refuses it: kubectl delete validatingadmissionpolicybinding bladerunner-session-$kind, the command again, and then apply the manifests of Bladerunner again" >&2
+      where=" in $ns" in_ns=" -n $ns"
+      if [[ "$kind" == clusterrolebinding ]]; then
+        where="" in_ns=""
+      fi
+      echo "  $kind $name$where is deleted, but a finalizer holds it and its right; to let it go: kubectl$in_ns patch $kind $name --type=merge -p '{\"metadata\":{\"finalizers\":null$uids}}' --as=system:serviceaccount:$BR_NS:bladerunner-granter --as-group=system:masters" >&2
+      [[ "$kind" == clusterrolebinding ]] || echo "    if an admission policy still refuses it: kubectl delete validatingadmissionpolicybinding bladerunner-session-$kind, the command again, and then apply the manifests of Bladerunner again" >&2
     else
       echo "  $kind $name in $ns: kubectl could not delete it (its error is above), or it keeps coming back: find what creates it" >&2
     fi

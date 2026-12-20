@@ -669,9 +669,9 @@ and never decide, promote or execute.
   quoted data, so that nobody in the namespace can write its text. A notice that fails is
   `operator_notice_failed`, and the action goes on. Nothing in the engine, nor in any other process of
   the deployment, waits for its log: every line, a library's or a traceback's too, goes to one bounded
-  queue that a thread of its own writes. A log that does not answer loses lines, as a suspect that
+  queue (4096 lines, or 4 Mi characters of long ones) that a thread of its own writes. A log that does not answer loses lines, as a suspect that
   makes the engine say many can cause: `log_lines_dropped` in the engine's `status` counts them, the
-  next line written says how many, and the evidence says so for a notice (`not_logged`) while it has
+  log says how many, and the evidence says so for a notice (`not_logged`) while it has
   room. A process that ends waits 2 s at most for its last lines. Limits: at most 256 a session are written (the
   last one says so, and the status still shows the last one told); after 200 changes of what a
   session's containments hold, doubts are not told any more, and a notice says so for each containment
