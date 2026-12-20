@@ -667,11 +667,16 @@ and never decide, promote or execute.
   cause to get its network back. It is written after the fact it tells, or just before the
   actuator, by the engine alone, with fixed codes; the names of other policies go in it as bounded,
   quoted data, so that nobody in the namespace can write its text. A notice that fails is
-  `operator_notice_failed`, and the action goes on; no action waits for the log, whose lines another
-  thread writes from a bounded queue: a log that does not answer loses lines, and the evidence says so
-  (`not_logged`) while it has room. Other lines of the engine's log are still written by whoever says them. Limits: at most 256 a session are written (the
-  last one says so, and the status still shows the last one told); after 200 changes of a containment
-  its doubts are not told any more, its losses are, and a notice says so (`doubts_not_told`); it reaches nobody outside the cluster (TASK-032), so an operator who
+  `operator_notice_failed`, and the action goes on. Nothing in the engine, nor in any other process of
+  the deployment, waits for its log: every line, a library's or a traceback's too, goes to one bounded
+  queue that a thread of its own writes. A log that does not answer loses lines, as a suspect that
+  makes the engine say many can cause: `log_lines_dropped` in the engine's `status` counts them, the
+  next line written says how many, and the evidence says so for a notice (`not_logged`) while it has
+  room. A process that ends waits 2 s at most for its last lines. Limits: at most 256 a session are written (the
+  last one says so, and the status still shows the last one told); after 200 changes of what a
+  session's containments hold, doubts are not told any more, and a notice says so for each containment
+  (`doubts_not_told`); a loss is told the first time, and one that went and comes back is not: it stays
+  `lost` in `containment`; it reaches nobody outside the cluster (TASK-032), so an operator who
   looks at neither the log nor the status knows nothing; `hunt status` and what `--request` says
   come through the controller, and one that is compromised can hide them: the engine's log and the
   sealed evidence do not depend on it. `sensor_left` is the controller's word, told once for each sensor and code, 16 at most.

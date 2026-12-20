@@ -846,7 +846,8 @@ written since its last turn, one batch at a time, checking the chain, and runs b
   `verification`, `code`, `contained`); when a proposal waits for a person (`signature_needed`); each loss
   and doubt of `recheck`; the end of a release; a sensor left in the pod; detectors that fail; and a
   proposal that no signature can run. One call leaves a line
-  for the log (`policy/log_lines.py`: a thread of its own writes it, so no action waits for the log), and writes the
+  for the log (`log_lines.py`: one bounded queue takes every line of each process, the libraries' too, and a
+  thread of its own writes it, so nothing waits for the log, nor does the process that ends), and writes the
   `operator_notice` event and `notice` of `session.status`. Its `todo` comes from the state the session is
   in, so it names only ways that the session takes, the pod to look at first; `release` only after a
   release that was not whole. It raises nothing. `Operations(notice=...)` is the hook

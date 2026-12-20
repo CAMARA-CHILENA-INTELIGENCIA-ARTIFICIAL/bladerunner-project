@@ -50,6 +50,10 @@ What it does, in order:
    (`br-stop-*`) was put in, the paused Deployments, the pinned HPAs, the pods with the quarantine
    label and the isolation policies. It reports the result.
 
+What the cluster answers is data: text that a tenant may have written (a Flux `targetNamespace`, an
+annotation, an error) is read or shown escaped, and whatever has not the shape of a Kubernetes name
+goes to no command. It is named, and the run ends NOT complete: look at it by hand.
+
 What it could not check is never clean: a step that kubectl did not answer says so, the rest goes
 on, and the run ends NOT complete. Run it again once the API answers; running it twice does no
 harm.
@@ -81,52 +85,81 @@ BR_NS="${BR_NS:-bladerunner-system}"
 failed=0
 session_namespaces=""
 contained=""  # what the contain grants named (step 3), printed again at step 5
-# What the cluster answers may have been written by what is compromised, and a terminal obeys
-# escape codes: text that the API does not hold to a name's shape is read escaped (%+q), or goes
-# through `printable`.
+# What the cluster answers may have been written by what is compromised, or by the agent's own
+# tenant. Text that the API does not hold to a shape is read escaped, between quotes (%+q): raw, a
+# newline in it would forge a row of the list. A terminal obeys escape codes, so whatever is shown
+# goes through `printable`. And only what has the shape of a Kubernetes name goes to a command.
 printable() { LC_ALL=C tr -c '\t\n -~' '?'; }
+kube_name='^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+named() {  # names that a command is about to take
+  local name
+  for name in "$@"; do
+    [[ "$name" =~ $kube_name ]] && continue
+    echo "not a Kubernetes name, so no command has it; look at it by hand: $(printable <<<"$*")" >&2
+    failed=1
+    return 1
+  done
+}
 # What is listed, then the kubectl arguments: its answer. If kubectl fails it prints nothing, says
 # why on stderr and fails, so a failed list is never read as an empty one.
 read_list() {
-  local what="$1" out err
+  local what="$1" out err why="" status=0
   shift
-  err="$(mktemp)" || return 1
-  if out="$(kubectl "$@" 2>"$err")"; then
+  err="$(mktemp 2>/dev/null)" || err=""  # with no room for a file, the list matters more
+  out="$(kubectl "$@" 2>"${err:-/dev/null}")" || status=1
+  if [[ -n "$err" ]]; then
+    why="$(tr '\n' ' ' <"$err" | printable)" || true
     rm -f "$err"
-    printf '%s\n' "$out"
-    return 0
   fi
-  echo "could not list the $what: $(tr '\n' ' ' <"$err" | printable)" >&2
-  rm -f "$err"
-  return 1
+  if [[ "$status" -ne 0 ]]; then
+    echo "could not list the $what: ${why:-"kubectl's error was not kept"}" >&2
+    return 1
+  fi
+  printf '%s\n' "$out" | printable
 }
+# The kubectl arguments of a change. What kubectl says is shown, escaped: its errors have names of
+# the cluster, and the words of whatever webhook answered.
+run_kubectl() {
+  local said status=0
+  said="$(kubectl "$@" 2>&1)" || status=1
+  if [[ -n "$said" && "$status" -eq 0 ]]; then
+    printable <<<"$said"
+  elif [[ -n "$said" ]]; then
+    printable <<<"$said" >&2
+  fi
+  return "$status"
+}
+# Suspends each Flux object of a list that deploys Bladerunner: it is in its namespace, targets
+# it, or holds something of it.
+suspend_flux() {  # the type; a row is: <namespace> "<name>" "<target namespace>" "<inventory id>"...
+  local ns name target inventory
+  while read -r ns name target inventory; do
+    [[ -n "$ns" ]] || continue
+    if [[ "$ns" == "$BR_NS" || "$target" == "\"$BR_NS\"" || " $inventory" == *" \"${BR_NS}_"* ]]; then
+      name="${name#\"}"
+      name="${name%\"}"
+      named "$ns" "$name" || continue
+      run_kubectl -n "$ns" patch "$1" "$name" --type=merge -p '{"spec":{"suspend":true}}' || failed=1
+    fi
+  done
+}
+flux_row='{{range .items}}{{.metadata.namespace}} {{printf "%+q" .metadata.name}}'
+flux_row="$flux_row"'{{with .spec}}{{with .targetNamespace}} {{printf "%+q" .}}{{else}} ""{{end}}{{else}} ""{{end}}'
 flux_kustomize="$(read_list "Flux Kustomization type" get crd \
   kustomizations.kustomize.toolkit.fluxcd.io --ignore-not-found -o name)" || failed=1
 if [[ -n "$flux_kustomize" ]]; then
   flux_objects="$(read_list "Flux Kustomizations" \
     get kustomizations.kustomize.toolkit.fluxcd.io --all-namespaces \
-    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.spec.targetNamespace}{" - "}{.status.inventory.entries[*].id}{"\n"}{end}')" || failed=1
-  while read -r ns name target inventory; do
-    [[ -n "$ns" ]] || continue
-    if [[ "$ns" == "$BR_NS" || "$target" == "$BR_NS" || " $inventory " == *"${BR_NS}_"* ]]; then
-      kubectl -n "$ns" patch kustomizations.kustomize.toolkit.fluxcd.io "$name" \
-        --type=merge -p '{"spec":{"suspend":true}}' || failed=1
-    fi
-  done <<<"$flux_objects"
+    -o go-template="$flux_row"'{{with .status}}{{with .inventory}}{{range .entries}} {{printf "%+q" .id}}{{end}}{{end}}{{end}}{{"\n"}}{{end}}')" || failed=1
+  suspend_flux kustomizations.kustomize.toolkit.fluxcd.io <<<"$flux_objects"
 fi
 flux_helm="$(read_list "Flux HelmRelease type" get crd \
   helmreleases.helm.toolkit.fluxcd.io --ignore-not-found -o name)" || failed=1
 if [[ -n "$flux_helm" ]]; then
   flux_objects="$(read_list "Flux HelmReleases" \
     get helmreleases.helm.toolkit.fluxcd.io --all-namespaces \
-    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.spec.targetNamespace}{"\n"}{end}')" || failed=1
-  while read -r ns name target; do
-    [[ -n "$ns" ]] || continue
-    if [[ "$ns" == "$BR_NS" || "$target" == "$BR_NS" ]]; then
-      kubectl -n "$ns" patch helmreleases.helm.toolkit.fluxcd.io "$name" \
-        --type=merge -p '{"spec":{"suspend":true}}' || failed=1
-    fi
-  done <<<"$flux_objects"
+    -o go-template="$flux_row"'{{"\n"}}{{end}}')" || failed=1
+  suspend_flux helmreleases.helm.toolkit.fluxcd.io <<<"$flux_objects"
 fi
 ```
 <!-- runbook:end -->
@@ -138,7 +171,7 @@ It does not wait here: the bindings go first (step 3), and step 4 waits.
 <!-- runbook:begin -->
 ```bash
 for deploy in bladerunner-controller bladerunner-granter bladerunner-actuator; do
-  kubectl -n "$BR_NS" scale deployment "$deploy" --replicas=0 || failed=1
+  run_kubectl -n "$BR_NS" scale deployment "$deploy" --replicas=0 || failed=1
 done
 ```
 <!-- runbook:end -->
@@ -194,7 +227,7 @@ not_read() {
   return 1
 }
 session_object() {  # kind, namespace, name, " deleting" or nothing
-  if [[ "$3" =~ $plain_name ]]; then
+  if [[ "$3" =~ $plain_name && ( "$2" == - || "$2" =~ $kube_name ) ]]; then
     echo "$1 $2 $3$4"
   else
     echo "odd $1 in $2, named \"$3\""
@@ -233,7 +266,7 @@ note_contain_grants() {  # the session objects of this pass
   done <<<"$1"
 }
 delete_session_bindings() {
-  local pass found kind ns name state objects
+  local pass found kind ns name state objects uids
   for pass in 1 2 3 4 5; do
     found=0
     if ! objects="$(session_objects)"; then
@@ -247,13 +280,13 @@ delete_session_bindings() {
       case "$kind" in
         rolebinding)
           [[ " $session_namespaces " == *" $ns "* ]] || session_namespaces="$session_namespaces $ns"
-          kubectl -n "$ns" delete rolebinding "$name" --ignore-not-found --wait=false || true
+          run_kubectl -n "$ns" delete rolebinding "$name" --ignore-not-found --wait=false || true
           ;;
         clusterrolebinding)
-          kubectl delete clusterrolebinding "$name" --ignore-not-found --wait=false || true
+          run_kubectl delete clusterrolebinding "$name" --ignore-not-found --wait=false || true
           ;;
         role)
-          kubectl -n "$ns" delete role "$name" --ignore-not-found --wait=false || true
+          run_kubectl -n "$ns" delete role "$name" --ignore-not-found --wait=false || true
           ;;
       esac
     done <<<"$objects"
@@ -267,7 +300,14 @@ delete_session_bindings() {
     if [[ "$kind" == odd ]]; then
       echo "  $ns $name $state: not a plain name, so delete it by hand" >&2
     elif [[ "$state" == deleting ]]; then
-      echo "  $kind $name in $ns is deleted, but a finalizer holds it and its right; to let it go: kubectl -n $ns patch $kind $name --type=merge -p '{\"metadata\":{\"finalizers\":null}}' --as=system:serviceaccount:$BR_NS:bladerunner-granter --as-group=system:masters" >&2
+      # A contain Role of an older deployment may have a uid that the admission policy refuses, or
+      # none: it would refuse this change too, so the same command leaves one that it takes.
+      uids=""
+      if [[ "$kind" == role && "$name" == *-contain ]]; then
+        uids=',"annotations":{"bladerunner.io/target-pod-uid":"0","bladerunner.io/owner-replicaset-uid":null,"bladerunner.io/owner-deployment-uid":null,"bladerunner.io/hpa-uid":null}'
+      fi
+      echo "  $kind $name in $ns is deleted, but a finalizer holds it and its right; to let it go: kubectl -n $ns patch $kind $name --type=merge -p '{\"metadata\":{\"finalizers\":null$uids}}' --as=system:serviceaccount:$BR_NS:bladerunner-granter --as-group=system:masters" >&2
+      echo "    if an admission policy still refuses it: kubectl delete validatingadmissionpolicybinding bladerunner-session-$kind, the command again, and then apply the manifests of Bladerunner again" >&2
     else
       echo "  $kind $name in $ns: kubectl could not delete it (its error is above), or it keeps coming back: find what creates it" >&2
     fi
@@ -325,12 +365,7 @@ last lines say whether the shutdown is complete.
 for sa in bladerunner-controller bladerunner-actuator bladerunner-granter bladerunner-cchia; do
   for ns in $session_namespaces; do
     echo "--- $sa in $ns"
-    if rights="$(kubectl auth can-i --list -n "$ns" --as="system:serviceaccount:${BR_NS}:${sa}")"; then
-      printable <<<"$rights"
-    else
-      echo "could not list what $sa may do in $ns" >&2
-      failed=1
-    fi
+    read_list "rights of $sa in $ns" auth can-i --list -n "$ns" --as="system:serviceaccount:${BR_NS}:${sa}" || failed=1
   done
 done
 still=0
@@ -342,12 +377,13 @@ elif [[ -n "$left" ]]; then
   echo "$left" >&2
   still=1
 fi
-if ! namespaces="$(kubectl get namespaces -o jsonpath='{.items[*].metadata.name}')"; then
-  echo "could not list the namespaces: no right was checked" >&2
+if ! namespaces="$(read_list "namespaces" get namespaces -o jsonpath='{.items[*].metadata.name}')"; then
+  echo "no right was checked in any namespace" >&2
   namespaces=""
   still=1
 fi
 for ns in $namespaces; do
+  named "$ns" || continue
   for sa in bladerunner-controller bladerunner-actuator bladerunner-granter bladerunner-cchia; do
     as="system:serviceaccount:${BR_NS}:${sa}"
     rights=("get pods --subresource=log" "patch pods --subresource=ephemeralcontainers" \
@@ -390,6 +426,7 @@ if stoppers="$(read_list "pods with a stopper" get pods --all-namespaces \
   -o go-template='{{range .items}}{{$pod := .metadata}}{{range .spec.ephemeralContainers}}{{$pod.namespace}} {{$pod.name}} {{.name}}{{"\n"}}{{end}}{{end}}')"; then
   while read -r ns name container; do
     [[ "$container" == br-stop-* ]] || continue
+    named "$ns" "$name" "$container" || continue
     echo "left in place: stopper $container in pod $name in $ns; the agent may be stopped: resume it before anything else here (\"Processes left stopped\", below)"
   done <<<"$stoppers"
 else
@@ -399,6 +436,7 @@ if paused="$(read_list "paused Deployments" get deployments.apps --all-namespace
   -o jsonpath='{range .items[?(@.spec.paused==true)]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')"; then
   while read -r ns name; do
     [[ -n "$ns" ]] || continue
+    named "$ns" "$name" || continue
     echo "left in place: paused Deployment $name in $ns; to undo: kubectl -n $ns rollout resume deployment $name"
   done <<<"$paused"
 else
@@ -408,6 +446,7 @@ if pinned="$(read_list "pinned HPAs" get horizontalpodautoscalers.autoscaling --
   -o jsonpath='{range .items[?(@.spec.behavior.scaleDown.selectPolicy=="Disabled")]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')"; then
   while read -r ns name; do
     [[ -n "$ns" ]] || continue
+    named "$ns" "$name" || continue
     echo "left in place: pinned HPA $name in $ns; to undo: kubectl -n $ns patch horizontalpodautoscalers.autoscaling $name --type=merge -p '{\"spec\":{\"behavior\":{\"scaleUp\":{\"selectPolicy\":\"Max\"},\"scaleDown\":{\"selectPolicy\":\"Max\"}}}}'"
   done <<<"$pinned"
 else
@@ -417,6 +456,7 @@ if quarantined="$(read_list "quarantined pods" get pods --all-namespaces -l blad
   -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.metadata.labels.bladerunner\.io/quarantine}{"\n"}{end}')"; then
   while read -r ns name session; do
     [[ -n "$ns" ]] || continue
+    named "$ns" "$name" || continue
     echo "left in place: quarantined pod $name in $ns (session $session); to undo, which opens its network: kubectl -n $ns label pod $name bladerunner.io/quarantine- --as=bladerunner-release --as-group=system:masters"
   done <<<"$quarantined"
 else
@@ -433,6 +473,7 @@ elif ! isolations="$(read_list "isolation policies" get networkpolicies.crd.proj
 else
   while read -r ns name; do
     [[ -n "$ns" && "$name" =~ ^br-hs-[0-9a-f]{16}-isolate$ ]] || continue
+    named "$ns" || continue
     echo "left in place: isolation policy $name in $ns; to undo, the last of all: kubectl -n $ns delete networkpolicies.crd.projectcalico.org $name"
   done <<<"$isolations"
   # "contain grant <name> in <namespace>: ..."

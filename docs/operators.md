@@ -187,19 +187,22 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   | `close` | it held: `hunt close` ends the session as contained |
   | `look_at_the_earlier_policies` | a policy evaluated before ours may let traffic through: read `earlier_policies` |
   | `release_when_the_incident_is_over` | it held, and nothing is urgent |
-  | `hunt_again` | this session cannot contain it: `hunt abort`, then `hunt start` on the pod that runs now (after `below_threshold`, change the policy first). Signing runs nothing and spends the signature |
-  | `undo_by_the_runbook` | the session closed, or its contain grant ended: it can undo nothing. Read `containment_active`, and [what stays in place](runbooks/emergency-shutdown.md#what-stays-in-place) |
+  | `hunt_again` | this session cannot contain it: `hunt abort`, then `hunt start` on the pod that runs now, and promote it (refused for the seconds that the granter takes to end the first one's right; after `below_threshold`, change the policy first). Signing runs nothing and spends the signature |
+  | `undo_by_the_runbook` | only after a release that was not whole, once the session's contain grant ended: it can undo nothing more. Undo the rest by hand: [what stays in place](runbooks/emergency-shutdown.md#what-stays-in-place) |
+  | `undo_by_the_runbook_when_the_incident_is_over` | nothing is urgent: it holds, or it may (read `containment_active`), and the session closed or its contain grant ended, so nothing of it can be released by signature. Once the incident is over, undo it as above |
 
   **A loss or a doubt is no reason to release.** `hunt release` gives the network back and wakes the
   agent, and whoever is contained, or may create policies in the namespace, can cause either. Look at
   the pod first, and release only once the incident is over.
   `hunt status` shows only the last notice, with the loss and the doubt that still stand (`still_lost`,
   `still_in_doubt`) if another notice came after them; `containment` and `release` next to it are the whole state. After some 200
-  changes of one containment, `doubts_not_told` says that no later doubt of it is told: follow
+  changes in a session, `doubts_not_told` says that no later doubt is told, nor a loss that went and
+  comes back, and it says so again for each containment that follows: look at
   `containment`. The last of the 256 notices that the evidence takes has `last_written`.
   Nothing reaches you outside the cluster yet (TASK-032): follow the log, or ask for the status.
   `operator_notice_failed` means that one did not get through: `not_written`, `channel_failed`, or
-  `not_logged` if the log is too slow (the evidence has it). The notice of an action whose session closed
+  `not_logged` if the log is too slow (the evidence has it; `log_lines_dropped` in the engine's `status`
+  counts every line lost so). The notice of an action whose session closed
   meanwhile is only in the log. A close by the deadline or the TTL is not told by a notice: look at
   `containment_active`.
 - `--request` (a promotion, a release or a proposal) prints on stderr what does not hold for sure

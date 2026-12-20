@@ -11,8 +11,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - The emergency-shutdown runbook reads what the contain Roles name before each pass that deletes them,
   not once: one that a compromised process asks for again while the runbook runs is named too. It
   ends NOT complete whenever kubectl does not answer one of its questions (a failed list of the pods
-  was read as "none left"), shows what the cluster says escaped, gives only plain names to a
-  command, names the pods with a stopper, and prints what is left in the order to undo it. The
+  was read as "none left"), shows what the cluster says, kubectl's errors included, escaped, gives only
+  plain names to a command (a Flux `targetNamespace` with a newline made it suspend another's
+  Kustomization), names the pods with a stopper, and prints what is left in the order to undo it. The
   admission policies refuse a finalizer on a session's Role or binding, and a uid that is not one.
 - The operator's notice (TASK-016, D41): `operator_notice` in the evidence, a line of the engine's log
   and `notice` in `hunt status`, for each action of rungs 1 and 2 that is authorized and that ended,
@@ -20,8 +21,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`earlier_policy_present` included), the end of a release, a sensor left in the pod, detectors that
   fail and a proposal that no signature can run, with what is left `todo`: to look at the pod first, and
   a release only after one that was not whole. One that fails is `operator_notice_failed`, and the action
-  goes on. No action waits for the log: its lines are written by another thread, and one that is dropped
-  is `operator_notice_failed` (`not_logged`). `--request` says on stderr
+  goes on. Nothing waits for the log: every line of each process goes through one bounded queue that
+  another thread writes, the lines dropped are counted (`log_lines_dropped` in the engine's `status`; a
+  notice's is `operator_notice_failed`, `not_logged`), and a process ends though its log is stuck. `--request` says on stderr
   what does not hold before anybody signs. No channel outside the cluster yet (TASK-032).
 - The arena's demo (`examples/arena_demo.md`, TASK-027), judged by its sealed evidence, and
   `scripts/verify.py --arena-only`. The `integration` CI job has 200 min.
