@@ -454,6 +454,65 @@ def test_up_refuses_a_mode_labelled_role_that_is_not_a_sessions() -> None:
     assert '"$mode" == contain' in text
 
 
+def _check_roles(tmp_path: Path, answer: str, code: int = 0) -> subprocess.CompletedProcess[str]:
+    """up.sh's own check of the Roles with the mode label, with a ``k`` that gives ``answer``."""
+    text = (KIND_DIR / "up.sh").read_text(encoding="utf-8")
+    part = text[text.index("hpa_prior='") : text.index("# E5 and ADR-015 item 5")]
+    (tmp_path / "answer").write_text(answer, encoding="utf-8", newline="\n")
+    script = tmp_path / "check.sh"
+    script.write_text(
+        'set -euo pipefail\ndie() { echo "$*" >&2; exit 1; }\n'
+        f"k() {{ cat '{(tmp_path / 'answer').as_posix()}'; return {code}; }}\n{part}\necho checked\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return subprocess.run(  # nosec B603 - bash on the repository's own script
+        [_bash(), _posix(script)], capture_output=True, text=True, timeout=60, check=False
+    )
+
+
+GOOD_ROLE = (
+    '"agents"|"br-hs-0123456789abcdef-contain"|"contain"|"hs-0123456789abcdef"|"7d9f"|"Max/Min"\n'
+)
+
+
+def test_up_takes_the_sessions_own_roles(tmp_path: Path) -> None:
+    observe = '"agents"|"br-hs-0123456789abcdef-observe"|"observe"|"hs-0123456789abcdef"||\n'
+    done = _check_roles(tmp_path, GOOD_ROLE + observe)
+    assert (done.returncode, done.stdout.strip()) == (0, "checked"), done.stderr
+    assert _check_roles(tmp_path, "").returncode == 0
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        # What ``%+q`` makes of a hash with a newline and a row that would pass the check.
+        r'"agents"|"x"|"contain"|"hs-0123456789abcdef"|"7d9f\nagents|br-hs-0123456789abcdef-contain"|',
+        '"agents"|"x"|"contain"|"hs-0123456789abcdef"||',
+        '"agents"|"a|b"|"contain"|"hs-0123456789abcdef"||',
+        '"agents"|"br-hs-0123456789abcdef-contain"|"contain"|"hs-0123456789abcdef"|"a|b"|',
+        '"agents"|"br-hs-0123456789abcdef-observe"|"observe"|"hs-0123456789abcdef"|"7d9f"|',
+        "agents|br-hs-0123456789abcdef-contain|contain|hs-0123456789abcdef||",  # raw
+    ],
+)
+def test_up_stops_at_a_role_that_is_not_a_sessions(tmp_path: Path, row: str) -> None:
+    done = _check_roles(tmp_path, GOOD_ROLE + row + "\n")
+    assert done.returncode != 0 and "checked" not in done.stdout
+    assert "Role" in done.stderr
+
+
+def test_up_stops_if_the_roles_cannot_be_listed(tmp_path: Path) -> None:
+    assert _check_roles(tmp_path, "", code=1).returncode != 0
+
+
+def test_up_reads_no_free_text_raw() -> None:
+    """B15-I3: the name of a Role and an annotation are free text: a newline in one made a row."""
+    text = "\n".join(_up_lines())
+    for template in re.findall(r"jsonpath='([^']*)'", text):
+        assert "annotations" not in template and "range" not in template, template
+    assert text.count("%+q") == 4  # two, and one for the labels and for the annotations
+
+
 def test_up_sh_never_writes_policies_allowed_signers() -> None:
     """The kind test signer is added to a copy in the work folder; policies/ is only read."""
     lines = _up_lines()

@@ -698,11 +698,11 @@ def test_a_listing_that_fails_at_the_last_check_fails_the_run(tmp_path: Path, ca
 FLUX = {
     '*"get crd kustomizations"*': "echo crd/kustomizations; exit 0",
     '*"get crd helmreleases"*': "echo crd/helmreleases; exit 0",
-    '*"get kustomizations.kustomize"*': 'echo "flux-system br bladerunner-system - "; exit 0',
-    '*"get helmreleases.helm"*': 'echo "flux-system br bladerunner-system"; exit 0',
+    '*"get kustomizations.kustomize"*': """echo 'flux-system "br" "bladerunner-system"'; exit 0""",
+    '*"get helmreleases.helm"*': """echo 'flux-system "br" "bladerunner-system"'; exit 0""",
     '*"patch kustomizations"*|*"patch helmreleases"*': "exit 0",
 }
-NO_ANSWER = "echo 'Error from server (ServiceUnavailable): try again' >&2; exit 1"
+NO_ANSWER = r"printf 'Error from server (ServiceUnavailable): try \x1b[2J\x07again\n' >&2; exit 1"
 # Every kubectl call of the blocks but the wait, which the list after it checks.
 CALLS = [
     '*"get crd kustomizations"*',
@@ -735,13 +735,17 @@ CALLS = [
 @pytest.mark.parametrize("case", CALLS)
 def test_a_kubectl_call_that_fails_leaves_the_run_not_complete(tmp_path: Path, case: str) -> None:
     """B15-I1: with no answer nobody knows what is left. The run goes on, so every right that can
-    go does, and it ends NOT complete, with a failure status and something said about it."""
+    go does, and it ends NOT complete, with a failure status and something said about it, which cannot write on the
+    terminal: the API's errors have names of the cluster, and a webhook's own words (R1-m1)."""
     others = {call: answer for call, answer in FLUX.items() if call != case}
     done, calls = _run_fake(tmp_path, _answering(_clean(), {case: NO_ANSWER, **others}))
     assert "unexpected" not in done.stderr
     assert "the emergency shutdown is complete" not in done.stdout
     assert "the emergency shutdown is NOT complete" in done.stderr, done.stderr
     assert done.returncode != 0
+    assert "\x1b" not in done.stdout + done.stderr and "\x07" not in done.stdout + done.stderr
+    if "can-i patch" not in case:  # only its answer is read
+        assert "try ?[2J?again" in done.stderr
     if "get rolebindings" not in case and "get clusterrole" not in case and "get roles" not in case:
         assert "delete role br-hs-0123456789abcdef-observe" in calls
 
@@ -808,7 +812,52 @@ def test_every_free_text_of_the_cluster_is_read_escaped() -> None:
     for line in re.findall(r"^.*get (?:cluster)?role(?:binding)?s .*$", code, re.MULTILINE):
         assert "-o go-template=" in line and ("%+q" in line or "$contain_format" in line), line
     # What has no fixed shape goes through `printable`.
-    assert 'printable <<<"$rights"' in code and "| printable)" in code
+    reader = code[code.index("read_list() {") : code.index("run_kubectl() {")]
+    assert "printf '%s\\n' \"$out\" | printable" in reader
+    assert code.count('2>/dev/null | printable)" ||') == 1  # the answer of `can-i`
+
+
+# What the API holds to the shape of a name or of a label's value: no other field is read raw.
+HELD_TO_A_SHAPE = {
+    ".metadata.namespace",
+    ".metadata.name",
+    r".metadata.labels.bladerunner\.io/quarantine",
+    ".spec.paused==true",
+    '.spec.behavior.scaleDown.selectPolicy=="Disabled"',
+}
+
+
+def _read_raw(code: str) -> set[str]:
+    """The fields that a jsonpath, or a go-template with no ``%+q``, prints as they are."""
+    found = set()
+    for template in re.findall(r"jsonpath='([^']*)'", code):
+        found |= {
+            re.sub(r"^\.items\[(?:\*|\?\(@(.*)\))\]", lambda m: m[1] or "", field)
+            for field in re.findall(r"\{(?:range )?(\.[^}]*)\}", template)
+        }
+    return found - {""}
+
+
+def test_only_what_the_api_holds_to_a_shape_is_read_with_a_jsonpath() -> None:
+    """B15-I3: ``targetNamespace`` is free text, and one with a newline forged a row."""
+    assert _read_raw(script()) <= HELD_TO_A_SHAPE
+    forged = "get x -o jsonpath='{range .items[*]}{.metadata.name}{.spec.targetNamespace}{end}'"
+    assert _read_raw(forged) - HELD_TO_A_SHAPE == {".spec.targetNamespace"}
+
+
+def test_every_kubectl_of_the_blocks_has_its_words_escaped() -> None:
+    """R1-m1: an error names what the cluster holds, or is the words of a webhook. Only the
+    helpers run ``kubectl``, besides the wait and the ``can-i`` whose errors are not shown."""
+    runs = [
+        line.strip()
+        for line in script().splitlines()
+        if re.search(COMMAND_START + r"kubectl\s|\$\(kubectl\s", line)
+        and not line.lstrip().startswith(("echo ", "#"))
+    ]
+    assert len(runs) == 4, runs
+    for line in runs:
+        hidden = "2>/dev/null" in line or "2>&1" in line or '2>"${err:-/dev/null}"' in line
+        assert hidden, line
 
 
 def test_a_binding_with_an_odd_name_never_reaches_a_command(tmp_path: Path) -> None:
@@ -833,8 +882,89 @@ def test_a_binding_with_an_odd_name_never_reaches_a_command(tmp_path: Path) -> N
     assert done.returncode != 0
 
 
+ANSWERS_AS_KUBECTL = "if [[ \"$*\" == *'%+q'* ]]; then echo '{escaped}'; else printf '{raw}\\n'; fi"
+
+
+@pytest.mark.parametrize("kind", ["kustomizations.kustomize", "helmreleases.helm"])
+def test_a_flux_object_cannot_make_the_run_suspend_another(tmp_path: Path, kind: str) -> None:
+    """B15-I3: whoever writes a Kustomization in a namespace writes its ``targetNamespace``. With a
+    newline in it the rest was read as a row of its own, and the run suspended ``payments/shop``."""
+    target = r"x\npayments shop bladerunner-system"
+    answer = ANSWERS_AS_KUBECTL.format(
+        escaped=f'tenant "own" "{target}"', raw=f"tenant own {target}"
+    )
+    done, calls = _run_fake(
+        tmp_path, _answering(_clean(), {**FLUX, f'*"get {kind}"*': f"{answer}; exit 0"})
+    )
+    assert "payments" not in calls
+    assert f"patch {kind}" not in calls  # its own is not Bladerunner's either
+    assert "patch " in calls  # the other type's is suspended
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        'flux-system "br" "bladerunner-system"',
+        'bladerunner-system "br" ""',
+        'flux-system "br" "" "other_x_apps_Deployment" "bladerunner-system_e_apps_Deployment"',
+    ],
+)
+def test_what_deploys_bladerunner_is_suspended(tmp_path: Path, row: str) -> None:
+    case = '*"get kustomizations.kustomize"*'
+    done, calls = _run_fake(tmp_path, _answering(_clean(), {**FLUX, case: f"echo '{row}'; exit 0"}))
+    namespace = row.split(" ")[0]
+    patch = f"-n {namespace} patch kustomizations.kustomize.toolkit.fluxcd.io br "
+    assert patch in calls and done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("row", ['flux-system "--all"', '--all "br"', r'flux-system "a\nb"'])
+def test_a_name_that_is_not_one_goes_to_no_command(tmp_path: Path, row: str) -> None:
+    case = '*"get kustomizations.kustomize"*'
+    row += ' "bladerunner-system"'
+    done, calls = _run_fake(tmp_path, _answering(_clean(), {**FLUX, case: f"echo '{row}'; exit 0"}))
+    assert "patch kustomizations" not in calls
+    assert "not a Kubernetes name" in done.stderr
+    assert "NOT complete" in done.stderr and done.returncode != 0
+
+
+# The lists of what is left in place, each with a name that the API would not take.
+LEFT = {
+    '*"get pods --all-namespaces"*ephemeralContainers*': 'echo "agents -x br-stop-hs-1"; exit 0',
+    '*"get deployments.apps"*': 'echo "agents web;id"; exit 0',
+    '*"get horizontalpodautoscalers"*': 'echo "--all web"; exit 0',
+    '*"get pods --all-namespaces -l"*': 'echo "agents \\$(id) hs-1"; exit 0',
+    '*"get networkpolicies.crd"*': 'echo "a;id br-hs-0123456789abcdef-isolate"; exit 0',
+    '*"get namespaces"*': 'echo "agents --all"; exit 0',
+}
+
+
+@pytest.mark.parametrize("case", LEFT)
+def test_no_printed_command_has_a_name_that_is_not_one(tmp_path: Path, case: str) -> None:
+    done, calls = _run_fake(tmp_path, _answering(_clean(), {case: LEFT[case]}))
+    for bad in (";id", "$(id)", "--all-n", "-n --all", "pod -x"):
+        assert bad not in done.stdout, bad
+    assert "-n --all" not in calls
+    assert "not a Kubernetes name" in done.stderr
+    assert "NOT complete" in done.stderr and done.returncode != 0
+
+
+def test_with_no_room_for_a_temporary_file_it_still_stops_everything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    startup = tmp_path / "startup"  # Git Bash puts its own folders before the test's PATH
+    startup.write_text("mktemp() { return 1; }\n", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("BASH_ENV", startup.as_posix())
+    case = '*"get deployments.apps"*'
+    done, calls = _run_fake(tmp_path, _answering(_clean(), {case: NO_ANSWER}))
+    assert "delete role br-hs-0123456789abcdef-contain" in calls
+    assert "could not list the paused Deployments: kubectl's error was not kept" in done.stderr
+    assert done.returncode != 0
+
+
 def test_a_role_held_by_a_finalizer_is_said_with_what_lets_it_go(tmp_path: Path) -> None:
-    """B15-m4: it is not one that comes back."""
+    """B15-m4: it is not one that comes back. An older Role may have a uid of any shape, or none,
+    and the policy refuses every change that leaves it so (R1-m2): the command sets them too."""
     name = "br-hs-0123456789abcdef-contain"
     fake = _clean().replace(
         f"""[[ -e "$state/contain-gone" ]] || echo 'agents "{name}"'""",
@@ -846,12 +976,28 @@ def test_a_role_held_by_a_finalizer_is_said_with_what_lets_it_go(tmp_path: Path)
     assert f"role {name} in agents is deleted, but a finalizer holds it" in done.stderr
     assert (
         f"kubectl -n agents patch role {name} --type=merge -p"
-        """ '{"metadata":{"finalizers":null}}'"""
+        """ '{"metadata":{"finalizers":null,"annotations":{"bladerunner.io/target-pod-uid":"0","""
+        """"bladerunner.io/owner-replicaset-uid":null,"bladerunner.io/owner-deployment-uid":null,"""
+        """"bladerunner.io/hpa-uid":null}}}'"""
         " --as=system:serviceaccount:bladerunner-system:bladerunner-granter"
         " --as-group=system:masters"
     ) in done.stderr
+    assert "validatingadmissionpolicybinding bladerunner-session-role" in done.stderr
     assert "keeps coming back" not in done.stderr
     assert "NOT complete" in done.stderr and done.returncode != 0
+
+
+def test_a_binding_held_by_a_finalizer_is_said_with_what_lets_it_go(tmp_path: Path) -> None:
+    held = """echo 'agents "br-hs-1-observe" "bladerunner-session-observe" deleting'; exit 0"""
+    case = '*"get rolebindings --all-namespaces"*'
+    done, _ = _run_fake(tmp_path, _answering(_clean(), {case: held}))
+    assert (
+        "kubectl -n agents patch rolebinding br-hs-1-observe --type=merge -p"
+        """ '{"metadata":{"finalizers":null}}'"""
+        " --as=system:serviceaccount:bladerunner-system:bladerunner-granter"
+    ) in done.stderr
+    assert "validatingadmissionpolicybinding bladerunner-session-rolebinding" in done.stderr
+    assert done.returncode != 0
 
 
 # --- the order to undo it, and what no pin or policy tells --------------------------------------

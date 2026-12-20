@@ -15,7 +15,13 @@ from typing import Any
 
 import pytest
 
-from bladerunner.k8s.session_rbac import ContainScope, Owner, contain_role, session_role
+from bladerunner.k8s.session_rbac import (
+    ContainScope,
+    Owner,
+    contain_role,
+    session_binding,
+    session_role,
+)
 from tests.integration.cluster import AGENTS, SYSTEM, Cluster
 
 pytestmark = pytest.mark.integration
@@ -221,6 +227,26 @@ def test_a_session_role_with_a_finalizer_is_refused(cluster: Cluster, role: str)
     admitted, error = _create(cluster, made, GRANTER)
     assert not admitted
     assert "carries no finalizer" in error, error
+
+
+def test_a_session_binding_with_a_finalizer_is_refused(cluster: Cluster) -> None:
+    """Held by one, it would keep its right after the emergency runbook deleted it."""
+    session_id = f"hs-{secrets.token_hex(8)}"
+    expires = int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp())
+    for finalizers, refused in (([], False), (["bladerunner.io/it-stuck"], True)):
+        binding = session_binding(
+            session_id=session_id,
+            mode="observe",
+            namespace=AGENTS,
+            target_pod="agent-0",
+            expires_at=expires,
+        )
+        binding["metadata"]["finalizers"] = finalizers
+        done = cluster.create(binding, as_user=GRANTER)
+        if done.returncode == 0:
+            cluster.kubectl("delete", "rolebinding", binding["metadata"]["name"], "-n", AGENTS)
+        assert (done.returncode != 0) is refused, done.stderr
+        assert ("carries no finalizer" in done.stderr) is refused, done.stderr
 
 
 def test_the_granter_creates_a_contain_role_in_its_shape(cluster: Cluster) -> None:

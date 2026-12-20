@@ -36,11 +36,15 @@ import pytest
 import yaml
 
 from bladerunner.k8s.session_rbac import (
+    ContainScope,
+    Owner,
     binding_name,
+    contain_role,
     is_session_ref,
     is_session_role,
     isolation_name,
     role_name,
+    session_binding,
 )
 from tests.integration.cluster import AGENTS, CONTEXT, SYSTEM, Cluster, tool
 from tests.integration.conftest import Pods
@@ -57,6 +61,12 @@ from tests.integration.contain import (
 )
 from tests.integration.test_cli_hunt_kind import _until, ctl
 from tests.integration.test_rungs_kind import Hunt, hunt, policy, urls
+from tests.integration.test_session_role_kind import HOSTILE_UID
+from tests.integration.test_without_a_policy_binding_kind import (
+    _self_binding,
+    _wildcard,
+    _without_binding,
+)
 from tests.integration.workloads import (
     SHARED,
     UNTOUCHED,
@@ -444,6 +454,102 @@ def test_the_runbook_leaves_no_contain_right(
         assert pod["metadata"]["labels"]["bladerunner.io/quarantine"] == session_id
     finally:
         remove_session(cluster, session_id)
+
+
+def _of_an_older_deployment(session_id: str, uid: str | None) -> dict[str, Any]:
+    """A contain Role with a finalizer, whose target's uid no admission policy checked."""
+    role = contain_role(
+        session_id=session_id,
+        namespace=AGENTS,
+        scope=ContainScope(pod=Owner("agent-0", "0b5e7f9a-1111-4222-8333-944455556666")),
+        expires_at=int(time.time()) + 3600,
+    )
+    role["metadata"]["finalizers"] = [STUCK]
+    annotations = role["metadata"]["annotations"]
+    if uid is None:
+        del annotations["bladerunner.io/target-pod-uid"]
+    else:
+        annotations["bladerunner.io/target-pod-uid"] = uid
+    return role
+
+
+def test_what_a_finalizer_holds_is_let_go_by_the_command_that_the_runbook_prints(
+    cluster: Cluster, restored: None, tmp_path: Path
+) -> None:
+    """R1-m2 of b15. The admission policies refuse a finalizer, so what has one is older than they
+    are, and so may its uid be: hostile, or not there. The policies are in force when the runbook
+    runs, and they take the change that its command makes."""
+    sessions = [f"hs-{secrets.token_hex(8)}" for _ in range(3)]
+    roles = [
+        _of_an_older_deployment(sessions[0], HOSTILE_UID),
+        _of_an_older_deployment(sessions[1], None),
+    ]
+    binding = session_binding(
+        session_id=sessions[2],
+        mode="contain",
+        namespace=AGENTS,
+        target_pod="agent-0",
+        expires_at=int(time.time()) + 3600,
+    )
+    binding["metadata"]["finalizers"] = [STUCK]
+    held = [
+        *(("role", role["metadata"]["name"]) for role in roles),
+        ("rolebinding", binding["metadata"]["name"]),
+    ]
+    probe = f"it-runbook-{secrets.token_hex(4)}"
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    path = tmp_path / "runbook.sh"
+    path.write_text(script(), encoding="utf-8", newline="\n")
+
+    def run() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # nosec B603 - bash on the runbook's blocks
+            [_bash(), "-euo", "pipefail", path.as_posix()],
+            env=_runbook_env(cluster, folder),
+            capture_output=True,
+            text=True,
+            timeout=900,
+            check=False,
+        )
+
+    try:
+        with _without_binding(cluster, "bladerunner-session-role", _wildcard(probe)):
+            for role in roles:
+                made = cluster.create(role, as_user=GRANTER)
+                assert made.returncode == 0, made.stderr
+        assert cluster.create(_wildcard(probe)).returncode == 0
+        with _without_binding(cluster, "bladerunner-session-rolebinding", _self_binding(probe)):
+            made = cluster.create(binding, as_user=GRANTER)
+            assert made.returncode == 0, made.stderr
+        cluster.kubectl("delete", "role", probe, "-n", AGENTS)
+        done = run()
+        assert done.returncode != 0 and "NOT complete" in done.stderr, done.stdout
+        assert "\x1b" not in done.stdout + done.stderr
+        assert r'pod-uid="0b\x1b[2J\nagents br-hs-aaaaaaaaaaaaaaaa-contain pod=innocent"' in (
+            done.stdout
+        )
+        for kind, name in held:
+            said = re.search(
+                rf"{kind} {name} in {AGENTS} is deleted, .* to let it go: (kubectl .*)",
+                done.stderr,
+            )
+            assert said, done.stderr
+            assert present(cluster, kind, name)
+            _undo(cluster, folder, said[1])
+            _until(lambda k=kind, n=name: not present(cluster, k, n), 30, f"{name} to go")
+        again = run()
+        assert again.returncode == 0, again.stdout + again.stderr
+    finally:
+        cluster.kubectl("delete", "role", probe, "-n", AGENTS, "--ignore-not-found")
+        for kind, name in held:
+            if present(cluster, kind, name):
+                uid = {"bladerunner.io/target-pod-uid": "0"} if kind == "role" else {}
+                patch = {"metadata": {"finalizers": None, "annotations": uid}}
+                cluster.kubectl(
+                    "patch", kind, name, "-n", AGENTS, "--type=merge", "-p", json.dumps(patch),
+                    f"--as={GRANTER}", "--as-group=system:masters", check=False,
+                )  # fmt: skip
+                cluster.kubectl("delete", kind, name, "-n", AGENTS, "--ignore-not-found")
 
 
 @pytest.fixture
