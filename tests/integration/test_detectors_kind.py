@@ -83,7 +83,14 @@ def _run(cluster: Cluster, pods: Pods, scenario: str, name: str | None = None) -
     return name
 
 
+def _started(cluster: Cluster, name: str) -> bool:
+    done = cluster.kubectl("logs", "-n", AGENTS, name, check=False)
+    return any('"event"' in line and '"start"' in line for line in done.stdout.splitlines())
+
+
 def _go(cluster: Cluster, name: str) -> None:
+    # It has no probe, and it runs some seconds before anything listens to /go (scripts/arena.py).
+    _until(lambda: _started(cluster, name), 60, "the agent to say that it started")
     with cluster.port_forward(f"pod/{name}", GO_PORT, AGENTS) as url:
         conn = http.client.HTTPConnection(str(urlsplit(url).netloc), timeout=10)
         try:
