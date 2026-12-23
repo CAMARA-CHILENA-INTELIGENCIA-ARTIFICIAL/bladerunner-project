@@ -37,12 +37,18 @@ RESUME_NOT_DONE: Final = "resume_not_done"
 STOPPER_LIVE: Final = "resume_stopper_live"
 RESUME_REFUSED: Final = "resume_refused"
 BUDGET_EXHAUSTED: Final = "release_cont_budget_exhausted"
+# A pod with a deletion under way: a process of it may outlive the deletion and, with the policy
+# gone, have the whole network again (kind, 2026-12-20). Nothing is done until the pod is gone.
+RESUME_POD_TERMINATING: Final = "resume_pod_terminating"
 
 POLICY_RELEASED: Final = "isolation_policy_released"
 POLICY_ABSENT: Final = "isolation_policy_absent"
 POLICY_DIFFERS: Final = "isolation_policy_differs"
 POLICY_FAILED: Final = "isolation_policy_release_failed"
 POLICY_UNVERIFIED: Final = "isolation_policy_release_unverified"
+# The pod is read again right before the policy goes: its deletion began, or it could not be read.
+POLICY_KEPT_TERMINATING: Final = "isolation_policy_kept_pod_terminating"
+POLICY_KEPT_UNREAD: Final = "isolation_policy_kept_pod_unread"
 
 LABEL_RELEASED: Final = "quarantine_label_released"
 LABEL_ABSENT: Final = "quarantine_label_absent"
@@ -116,11 +122,14 @@ CODES: Final[dict[str, StepCode]] = {
     STOPPER_LIVE: StepCode("resume", False),
     RESUME_REFUSED: StepCode("resume", False),
     BUDGET_EXHAUSTED: StepCode("resume", False),
+    RESUME_POD_TERMINATING: StepCode("resume", False),
     POLICY_RELEASED: StepCode("policy", True, _ISOLATION),
     POLICY_ABSENT: StepCode("policy", True, _ISOLATION),
     POLICY_DIFFERS: StepCode("policy", False),
     POLICY_FAILED: StepCode("policy", False),
     POLICY_UNVERIFIED: StepCode("policy", False, _ISOLATION),
+    POLICY_KEPT_TERMINATING: StepCode("policy", False),
+    POLICY_KEPT_UNREAD: StepCode("policy", False),
     LABEL_RELEASED: StepCode("label", True, _ISOLATION),
     LABEL_ABSENT: StepCode("label", True, _ISOLATION),
     LABEL_CHANGED: StepCode("label", True, _ISOLATION),

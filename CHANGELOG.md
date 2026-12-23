@@ -96,6 +96,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   shows `release`. The admission policy `bladerunner-hpa-pin` admits the HPA's pin only from the
   values the granter wrote into the contain Role, and its return only to them. Kind tests K10 and K11
   (`tests/integration/test_release_kind.py`).
+  A pod with a deletion under way keeps its isolation until it is gone from the API
+  (`resume_pod_terminating`; the pod is read again right before the policy goes,
+  `isolation_policy_kept_pod_terminating` or `..._pod_unread`): in kind, a process whose main
+  thread ended outlived its pod's deletion, and with the pod in `Terminating` and the policy gone
+  its open connection had the whole network again. The runbook says how to end it from the node.
   After its review: a pin whose answer was lost is never taken for absent (`uncertain` in the order);
   an HPA with one direction still held is not free (`hpa_partly_disabled`);
   a deleted record has its own code (`*_record_missing`); a change of the replicas or of the HPA's

@@ -29,7 +29,13 @@ release that is repeated writes only what is left.
    the pins it may have with no answer (``uncertain``): held and with no record, those are not done.
 
 A pod that is gone or was replaced (another uid) has nothing to resume nor a label: both steps are
-``not_applicable`` and the rest goes on.
+``not_applicable`` and the rest goes on. A pod with a deletion under way is not released at all
+(``resume_pod_terminating``), and the pod is read again right before the policy goes
+(``isolation_policy_kept_pod_terminating``, or ``..._pod_unread`` when the read fails): a process
+whose main thread ended can outlive the deletion, and with the pod in ``Terminating`` and the
+policy gone its open connection had the whole network again (kind, 2026-12-20). Once the pod is
+gone from the API its processes had no network with the policy or without it, and the release
+goes on; a person who finds the pod stuck in ``Terminating`` follows the runbook.
 """
 
 from __future__ import annotations
@@ -87,6 +93,10 @@ def release_steps(
     resume = _Resume(cluster, order.session_id, notes, image, wait_s, pause, clock)
     if not done(resume.run(signal=what.signal)):
         return False
+    kept = _deleting(cluster)
+    if kept is not None:
+        note(kept)
+        return False
     if not done(_policy(cluster)) or not done(_label(cluster, order.session_id)):
         return False
     if not done(_gitops(cluster, order, note)):
@@ -111,6 +121,22 @@ def release_steps(
 
 def _dict(value: object) -> dict[str, Any]:
     return value if type(value) is dict else {}
+
+
+def _terminating(pod: dict[str, Any]) -> bool:
+    return _dict(pod.get("metadata")).get("deletionTimestamp") is not None
+
+
+def _deleting(cluster: ScopedCluster) -> str | None:
+    """Why the policy is kept, read right before it goes: the pod's deletion began, or the pod
+    could not be read. None when it is not being deleted, or is gone from the API."""
+    try:
+        pod = cluster.read_pod()
+    except ObjectGone:
+        return None
+    except KubeError:
+        return codes.POLICY_KEPT_UNREAD
+    return codes.POLICY_KEPT_TERMINATING if _terminating(pod) else None
 
 
 # --- the resume ------------------------------------------------------------------------------
@@ -165,6 +191,8 @@ class _Resume:
 
     def _run(self, signal: bool) -> str:
         pod = self._cluster.read_pod()
+        if _terminating(pod):  # whatever its phase: a process of it may outlive it
+            return codes.RESUME_POD_TERMINATING
         if _dict(pod.get("status")).get("phase") in stopper.ENDED_PHASES:
             return codes.RESUME_NOT_APPLICABLE
         conts = self._ours(stopper.ephemeral_states(pod), stopper.CONT)

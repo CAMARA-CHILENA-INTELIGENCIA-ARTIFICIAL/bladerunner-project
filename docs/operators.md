@@ -298,7 +298,11 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   The actuator resumes the agent, deletes the isolation policy, removes the quarantine label and
   puts the Deployment and the HPA back to the values in the evidence, in that order, and stops at
   the first step whose effect it does not see. A Deployment paused before the session stays
-  paused. If the pod was replaced, the steps that need it are `*_not_applicable`.
+  paused. If the pod was replaced, the steps that need it are `*_not_applicable`. A pod with a
+  deletion under way keeps its isolation until it is gone from the API (`resume_pod_terminating`,
+  or `isolation_policy_kept_pod_terminating` when the deletion began during the release): a
+  process can outlive its pod's deletion, and lifting the policy then gives it the network back.
+  The runbook says how to find and end it from the node ("When `hunt release` ends partial").
   Where the record of a pin was deleted the evidence's value is restored all the same, with
   `*_record_missing`: that may remove a pause the owner put there since on purpose. A pin whose
   answer was lost, on an object still held, is never taken for absent: the release is partial.

@@ -478,7 +478,7 @@ else
   while read -r ns name; do
     [[ -n "$ns" && "$name" =~ ^br-hs-[0-9a-f]{16}-isolate$ ]] || continue
     named "$ns" || continue
-    echo "left in place: isolation policy $name in $ns; to undo, the last of all: kubectl -n $ns delete networkpolicies.crd.projectcalico.org $name"
+    echo "left in place: isolation policy $name in $ns; to undo, the last of all and never while a pod it isolates is still listed (in Terminating too: \"When hunt release ends partial\", below): kubectl -n $ns delete networkpolicies.crd.projectcalico.org $name"
   done <<<"$isolations"
   # "contain grant <name> in <namespace>: ..."
   while read -r _ _ name _ ns _; do
@@ -607,6 +607,17 @@ is not done twice. These need a person:
   with the command above and sign a new release. If it is theirs, remove it all the same, sign the
   release, and set it again once it is complete; Flux reconciles the object meanwhile, so agree on
   the moment with the owner.
+- `resume_pod_terminating`, `isolation_policy_kept_pod_terminating`: the pod has a deletion under
+  way, and the release keeps the isolation until the pod is gone from the API. A process whose main
+  thread ended can outlive the deletion of its pod: in kind, with the pod in `Terminating` and the
+  policy removed, its open connection had the whole network again (2026-12-20). Do not remove the
+  isolation policy by hand while the pod is listed. Read the processes from the pod's node, as in
+  "Processes left stopped" (`ps -L -U "$AGENT_UID" -o pid=,lwp=,stat=`): a line in state `Z` or
+  `Zl` with live threads is such a process. End it from the node (`kill -9` of its pid), check that
+  `crictl ps -a` lists no container of the pod, wait until `kubectl -n "$NS" get pod "$POD"`
+  answers `NotFound`, and sign a new release: it then answers `resume_not_applicable` and does the
+  rest. `isolation_policy_kept_pod_unread` is the same with a read that failed: sign again once the
+  API answers.
 - `isolation_policy_differs`: someone changed the session's policy. The release does not delete
   what it does not recognize. Find out who did it, then delete it by hand with the command above.
 - `contain_not_granted` (in `release_rejected`, with the session still open): the pod was replaced

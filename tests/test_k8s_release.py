@@ -566,6 +566,65 @@ def test_a_pod_that_ended_has_nothing_to_resume() -> None:
     assert LABEL not in spy.metadata(POD_PATH)["labels"]
 
 
+@pytest.mark.parametrize("phase", ["Running", "Failed"])
+def test_a_pod_being_deleted_keeps_its_isolation_until_it_is_gone(phase: str) -> None:
+    """A process may outlive its pod's deletion: with the pod in Terminating, lifting the policy
+    gave its open connection back the whole network (kind, 2026-12-20). Nothing is written."""
+    spy = Cluster()
+    spy.metadata(POD_PATH)["deletionTimestamp"] = "2026-12-20T10:00:00Z"
+    spy.objects[POD_PATH]["status"]["phase"] = phase  # type: ignore[index]
+    outcome = released(spy)
+    assert outcome == Outcome(False, "release_not_complete", ("resume_pod_terminating",))
+    assert steps(outcome) == [("resume_pod_terminating", False)]
+    assert spy.writes() == []
+    assert POLICY_PATH in spy.objects
+
+
+def test_a_pod_whose_deletion_starts_after_its_resume_keeps_its_isolation() -> None:
+    """The pod is read again just before the policy goes: a deletion that began meanwhile keeps
+    it, with a code of the policy's step."""
+    spy = Cluster()
+    spy.resumes = [RUNNING, ended(0, "11:00:00", "11:00:01")]
+
+    def before(method: str, path: str) -> None:
+        if method == "GET" and path == POD_PATH and len(spy.resumes) == 1:
+            spy.metadata(POD_PATH)["deletionTimestamp"] = "2026-12-20T10:00:00Z"
+
+    spy.before = before
+    outcome = released(spy)
+    assert not outcome.ok
+    assert steps(outcome) == [
+        ("resume_unverified", True),
+        ("isolation_policy_kept_pod_terminating", False),
+    ]
+    read = vocabulary.read_steps(outcome.notes)
+    assert read is not None and "isolation" not in read.lifted
+    assert ("DELETE", POLICY_PATH) not in spy.writes()
+
+
+def test_a_pod_that_cannot_be_read_before_the_policy_goes_keeps_its_isolation() -> None:
+    spy = Cluster()
+    _queued(spy, 3, KubeError("lost"))  # the wait, the read after exit 0, then this one
+    outcome = released(spy)
+    assert steps(outcome) == [
+        ("resume_unverified", True),
+        ("isolation_policy_kept_pod_unread", False),
+    ]
+    assert POLICY_PATH in spy.objects
+    assert ("DELETE", POLICY_PATH) not in spy.writes()
+
+
+def test_a_pod_that_is_gone_before_the_policy_goes_is_released_as_any_other() -> None:
+    """Gone from the API, its processes had no network with the policy or without it (kind)."""
+    spy = Cluster()
+    _queued(spy, 3, contain.ObjectGone("pod", "GET"))
+    outcome = released(spy)
+    assert [code for code, _ in steps(outcome)][:2] == [
+        "resume_unverified",
+        "isolation_policy_released",
+    ]
+
+
 def test_a_pod_its_replicaset_let_go_of_is_still_the_one_that_was_contained() -> None:
     """A pod whose labels were changed has no controller any more: its name and uid are the
     order's, so it is released as any other."""
