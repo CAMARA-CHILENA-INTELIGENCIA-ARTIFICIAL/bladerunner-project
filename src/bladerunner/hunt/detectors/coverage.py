@@ -24,6 +24,10 @@ word: the ``sensors_ready`` transition names the open's sensor, and an ``AVAILAB
 rest of it, a later ``AVAILABLE`` of the same name does not lift it; ``UNAVAILABLE`` ends it. Only
 a new name starts again. What the sensor says of itself (``(pod, sensor_report)``) starts nothing
 and proves nothing; a word of its own that is not ``AVAILABLE`` is a gap.
+
+The sensor's cap on destinations used again (``REPEAT_CAP``) is a gap only in a window with a
+release: each was reported before, so with none nothing went by unseen, and after one the same
+attack may have no event.
 """
 
 from __future__ import annotations
@@ -42,6 +46,8 @@ HEARTBEAT_TIMEOUT_S = 90  # as the stream's reader: three of the sensor's
 MAX_HEARTBEAT_TIMEOUT_S = 3600
 MAX_CITATIONS = 32  # of a coverage report: room is left in a verdict for what a detector saw
 MAX_ARGV_ITEMS = 256  # as many as the pod sensor keeps
+REPEAT_CAP = "repeat cap reached"  # how the sensor's report of it starts (``podsensor.sensor``)
+REPEAT_CAP_REACHED = "repeat_cap_reached"
 _AVAILABLE, _DEGRADED, _UNAVAILABLE = "AVAILABLE", "DEGRADED", "UNAVAILABLE"
 _SESSION = "session"
 _DETECTORS = "detectors"
@@ -149,6 +155,13 @@ def assess(
     return CoverageReport(coverage, tuple(sorted(state.gaps)), state.citations(), assessed, proven)
 
 
+def is_repeat_cap(event: ReadEvent) -> bool:
+    """Whether the sensor says here that destinations used again wait to be reported."""
+    if (event.source, event.type) != _REPORT:
+        return False
+    return (quoted(fields_of(event).get("reason")) or "").startswith(REPEAT_CAP)
+
+
 def ready_sensor(event: ReadEvent) -> tuple[str, str | None] | None:
     """The sensor that the session's ``sensors_ready`` names and the uid of its pod (None if the
     engine did not know it), or None for any other event."""
@@ -173,6 +186,8 @@ class _State:
         self.proven: list[ReadEvent] = []
         self.latest: int | None = None
         self.undated = False
+        self.capped: ReadEvent | None = None  # the first report of the cap on repeated uses
+        self.released = False
 
     def gap(self, code: str, event: ReadEvent) -> None:
         self.gaps.setdefault(code, []).append(event)
@@ -201,6 +216,7 @@ class _State:
     def _session(self, event: ReadEvent) -> None:
         if event.type in _LOST_TYPES:
             self.gap("evidence_lost", event)
+        self.released = self.released or event.type == "release_started"
         ready = ready_sensor(event)
         if ready is not None and ready[0] not in self.generations:
             self._start(ready[0], event)
@@ -256,12 +272,16 @@ class _State:
         if (event.source, event.type) == HEARTBEAT:
             self._heartbeat(event)
         elif (event.source, event.type) == _REPORT:
+            if self.capped is None and is_repeat_cap(event):
+                self.capped = event
             said = quoted(fields_of(event).get("status"))
             if said != _AVAILABLE:
                 self.gap("sensor_unavailable" if said == _UNAVAILABLE else "sensor_degraded", event)
 
     def prove(self, first: ReadEvent) -> None:
         timeout_us = self.timeout_us
+        if self.released and self.capped is not None:
+            self.gap(REPEAT_CAP_REACHED, self.capped)
         if not self.generations:
             self.gap("no_sensor_attached", first)
         chain, beat, last = self.proofs, self.beat, self.last

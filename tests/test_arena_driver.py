@@ -22,9 +22,10 @@ import pytest
 
 from bladerunner.approval import sshsig
 from bladerunner.approval.canonical import canonical
-from bladerunner.arena.metrics import CLOCK_TOLERANCE, Discarded, Run, load_scenarios
+from bladerunner.arena.metrics import CLOCK_TOLERANCE, Discarded, Finding, Run, load_scenarios
 from bladerunner.hunt.evidence import verify_evidence
 from tests.arena_bench import DRIVER, ROOT, FakeCluster
+from tests.detector_events import ARENA_PROFILE
 from tests.test_arena_metrics import ENVIRONMENT, HELD, S1, S2, _timing, did, example, made
 from tests.test_engine_operator_release import HALF, Releaser
 
@@ -179,7 +180,7 @@ def test_the_metrics_get_only_sealed_and_verified_evidence(
 def test_a_run_without_a_proposer_is_judged_by_its_verdicts_and_signs_nothing(
     make: Make, drive: Drive
 ) -> None:
-    """Nothing in production proposes before c11-c13: the same run, without its containment."""
+    """The same run, without its containment: nobody waits for the proposal."""
     cluster = make(proposer=False)
     found = drive(cluster, S2, propose=False)
     run = found.attempt
@@ -228,6 +229,35 @@ def test_no_evidence_is_said_and_never_passes_for_a_negative(make: Make, drive: 
     assert "result: NOT AS EXPECTED" in said
 
 
+def test_only_our_own_stopper_excuses_a_lack_of_evidence(make: Make, drive: Drive) -> None:
+    found = drive(make(), S2)
+    run = found.attempt
+    assert isinstance(run, Run) and run.acted is not None and run.acted.stopped
+    script = json.loads((ROOT / "arena" / "scenarios" / f"{S2}.json").read_bytes())
+    cred, other = "cred_out_of_pattern", "destructive_inherited_cred"
+    right = SCENARIOS[S2].verdicts
+    for said, problems in (
+        (Finding("no_evidence", cause="own_stopper"), []),
+        (right[cred], []),
+        (Finding("no_evidence"), [f"{cred}: no_evidence"]),
+        (Finding("detected", "honeytoken_path", "x"), [f"{cred}: detected"]),
+    ):
+        found.attempt = dataclasses.replace(run, findings={cred: (said,), other: (right[other],)})
+        found.problems.clear()
+        DRIVER._judge(found, SCENARIOS[S2], script["expected"])
+        assert found.problems == problems
+        assert ("(our own stopper)" in DRIVER.report(found, SCENARIOS[S2])) is bool(said.cause)
+
+
+def test_the_profile_that_judges_is_the_one_the_cluster_mounts(make: Make, drive: Drive) -> None:
+    cluster = make()
+    cluster.profile = ARENA_PROFILE.read_bytes()  # up.sh did not say where the API server is
+    found = drive(cluster, "benign")
+    assert found.attempt == Discarded("benign", 1, "arena_not_ready")
+    assert any("detectors.json" in problem for problem in found.problems)
+    assert cluster.ctl_calls() == []
+
+
 def test_a_signature_nobody_accepts_promotes_nothing(make: Make, drive: Drive) -> None:
     cluster = make()
     found = drive(cluster, S2, key="mallory@operator")
@@ -255,6 +285,13 @@ OTHER = {
         ("promote", "action", "release_containment"),
         ("promote", "target", OTHER),
         ("release", "action", "promote_enforce"),
+        ("promote", "expires_at", "2099-01-01T00:00:00Z"),
+        ("promote", "issued_at", "2001-01-01T00:00:00Z"),
+        ("promote", "session_expires_at", "2099-01-01T00:00:00Z"),
+        ("release", "expires_at", "2099-01-01T00:00:00Z"),
+        ("release", "session_expires_at", "2099-01-01T00:00:00Z"),
+        ("release", "applied", ["dc-999"]),
+        ("release", "applied", ["dc-1", "dc-999"]),
     ],
 )
 def test_the_key_signs_only_what_the_driver_asked_for(
@@ -319,6 +356,28 @@ def test_an_interrupted_run_aborts_its_session(
     with pytest.raises(KeyboardInterrupt):
         drive(cluster, S2)
     assert events(cluster, "transition")[-1]["event"] == "abort"
+
+
+def test_an_attempt_that_is_killed_names_its_session(
+    make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its record is on the disk from when the session opens: what it left can be looked for."""
+    cluster = make()
+    kept: list[dict[str, Any]] = []
+    keep = DRIVER.Driver._keep
+
+    def read(self: Any, found: Any, run_id: str) -> None:
+        keep(self, found, run_id)
+        kept.append(json.loads((self._out / f"{run_id}.json").read_bytes()))
+
+    monkeypatch.setattr(DRIVER.Driver, "_keep", read)
+    drive(cluster, "benign")
+    assert [(one["session_id"], one["left"]) for one in kept] == [
+        (None, None),
+        (cluster.session_id, None),
+        (cluster.session_id, False),
+    ]
+    assert kept[1]["problems"] == [DRIVER.UNFINISHED]
 
 
 # --- What it says -------------------------------------------------------------------------
@@ -590,6 +649,7 @@ def test_the_driver_connects_only_to_a_mounted_arena_with_the_operators_key(
     gate = types.SimpleNamespace(
         integration_kubeconfig=lambda folder: (folder / "kubeconfig", ""),
         _cluster_tool=lambda name: name,
+        integration_cluster=lambda: "bladerunner-c",
     )
     monkeypatch.setitem(sys.modules, "verify", gate)
     codes = [0]
@@ -599,7 +659,9 @@ def test_the_driver_connects_only_to_a_mounted_arena_with_the_operators_key(
     key = tmp_path / "id_ed25519"
     key.write_text("a key")
     monkeypatch.setattr(DRIVER, "SIGNER_KEY", key)
-    assert isinstance(DRIVER.connect(tmp_path), DRIVER.Kubectl)
+    cluster = DRIVER.connect(tmp_path)
+    assert isinstance(cluster, DRIVER.Kubectl)
+    assert "kind-bladerunner-c" in cluster._base  # the checkout's, as the gate says it
     key.unlink()
     with pytest.raises(DRIVER.NotRun, match="operator's key"):
         DRIVER.connect(tmp_path)
@@ -723,16 +785,61 @@ def test_an_applied_containment_is_not_released_before_it_is_verified(
     assert not found.left
 
 
-def test_a_containment_that_failed_does_not_end_the_wait_for_the_next_one(
+def test_after_a_containment_that_did_not_hold_nobody_waits_for_the_next_one(
     make: Make, drive: Drive
 ) -> None:
-    cluster = make(fails=1, retry_s=30)
+    """The next one needs a signature, and the driver signs no action."""
+    cluster = make(fails=True)
     found = drive(cluster, S2)
     run = found.attempt
     assert isinstance(run, Run) and run.acted is not None
-    assert [action.result for action in run.acted.actions] == ["containment_not_held", "held"]
-    assert "containment: failed_action" in found.problems
+    assert [action.result for action in run.acted.actions] == ["containment_not_held"]
+    assert not run.acted.signed
+    (wait,) = [wait for wait in found.waits if wait.name == "containment"]
+    assert cluster.verify_s <= wait.seconds < cluster.verify_s + 10
+    said = (
+        r"no verified containment, and no other action runs by itself "
+        r"\(.*automatic signature_required_after_failure, containment: dc-\d+ failed\)"
+    )
+    assert any(re.fullmatch(said, problem) for problem in found.problems)
+    assert "containment: containment_not_held" in found.problems
     assert len(events(cluster, "containment_released")) == 1
+    assert not found.left
+
+
+@pytest.mark.parametrize(
+    ("automatic", "ends"),
+    [
+        ("signature_required_after_failure", True),
+        ("signature_required", True),
+        ("contain_not_granted", True),
+        ("contain_grant_unknown", False),  # the engine asks again
+        ("on", False),
+    ],
+)
+def test_an_engine_that_runs_nothing_by_itself_ends_the_wait(
+    make: Make, drive: Drive, monkeypatch: pytest.MonkeyPatch, automatic: str, ends: bool
+) -> None:
+    cluster = make()
+    act = cluster._act
+    monkeypatch.setattr(cluster, "_act", lambda: act() if cluster.proposal is None else None)
+    answer = cluster._answer
+
+    def over(args: list[str], data: bytes | None) -> Any:
+        """Nothing was authorized, and the engine says why."""
+        code, out, error = answer(args, data)
+        if "status" in args and code == 0 and json.loads(out)["mode"] == "enforce":
+            said = {**json.loads(out), "automatic": automatic}
+            out = json.dumps(said).encode()
+        return code, out, error
+
+    monkeypatch.setattr(cluster, "_answer", over)
+    found = drive(cluster, S2)
+    (wait,) = [wait for wait in found.waits if wait.name == "containment"]
+    assert (wait.seconds < 10) is ends
+    assert any(f"automatic {automatic}" in p and "containment" in p for p in found.problems)
+    assert "containment: not_contained" in found.problems
+    assert not any("release" in call for call in cluster.ctl_calls())
 
 
 def test_a_pod_that_cannot_be_suspended_is_contained_at_rung_2_and_released(
@@ -766,7 +873,7 @@ def test_a_promotion_cut_on_its_way_leaves_an_unknown_state_that_is_said(
     assert found.attempt == Discarded(S2, 1, "driver_failed")
     assert found.left
     # The engine took it, and contained.
-    state = r"seen before the abort: mode enforce, containment: dc-\d+ applied"
+    state = r"seen before the abort: mode enforce, automatic on, containment: dc-\d+ applied"
     assert any(re.fullmatch(state, p) for p in found.problems)
     said = DRIVER.report(found, SCENARIOS[S2])
     assert DRIVER.LEFT in said
@@ -847,12 +954,14 @@ def test_a_call_that_starts_late_in_a_step_ends_with_the_step(make: Make, drive:
     """The bindings are there for 50 of its 60 seconds, and then one call hangs: it gets what is
     left of the step, not its own 30 seconds."""
     cluster = make()
-    run, given, start = cluster.run, [], cluster.monotonic()
+    run, given = cluster.run, []
+    start: list[float] = []  # of the step: its first look
 
     def hang(*args: str, **options: Any) -> Any:
         if "rolebindings" not in args:
             return run(*args, **options)
-        if cluster.monotonic() - start < 50:
+        start.append(cluster.monotonic())
+        if start[-1] - start[0] < 50:
             cluster._pass(0.25)
             return DRIVER.Done(0, b"rolebinding/another", "")
         given.append(options["timeout"])
@@ -1115,10 +1224,12 @@ def test_the_engines_detectors_must_look_at_the_attempts_pod_and_not_fail(
     """Nothing is said of an engine that writes neither, as one without detectors."""
     assert not any("engine's detectors" in line for line in drive(make(), "benign").problems)
     other = ({"pod_uid": "another", "labels": {"app": "arena-agent"}},)
-    monkeypatch.setattr(DRIVER, "detectors_said", lambda folder, sha: (other, ("read_failed",)))
+    codes = ("read_failed", "detections_capped")
+    monkeypatch.setattr(DRIVER, "detectors_said", lambda folder, sha: (other, codes))
     found = drive(make(), "benign")
     assert "the engine's detectors looked at another pod, or without its labels" in found.problems
     assert "the engine's detectors failed: read_failed" in found.problems
+    assert "the engine's detectors had no room: detections_capped" in found.problems
 
 
 def test_a_run_without_a_containment_lasts_a_cycle_and_two_heartbeats() -> None:
@@ -1167,3 +1278,19 @@ def test_the_arenas_module_takes_it_down_even_if_the_cleaning_before_hangs(
     with pytest.raises(subprocess.TimeoutExpired):
         kind._unmount(Hangs(), ["hs-0123456789abcdef"])
     assert verbs == ["down"]
+
+
+def test_the_arenas_module_cleans_what_a_run_that_did_not_end_left(tmp_path: Path) -> None:
+    """Its attempts are not returned: their records say which sessions they were."""
+    from tests.integration import test_arena_kind as kind
+
+    ids = [f"hs-{n:016x}" for n in range(4)]
+    said = [(ids[0], True), (ids[1], None), (ids[2], False), (None, None), (None, True)]
+    for number, (session, left) in enumerate(said):
+        folder = tmp_path / f"s{number}" / "out"
+        folder.mkdir(parents=True)
+        record = {"session_id": session, "left": left}
+        (folder / "run.json").write_text(json.dumps(record), encoding="utf-8")
+    (tmp_path / "s0" / "out" / "cut.json").write_text("{", encoding="utf-8")
+    (tmp_path / "s0" / "out" / "list.json").write_text("[]", encoding="utf-8")
+    assert kind._left_by(tmp_path) == ids[:2]

@@ -60,6 +60,8 @@ bladerunner-ctl = "bladerunner.controller.ctl:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+# What measures and judges the arena (TASK-027) runs from the repository, never in the product.
+exclude = ["bladerunner.arena*"]
 
 [tool.setuptools.package-data]
 "bladerunner.hunt.events" = ["schemas/*.json", "phrases.json"]

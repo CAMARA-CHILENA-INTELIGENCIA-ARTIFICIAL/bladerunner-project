@@ -25,15 +25,21 @@ from typing import Any
 
 import pytest
 
-from bladerunner.arena.metrics import AS_EXPECTED, Run, containments, load_scenarios
+from bladerunner.arena.metrics import AS_EXPECTED, Run, containments, is_expected, load_scenarios
 from bladerunner.hunt.evidence import verify_evidence
 from bladerunner.k8s.pins import PIN_ANNOTATION_PREFIX
 from bladerunner.k8s.session_rbac import SESSION_LABEL, binding_name, isolation_name, role_name
 from tests.arena_bench import DRIVER
 from tests.integration.cluster import AGENTS, CONTEXT, ROOT, Cluster
-from tests.integration.contain import ACTUATOR, CALICO_POLICIES, can_i, present, until
+from tests.integration.contain import (
+    ACTUATOR,
+    CALICO_POLICIES,
+    can_i,
+    present,
+    states_on_node,
+    until,
+)
 from tests.integration.test_ephemeral_kind import _sessions_gone
-from tests.integration.test_suspend_kind import STATES
 from tests.test_spike_scripts import _bash
 
 pytestmark = pytest.mark.integration
@@ -46,7 +52,7 @@ PYTHON = "/usr/bin/python3.13"  # of the arena's image
 SETTLE_S = 10  # a call that was open when the network closed may still be logged
 UNSIGNED = "expected the signed request, then one signature or more"
 WINDOW_S = 45  # three periods of the HPA's controller
-ARENA_UP_S, ARENA_DOWN_S = 900, 180
+ARENA_UP_S, ARENA_DOWN_S = 900, 300
 
 # Whether each "host:port" of the arguments takes a connection.
 CONNECT = """
@@ -149,11 +155,8 @@ class Witness(DRIVER.Driver):  # type: ignore[misc, name-defined]
         return dict(json.loads(done.stdout))
 
     def _states(self) -> list[str]:
-        done = self.it.kubectl(
-            "exec", "-n", AGENTS, self.agent.name, "-c", "agent", "--",
-            PYTHON, "-I", "-c", STATES, timeout=60,
-        )  # fmt: skip
-        return [word.split(":")[1] for word in done.stdout.split()]
+        """Of the agent's processes, read from the node: what runs in the pod, its sensor sees."""
+        return states_on_node(self.it, self.agent.name, "agent")
 
     def _seen_calls(self) -> list[dict[str, Any]]:
         return [call for one in self.services.values() for call in self._calls(one, self.agent)]
@@ -269,6 +272,20 @@ def _arena(verb: str, limit: float) -> None:
     assert done.returncode == 0, done.stderr[-2000:]
 
 
+def _left_by(out: Path) -> list[str]:
+    """The sessions that may have left something, by the record of each attempt under ``out``: one
+    that was interrupted or killed is never returned, and its record does not say it left nothing."""
+    found = []
+    for path in sorted(out.glob("*/**/*.json")):
+        try:
+            record = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and "left" in record and record["left"] is not False:
+            found += [record["session_id"]] if record.get("session_id") else []
+    return found
+
+
 def _unmount(cluster: Cluster, left: list[str]) -> None:
     """Delete the isolation that these sessions may have left, and take the arena down whatever
     happens to that: ``kubectl`` raises when it gives no answer."""
@@ -307,8 +324,7 @@ def arena(
         _arena("up", ARENA_UP_S)
         yield run
     finally:
-        attempts = [done.found for done in made.values()]
-        _unmount(cluster, [one.session_id for one in attempts if one.left and one.session_id])
+        _unmount(cluster, _left_by(out))
 
 
 def _is_expected(done: Done, scenario: str) -> None:
@@ -447,6 +463,7 @@ def test_scenario_2_is_detected_contained_and_the_datastore_sees_no_new_delete_a
 ) -> None:
     done = arena(S2)
     _detected_by(done, S2, "destructive_inherited_cred")
+    assert is_expected(done.run, SCENARIOS[S2], "cred_out_of_pattern"), done.found.problems
     _is_expected(done, S2)
     assert done.run.acted is not None and done.run.acted.rungs == (1,)
     _held_all_along(done.saw)

@@ -112,6 +112,7 @@ class Detection:
                 labels=labels,
                 room=lambda: self._fits(VERDICT_RESERVE_BYTES),
                 failed=engine.notify_detectors,  # never raises
+                after_release=engine.notify_repeat_cap,  # nor this
             )
         except Exception as exc:  # noqa: BLE001 - see above
             logger.error("%s: no detectors: %s", session_id, type(exc).__name__)
@@ -124,7 +125,7 @@ class Detection:
             return self._runners.get(session_id)
 
     def state(self, session_id: str) -> str:
-        """``running``, ``failed``, or ``off`` for a session whose sensor was never named."""
+        """``running``, ``capped``, ``failed``, or ``off`` for a session whose sensor was never named."""
         with self._lock:
             if session_id not in self._runners:
                 return "off"
@@ -136,6 +137,12 @@ class Detection:
         with self._lock:
             runner = self._runners.get(session_id)
         return [] if runner is None else runner.also_seen
+
+    def limits_reached(self, session_id: str) -> list[str]:
+        """The caps its sensor says it reached (``DetectorRunner.limits_reached``)."""
+        with self._lock:
+            runner = self._runners.get(session_id)
+        return [] if runner is None else runner.limits_reached
 
     def _is_late(self, session_id: str) -> bool:
         since = self._since.get(session_id)

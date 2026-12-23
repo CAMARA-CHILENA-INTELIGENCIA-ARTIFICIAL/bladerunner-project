@@ -56,11 +56,13 @@ On WSL over a Windows checkout, use a Linux venv and set `PYTHON` before running
 ```bash
 cd "$(git rev-parse --show-toplevel)"
 case "$(uname -s)" in
-  MINGW* | MSYS* | CYGWIN*) tools="$PWD/.tools/win" repo="$(pwd -W)" ;;
-  *) tools="$PWD/.tools/linux" repo="$PWD" ;;
+  MINGW* | MSYS* | CYGWIN*) tools="$PWD/.tools/win" repo="$(pwd -W)" ours=.venv/Scripts/python.exe ;;
+  *) tools="$PWD/.tools/linux" repo="$PWD" ours=.venv/bin/python ;;
 esac
 export PATH="$tools:$PATH"
 export KUBECONFIG="$repo/.tools/kind-bladerunner/kubeconfig"
+[[ -x "$ours" ]] || ours=python3
+PYTHON="${PYTHON:-$ours}"
 # The operator's command, in the controller container (docs/operators.md).
 ctl() {
   kubectl -n bladerunner-system exec deploy/bladerunner-controller -c controller -- \
@@ -76,12 +78,13 @@ ctl() {
 pinned manifest; on an existing cluster this step keeps it and checks Calico.
 
 ```bash
-if kind get clusters 2>/dev/null | tr -d '\r' | grep -qx bladerunner; then
-  echo "kind-bladerunner exists: kept"
+cluster="$("$PYTHON" -I spikes/containment/guard.py cluster . | tr -d '\r')" # this checkout's
+if kind get clusters 2>/dev/null | tr -d '\r' | grep -qx "$cluster"; then
+  echo "kind-$cluster exists: kept"
 else
   bash deploy/kind/up.sh
 fi
-[[ "$(kubectl config current-context | tr -d '\r')" == "kind-bladerunner" ]]
+[[ "$(kubectl config current-context | tr -d '\r')" == "kind-$cluster" ]]
 kubectl get nodes -o wide
 kubectl -n kube-system rollout status ds/calico-node --timeout=300s
 kubectl -n kube-system get pods -l k8s-app=calico-node

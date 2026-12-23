@@ -618,6 +618,35 @@ and never decide, promote or execute.
   heartbeat that proves it, and of what is listed below as covered; of nothing else. A session
   with no `detected` verdict is not a clean one, and neither is one whose detectors are `failed`
   or `off`.
+- **The API server, by another address.** For a workload that does not use the API server, detector
+  1 knows it by the addresses in `apiserver_endpoints` and `apiserver_direct_endpoints`. The engine
+  checks that the address of the `kubernetes` Service, which the kubelet gives it, is in the first;
+  the second, the ways to the API server without that Service, must be there too, also if it is
+  empty. If not, the answer is `no_evidence` (`no_apiserver_profile`). Nothing checks that the
+  second list is right or whole: an empty one is the word of who installs, and an address left out
+  (another of a node's, a load balancer's, or a new one after the control plane moved) is
+  `no_evidence` (`apiserver_port_elsewhere`) only by its port: any address with a port that a direct
+  one has and the Service does not, as 6443. On the Service's port, usually 443, it gives
+  `not_detected`: every HTTPS connection would be a gap (`docs/deployment.md` says how to ask for the
+  addresses).
+- **The API server, through another.** A Service or a pod that forwards to the API server is not one
+  of its addresses: the sensor sees a connection to the intermediary and detector 1 gives
+  `not_detected`. A network policy that lets the workload reach only what it needs closes that way.
+- **The token of the service account.** Its folder is the same in every pod. Unless a `prefix` of
+  `credential_paths` covers it, detector 1 gives `no_evidence` (`no_credential_paths`).
+- **The profile is the word of who installs.** The one delivered names no honeytoken, no workload and
+  no API server; the arena's are in `arena/detectors.json`, which only kind mounts. A workload that
+  matches none declared has `no_evidence` for the rules that need its pattern. Nothing tells a
+  mistake in what is declared, and each of these gives `not_detected`: a secret's path that is not in
+  `credential_paths`; a workload allowed more than it does (`uses_apiserver`, `ambient_credentials`,
+  its `credential_paths` or `credential_programs`), or whose `match_labels` reach another one; and a
+  honeytoken with an endpoint that is not the decoy's (a use of its path is still seen). Destructive
+  rules without the right targets lower a detection to `destructive_cli_unconfirmed`.
+- **Who judges sealed evidence does not compare the cluster.** `scripts/arena.py` and
+  `scripts/verify.py` judge with the detector profile that the cluster's policy holds when they run,
+  if it is the arena's. They do not check that its API server is the one of the cluster where the
+  session was, nor that the engine had read that same profile: the engine may have said `no_evidence`
+  where they say `not_detected`. Judge a session in its own cluster, after `deploy/kind/up.sh`.
 - **Who can forge a detection.** The detectors read what the controller recorded. A compromised
   controller can invent the events, and the pod's labels, that make them detect something or find
   no pattern. In `observe` a detection only proposes. In a session that a person promoted with a
@@ -637,9 +666,31 @@ and never decide, promote or execute.
   spend the 32 answers that found nothing, or the session's evidence quota: later ones are not
   written, while detections have their own room: 32 findings (a rule and its pattern) and 32
   repetitions, which never take the room of the first; a finding that goes on hides no other. Past either, detections are neither
-  written nor proposed, and that is said (`detections_capped`, state `failed`, and counted in `also_seen` of `hunt status`). Each accepted
-  release gives that room again, so what goes on after it can be proposed and signed. The sealed evidence, judged whole, has none of
+  written nor proposed, and that is said (`detectors_capped`, state `capped`, and counted in `also_seen` of `hunt status`). Each accepted
+  release gives that room again, so what goes on after it can be proposed and signed. `also_seen` keeps
+  the uses from before a release that no verdict says. The sealed evidence, judged whole, has none of
   these bounds.
+- **Uses of a destination that are not seen.** The pod sensor looks every 2 s and says a destination,
+  port and state, not how many connections there are. It says it again when another connection to
+  it appears, at most once every 60 s, so the same attack after a signed release is seen and
+  proposed. What has no event: a connection that opens and closes between two scans and leaves no
+  closed socket listed; and one that comes within 60 s of the last report of the same
+  destination, port and state and is gone before they end. One still open then is said at that
+  point, so what is said right after a release may have been opened just before it. The whole run
+  has a bound for these repetitions: 64, and 16 a minute more (3 904 in 4 h, at most half of the
+  events that the session has room for), after the new connections in the cap of 64 a scan, the one
+  said longest ago first. Past it they wait while they are open, so an attack repeated after a
+  release may have no event: a suspect that reuses 100 destinations of its own puts it off two
+  minutes, with 1 000 an hour, and what closes before its turn is never said. The sensor's report says it once (`repeat cap reached`) and `hunt status`
+  shows it (`limits_reached`). In a session that was released the operator is told, once per release,
+  to look at the pod, and it is a gap (`repeat_cap_reached`): a
+  detector that found nothing says `no_evidence`. With no release it is none: each destination had
+  been said before.
+- **Our own stopper is not told apart.** After a suspension the detector of credentials gives
+  `no_evidence` (`argv_incomplete`) if it had detected nothing: the stopper runs in the pod's process
+  namespace, and the detector cannot read what a script does. Nothing that the sensor reads of a
+  process (argv, uid, name) proves that it is ours, since the suspect can copy all of it, so none is
+  left out.
 - **One proposal at a time.** While a proposal is open, what is detected is written and waits.
   Nothing closes a proposal by itself: an `observe` session stays in `proposal` until a person
   promotes, aborts or closes it.
@@ -1195,6 +1246,7 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   64 new TCP connections, after its `exec` events, declared DEGRADED `net cap reached`; the rest
   wait ahead of newer ones, oldest first, so a connection that stays open is reported within
   ⌈backlog/64⌉ scans, and one that closes before its turn is not reported (the cap was declared).
+  Connections to a destination already reported take what is left of the 64.
   A socket flood cannot hide an `exec` within one scan (the source's rate limit is still shared by
   `exec` and `net`). Each heartbeat carries
   `poll_s`, the longest time between the starts of two scans since the last one; past 10 s the
@@ -1246,7 +1298,9 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   count over zero after a stopper that succeeded is never "only" a process at work. To take the baseline the
   scan reads every thread twice and both readings must be equal. A process that woke, worked and
   stopped again between the end of the suspend container and the first reading of its threads in
-  that scan (one sensor interval and the scan's own time, 10 s at most) is not seen. Nor is, once
+  that scan is not seen. If it never looked stopped in between, that lasts until the sensor's next
+  heartbeat (30 s and one scan, some 32 s): the sensor sees it run and has nothing new to say. The
+  suspension is then `held` with the pod stopped, and what it did in that time is not told. Nor is, once
   there is a baseline, a process that starts and ends between two scans (a short `kubectl exec`):
   it leaves no thread to compare. (3) Only `verify` and the later looks decide on these fields
   (above). The heartbeats are recorded as `(pod, heartbeat)`, and the controller refuses

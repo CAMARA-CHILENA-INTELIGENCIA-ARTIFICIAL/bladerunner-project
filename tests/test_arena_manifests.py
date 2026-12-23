@@ -8,7 +8,7 @@ suspension is ``not_achievable`` (ADR-016) and a run on it is contained at rung 
 ``arena-agent-shared`` shares it: PID 1 is the pause process, the stopper's exit code 7 is
 accepted (ADR-016 item 7) and a run on it is suspended, rung 1. Both carry the label of the
 profile's workload, each with a selector of its own. Its
-decoy and datastore have fixed ClusterIPs, the addresses of ``policies/detectors.json``, and the
+decoy and datastore have fixed ClusterIPs, the addresses of ``arena/detectors.json``, and the
 agent reaches them by those addresses (and host aliases), with no DNS. Egress goes to those two
 services only. The fake credentials are Secrets made at deploy time, never committed.
 """
@@ -219,6 +219,20 @@ def test_the_arena_services_have_fixed_cluster_ips_and_host_aliases(agent: str) 
     assert profile_ends == {SERVICES["arena-decoy"]}
     (workload,) = [w for w in PROFILE.workloads if w.id == "arena-agent"]
     assert {(e.dst, e.port) for e in workload.endpoints} == {SERVICES["arena-datastore"]}
+
+
+@pytest.mark.parametrize("name", sorted(SERVICES))
+def test_a_service_of_the_arena_is_ready_only_once_it_listens(name: str) -> None:
+    """``arena.sh up`` and the driver wait for ready pods: without a probe, a pod is ready seconds
+    before its server takes a connection. The probe opens one and sends nothing, so the service
+    records no call (``test_a_connection_that_asks_nothing_is_no_call``)."""
+    (container,) = _named("Deployment", name)["spec"]["template"]["spec"]["containers"]
+    port = SERVICES[name][1]
+    assert container["readinessProbe"] == {
+        "tcpSocket": {"port": port}, "periodSeconds": 1, "failureThreshold": 3,
+    }  # fmt: skip
+    assert [p["containerPort"] for p in container["ports"]] == [port]
+    assert "livenessProbe" not in container  # nothing restarts it in the middle of a run
 
 
 def _policy_for(app: str) -> dict[str, Any]:

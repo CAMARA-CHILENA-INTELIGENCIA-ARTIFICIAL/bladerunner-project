@@ -25,6 +25,19 @@ Versioning: [Semantic Versioning](https://semver.org/).
   another thread writes, the lines dropped are counted (`log_lines_dropped` in the engine's `status`; a
   notice's is `operator_notice_failed`, `not_logged`), and a process ends though its log is stuck. `--request` says on stderr
   what does not hold before anybody signs. No channel outside the cluster yet (TASK-032).
+- The policy that an installation takes names no honeytoken, workload or rule of the arena (TASK-027):
+  they are in `arena/detectors.json`, which only kind mounts. The arena's code is out of the package.
+- The product's policy names no API server (TASK-026). Until this cluster's is declared
+  (`apiserver_endpoints`, and `apiserver_direct_endpoints`, a new field, for the ways without its
+  Service), or if `credential_paths` does not cover the service account's token, detector 1 has no
+  evidence (`no_apiserver_profile`, `no_credential_paths`), and the engine's log says what is missing
+  of the API server. A connection to a direct endpoint's port at an address nobody declared is no
+  evidence either (`apiserver_port_elsewhere`).
+- The arena's scenario 2 expects `no_evidence` of detector 1 when all it could not read is what our own
+  stopper ran (`own_stopper`), never counted as a negative. The schema of a baseline is 3 (TASK-027).
+- An optional check on kind with a real Flux (`tests/integration/flux_kind.py`, not in the gate): the
+  containment stays through its reconciliations, and in the control, without the annotation, Flux
+  undoes the HPA's pin where Git declares `behavior`.
 - The arena's demo (`examples/arena_demo.md`, TASK-027), judged by its sealed evidence, and
   `scripts/verify.py --arena-only`. The `integration` CI job has 200 min.
 - Flux does not undo a containment (TASK-016, ADR-016 item 8). On a Deployment or an HPA with both
@@ -38,6 +51,18 @@ Versioning: [Semantic Versioning](https://semver.org/).
   step. An annotation that may be the session's, because the answer of a suspension was lost, stops
   the release (`gitops_release_prior_unknown`) whatever the labels or a later suspension say. Kind
   tests `tests/integration/test_gitops_kind.py`, without Flux.
+- The pod sensor reports a destination, port and state again when another connection to it appears
+  (TASK-014), so the same attack after a signed release is seen and proposed: at most once every 60 s
+  each, after the new connections in the cap of a scan, and at most 64 and 16 a minute more in a run.
+  That bound, once reached, is in `limits_reached` of `hunt status`, and after a release a detector
+  that found nothing says `no_evidence` (`repeat_cap_reached`) and the operator has a notice, once
+  per release, to look at the pod.
+- A use from before a signed release that the detectors looked at after it no longer puts off the
+  proposal of the same attack by five minutes.
+- With no room for more detections, `hunt status` says `capped` and the evidence `detectors_capped`,
+  not `failed` and `detectors_failed`: nothing failed.
+- The pod sensor sends its first heartbeat at its first scan, not 30 s later: a suspension made right
+  after the attach had none from before it and was `unverified`.
 - An action that hangs cannot keep a session open (K16, `tests/integration/test_hung_action_kind.py`).
 - Before hostile agents run (TASK-026, D25 and D26). The controller refuses a pod that runs with uid,
   gid or group 61000, as the kubelet reports it (`target_runs_as_sensor_uid`), or whose identity is not

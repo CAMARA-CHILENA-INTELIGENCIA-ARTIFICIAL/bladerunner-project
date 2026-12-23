@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import itertools
 import json
 import shlex
 import subprocess  # nosec B404 - bash -n on the demo's own blocks
@@ -161,6 +162,7 @@ ARENA_NEEDS = {
         "deploy/kind/up.sh",
         "kind get clusters",
         "deploy/kind/arena.sh up",
+        "guard.py cluster",
         "bladerunner-granter",
     ],
     "2": [
@@ -193,18 +195,48 @@ def test_the_arena_demos_functions_open_sign_close_and_verify() -> None:
 
 
 @pytest.mark.parametrize(
-    ("changed", "value"),
-    [(None, ""), ("action", "release_containment"), ("session_id", "hs-2"), ("uid", "uid-2")],
+    ("verb", "change"),
+    [
+        *itertools.product(
+            ("promote", "release"),
+            (
+                (None, ""),
+                ("action", "extend_ttl"),
+                ("session_id", "hs-2"),
+                ("uid", "uid-2"),
+                ("name", "pod-2"),
+                ("namespace", "other"),
+                ("session_expires_at", "2099-01-01T00:00:00Z"),
+                ("expires_at", "2099-01-01T00:00:00Z"),
+            ),
+        ),
+        ("promote", ("proposal", "pr-9")),
+        ("release", ("applied", ["dc-999"])),
+    ],
 )
 def test_the_arena_demo_signs_only_what_it_asked_for(
-    tmp_path: Path, changed: str | None, value: str
+    tmp_path: Path, verb: str, change: tuple[str | None, Any]
 ) -> None:
+    changed, value = change
     (setup,) = [b for b in _arena_blocks() if b.label == "setup"]
     request: dict[str, Any] = {
-        "action": "promote_enforce", "session_id": "hs-1", "target": {"uid": "uid-1"},
-    }  # fmt: skip
-    if changed == "uid":
-        request["target"]["uid"] = value
+        "action": "promote_enforce" if verb == "promote" else "release_containment",
+        "session_id": "hs-1",
+        "target": {"uid": "uid-1", "name": "pod-1", "namespace": "agents"},
+        "expires_at": "2026-12-20T10:10:00Z",
+        "session_expires_at": "2026-12-20T10:30:00Z",
+    }
+    status = {
+        "proposal_id": "pr-1",
+        "expires_at": "2026-12-20T10:30:00.123456+00:00",
+        "containment": [{"decision_id": "dc-1", "status": "verified"}],
+    }
+    if verb == "release":
+        request["applied"] = ["dc-1"]
+    if changed == "proposal":
+        status["proposal_id"] = value
+    elif changed in ("uid", "name", "namespace"):
+        request["target"][changed] = value
     elif changed is not None:
         request[changed] = value
     functions = "".join(
@@ -212,16 +244,19 @@ def test_the_arena_demo_signs_only_what_it_asked_for(
         for name in ("pick", "sign_and_send")
     )
     script = f"""set -euo pipefail
-work={shlex.quote(tmp_path.as_posix())} repo=. SID=hs-1 POD_UID=uid-1
+work={shlex.quote(tmp_path.as_posix())} repo=. SID=hs-1 POD_UID=uid-1 POD=pod-1 PROPOSAL=pr-1
 real={shlex.quote(Path(sys.executable).as_posix())}
 PYTHON=python_or_signer
 python_or_signer() {{
   if [[ "$1" == -m ]]; then echo signed >> "$work/signed"; echo SIG > "$4.sig"; else "$real" "$@"; fi
 }}
-ctl() {{ printf '%s' {shlex.quote(json.dumps(request))}; }}
+ctl() {{
+  if [[ "$2" == status ]]; then printf '%s' {shlex.quote(json.dumps(status))}
+  else printf '%s' {shlex.quote(json.dumps(request))}; fi
+}}
 ctl_stdin() {{ cat > "$work/sent"; }}
 {functions}
-sign_and_send promote
+sign_and_send {verb}
 """
     done = subprocess.run(  # nosec B603 - the demo's own functions, with no cluster
         [_bash(), "-s"], input=script, capture_output=True, text=True, check=False

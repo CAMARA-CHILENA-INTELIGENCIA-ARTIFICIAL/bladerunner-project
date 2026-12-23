@@ -58,6 +58,9 @@ class Watched:
     def proposals(self) -> list[dict[str, Any]]:
         return self.rig.events(self.id, "proposal_opened")
 
+    def capped(self) -> list[str]:
+        return [e["code"] for e in self.rig.events(self.id, "detectors_capped")]
+
     def failures(self) -> list[str]:
         return [e["code"] for e in self.rig.events(self.id, "detectors_failed")]
 
@@ -228,8 +231,10 @@ def test_repetitions_leave_room_for_what_was_not_said_yet(
             _reject(watched)
         later()
     assert len(watched.verdicts("detected")) == runner.MAX_REPEATED + 1
-    assert watched.failures() == ["detections_capped"]  # said, once
-    assert watched.runner.state == "failed"
+    assert watched.capped() == ["detections_capped"]  # said, once
+    assert watched.failures() == []
+    assert watched.runner.state == "capped"  # nothing failed, and it is not "running" either
+    assert watched.runner.limits_reached == ["detections_capped"]
     watched.hunt.say("exec", {"argv": ["kubectl", "delete", "pod", "x"], "pid": 9, "uid": 1})
     watched.turn()
     assert watched.verdicts("detected")[-1]["detector"] == DESTRUCTIVE
@@ -246,7 +251,9 @@ def test_reaching_the_cap_of_new_findings_is_said(
     watched.hunt.say("exec", {"argv": ["kubectl", "delete", "pod", "x"], "pid": 9, "uid": 1})
     watched.turn()
     assert len(watched.verdicts("detected")) == 1
-    assert watched.failures() == ["detections_capped"]
+    assert watched.capped() == ["detections_capped"]
+    watched.runner._fail("runner_error")
+    assert watched.runner.state == "failed"  # a failure is told before a cap
 
 
 def test_a_session_has_room_for_every_verdict_of_its_runner() -> None:

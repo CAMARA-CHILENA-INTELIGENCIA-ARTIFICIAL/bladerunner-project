@@ -6,8 +6,10 @@ containment a person released (ADR-016, amendment of 2026-12-20)."""
 
 from __future__ import annotations
 
+import io
 import json
 import threading
+import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +24,7 @@ from bladerunner.hunt.clock import ManualClock
 from bladerunner.hunt.detectors import runner
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.session import HuntSession
+from bladerunner.podsensor import sensor
 from bladerunner.policy.actuators import ActionOrder, ActionResult
 from bladerunner.policy.checker import UNVERIFIED, Answer, ContainmentCheck
 from bladerunner.policy.engine import DecisionRefused, PolicyEngine
@@ -983,11 +986,19 @@ def test_what_was_repeated_while_contained_leaves_room_to_propose_after_each_rel
         now[0] += runner.REPEAT_S
         it.detected()
         assert len(it.hunt.session.detections) == said  # its room is gone
+        capped = [e["code"] for e in it.events("detectors_capped")]
+        assert capped == ["detections_capped"] * done  # said each time
+        assert it.events("detectors_failed") == []
+        assert "detectors_failed" not in [n["about"] for n in it.events("operator_notice")]
+        assert it.status()["detectors"] == "capped"
         _release(it)
+        it.hunt.beat()
+        it.turn()  # nothing found since: its room was given again all the same
+        assert it.status()["detectors"] == "running"
         it.detected()  # the same fact, again
+        assert it.status()["detectors"] == "running"  # its room was given again
         assert it.hunt.session.state is State.PROPOSAL
         assert _approve(it)["executing"] is True
-    assert {event["code"] for event in it.events("detectors_failed")} == {"detections_capped"}
 
 
 def test_a_release_that_is_refused_gives_no_more_room(
@@ -1083,3 +1094,215 @@ def test_a_verdict_after_a_release_cites_no_use_from_before_it(make: Make) -> No
     }
     cited = nets & {int(ref["ref"].rpartition("/")[2]) for ref in said["evidence_refs"]}
     assert cited and all(seq > released for seq in cited)
+
+
+def test_a_release_gives_room_to_a_finding_that_was_never_said(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner, "MAX_DETECTED", 1)
+    it = make()
+    it.detected()
+    it.promote()
+    it.destructive()
+    it.turn()
+    assert len(it.hunt.session.detections) == 1
+    (more,) = it.status()["also_seen"]  # what had no room is counted
+    assert (more["detector"], more["events"]) == ("destructive_inherited_cred", 1)
+    _release(it)
+    it.destructive()
+    it.turn()
+    assert it.hunt.session.state is State.PROPOSAL
+    (said,) = it.events("proposal_opened")[-1]["corroborations"]
+    assert said["detector"] == "destructive_inherited_cred"
+
+
+def test_a_release_does_not_forget_the_uses_that_no_verdict_says(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    it = make()
+    it.detected()
+    it.promote()
+    for _ in range(3):
+        it.detected()
+    (before,) = it.status()["also_seen"]
+    assert before["events"] == 3
+    _release(it)
+    it.detected()  # its verdict says only what came after the release
+    assert it.status()["also_seen"] == [before]
+
+
+def test_the_failures_of_the_detectors_have_room_after_each_release(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(detector_records, "MAX_FAILURES", 1)
+    monkeypatch.setattr(runner, "MAX_REPEATED", 0)
+    monkeypatch.setattr(runner, "REPEAT_S", 0.0)
+    it = make()
+    it.detected()
+    it.promote()
+    it.detected()
+    assert len(it.events("detectors_capped")) == 1
+    _release(it)
+    it.detected()
+    assert len(it.events("detectors_capped")) == 2
+
+
+class _ToTheHunt(io.TextIOBase):
+    """The sensor's standard output, read by the controller's stream as the kubelet gives it."""
+
+    def __init__(self, hunt: Hunt) -> None:
+        self._hunt = hunt
+
+    def write(self, text: str) -> int:
+        self._hunt.stream.feed(text.rstrip("\n").encode("ascii"))
+        return len(text)
+
+
+def test_the_same_attack_after_a_signed_release_is_seen_and_asks_for_a_signature(
+    make: Make, tmp_path: Path
+) -> None:
+    """From the sensor's loop to the proposal: the honeytoken is used over and over, its pod is
+    contained, a person releases it, and the same use is seen again. A call every 10 s leaves a
+    socket in ``TIME_WAIT`` in every scan; nothing new is ever said while one proposal waits."""
+    it = make()
+    proc = tmp_path / "proc"
+    (proc / "net").mkdir(parents=True)
+    (proc / "self").mkdir()
+    now, scan = [0.0], [0]
+    calls: list[int] = []  # the scan of each call; its socket is seen for 30 more
+    proposals: list[int] = []
+
+    def show() -> None:
+        rows = "".join(
+            f"   0: 0100007F:{40000 + at:04X} 0AC8600A:1F91 06 00000000:00000000 "
+            "00:00000000 00000000     0        0 0\n"
+            for at in calls
+            if scan[0] - at < 30
+        )
+        (proc / "net" / "tcp").write_text("header\n" + rows, encoding="ascii")
+
+    def sleep(seconds: float) -> None:
+        it.turn()
+        now[0] += seconds
+        scan[0] += 1
+        if scan[0] == 150:
+            said = it.rig.events(it.id, "verdict", "detectors")  # five minutes of calls
+            assert [v["fields"]["outcome"] for v in said].count("detected") == 1
+            assert len(it.events("proposal_opened")) == 1
+            it.promote()
+            assert it.suspended == 1
+        elif scan[0] == 160:
+            _release(it)
+            assert it.hunt.session.release["state"] == "released"  # type: ignore[index]
+        if scan[0] % 5 == 0 and not 150 <= scan[0] < 160:  # suspended, it calls nobody
+            calls.append(scan[0])
+        show()
+        proposals.append(len(it.events("proposal_opened")))
+
+    show()
+    sensor.run(
+        proc=proc,
+        out=_ToTheHunt(it.hunt),  # type: ignore[arg-type]
+        clock=time.time,
+        mono=lambda: now[0],
+        sleep=sleep,
+        until=time.time() + 400 * sensor.INTERVAL_S,
+        sa_dir=tmp_path / "no-sa",
+    )
+    assert proposals[158] == 1  # nothing new before the release
+    assert proposals[160 + 31] == 2  # within a minute of it
+    assert proposals[-1] == 2  # and one only, with the attack still going on
+    last = it.decisions()[-1]
+    assert (last["outcome"], last["requires_signature"]) == ("propose_only", True)
+    assert SIGN in last["reasons"]
+    assert it.suspended == 1
+    refs = it.events("proposal_opened")[-1]["evidence_refs"]
+    released = it.hunt.session.released_at
+    assert refs and all(int(ref.removeprefix("events/")) > released for ref in refs)
+    assert _approve(it)["executing"] is True
+    assert it.suspended == 2
+
+
+def test_the_sensors_cap_on_repeated_uses_is_shown_and_after_a_release_nothing_is_not_detected(
+    make: Make,
+) -> None:
+    """Past the cap an attack repeated after a release may have no event. A session that nobody
+    released loses nothing: each destination was said before."""
+    it = make()
+    it.hunt.beat()
+    it.turn()
+    assert it.status()["limits_reached"] == []
+
+    def last(detector: str) -> dict[str, Any]:
+        said = [e["fields"] for e in it.rig.events(it.id, "verdict", "detectors")]
+        found: dict[str, Any] = [v for v in said if v["detector"] == detector][-1]
+        return found
+
+    reason = "repeat cap reached: 9 connections seen again wait for a later scan"
+    report = {"sensor": "pod", "status": "AVAILABLE", "reason": reason}
+    it.hunt.say("sensor_status", report)
+    it.hunt.beat()
+    it.turn()
+    assert it.status()["limits_reached"] == ["repeat_cap_reached"]
+    assert it.status()["detectors"] == "running"
+    assert last("cred_out_of_pattern")["outcome"] == "not_detected"
+    it.detected()
+    it.promote()
+    for _ in range(3):  # it is looked at in one turn and kept for the later ones
+        it.hunt.beat()
+        it.turn()
+    assert last("destructive_inherited_cred")["outcome"] == "not_detected"
+    _release(it)
+    it.hunt.beat()
+    it.turn()
+    said = last("destructive_inherited_cred")
+    assert (said["outcome"], said["gaps"]) == ("no_evidence", ["repeat_cap_reached"])
+    assert it.status()["limits_reached"] == ["repeat_cap_reached"]
+
+
+def test_the_cap_reached_in_a_released_session_is_told_to_the_operator_once_per_release(
+    make: Make,
+) -> None:
+    """An attack that goes on may have no event then: somebody has to look at the pod."""
+    it = make()
+
+    def told() -> list[dict[str, Any]]:
+        return [n for n in it.events("operator_notice") if n["about"] == "repeat_cap_reached"]
+
+    reason = "repeat cap reached: 9 connections seen again wait for a later scan"
+    it.hunt.say("sensor_status", {"sensor": "pod", "status": "AVAILABLE", "reason": reason})
+    it.detected()
+    it.promote()
+    it.hunt.beat()
+    it.turn()
+    assert told() == []  # nobody released it
+    for done in (1, 2):
+        _release(it)
+        for _ in range(3):
+            it.hunt.beat()
+            it.turn()
+        assert [n["todo"] for n in told()] == [["look_at_the_pod"]] * done
+        assert it.status()["notice"] == told()[-1]
+        assert it.status()["detectors"] == "running"
+        if done == 1:
+            it.detected()
+            assert _approve(it)["executing"] is True  # contained again, to be released again
+    assert it.events("detectors_failed") == []
+
+
+def test_a_use_from_before_the_release_said_after_it_does_not_put_off_the_next_one(
+    make: Make,
+) -> None:
+    """What a turn reads late is said, and the same attack after the release is still proposed at
+    once, not five minutes later."""
+    it = make()
+    it.detected()
+    it.promote()
+    it.destructive()  # before the release, looked at after it
+    _release(it)
+    it.turn()
+    assert len(it.rig.events(it.id, "verdict", "detectors")) == 2
+    assert len(it.events("proposal_opened")) == 1
+    it.destructive()
+    it.turn()
+    assert len(it.events("proposal_opened")) == 2

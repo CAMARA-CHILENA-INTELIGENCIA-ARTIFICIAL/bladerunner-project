@@ -57,6 +57,38 @@ def container_on_node(cluster: Cluster, pod: str, name: str) -> tuple[str, str]:
     return str(live["spec"]["nodeName"]), str(status["containerID"]).removeprefix("containerd://")
 
 
+# One line a process of the node: its pid, its pid namespace, its real user, its state and its pid in
+# each namespace, the innermost last. One that ends meanwhile gives a short line, or none.
+_PROCESSES = r"""
+for p in /proc/[0-9]*; do
+  ns="$(readlink "$p/ns/pid" 2>/dev/null)" || continue
+  echo "${p#/proc/} $ns $(awk '/^State:/ {s=$2} /^Uid:/ {u=$2} /^NSpid:/ {$1=""; n=$0}
+    END {print u, s n}' "$p/status" 2>/dev/null)"
+done
+"""
+
+
+def process_states(listed: str, pid: int) -> list[str]:
+    """The state of each process of the container whose first process is ``pid`` on the node: of
+    its namespace and its user, but PID 1 there (which no stopper can stop) and the zombies."""
+    rows = [line.split() for line in listed.splitlines()]
+    found = {int(row[0]): row[1:] for row in rows if len(row) >= 5}
+    assert pid in found, f"no process {pid} on the node"
+    namespace, user = found[pid][:2]
+    return [
+        state
+        for other, uid, state, *pids in found.values()
+        if (other, uid) == (namespace, user) and state != "Z" and pids[-1] != "1"
+    ]
+
+
+def states_on_node(cluster: Cluster, pod: str, name: str) -> list[str]:
+    """``process_states`` of a container, with nothing run in its pod."""
+    node, container = container_on_node(cluster, pod, name)
+    told = json.loads(on_node(node, "crictl", "inspect", "-o", "json", container).stdout)
+    return process_states(on_node(node, "sh", "-c", _PROCESSES).stdout, int(told["info"]["pid"]))
+
+
 def exec_on_node(
     cluster: Cluster, pod: str, name: str, *command: str, check: bool = True
 ) -> subprocess.CompletedProcess[str]:

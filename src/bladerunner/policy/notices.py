@@ -17,6 +17,8 @@ the engine's log, to the session's evidence and to ``hunt status`` (``hunt.notic
 * ``release_ended``: whole, ``partial`` or ``unknown``, with its steps;
 * ``sensor_left``: a sensor stays in the pod with nobody reading it;
 * ``detectors_failed``: the detectors may have missed something, so maybe nothing is proposed;
+* ``repeat_cap_reached``: the sensor left out repeated uses in a released session, so an attack that
+  goes on may have no event. Once for each release;
 * ``target_changed`` and ``proposal_not_run``: an open proposal that no signature can run, because
   its pod is not there any more, or because the policy does not let it or there is no contain grant
   (it is asked for once, at the promotion, and an answer that came late is not used).
@@ -133,6 +135,11 @@ class _Notices:
     def notify_detectors(self, code: str) -> None:
         """The session's detectors failed, with ``code``. Whoever calls does it once per code."""
         self._notify(said.DETECTORS_FAILED, lambda: ({"code": code}, [said.LOOK]))
+
+    def notify_repeat_cap(self, code: str) -> None:
+        """The sensor's cap on repeated uses was reached in a released session. Whoever calls does it
+        once for each release."""
+        self._notify(said.REPEAT_CAP, lambda: ({"code": code}, [said.LOOK]))
 
     def notify_sensor(self, sensor: str, code: str) -> None:
         """The controller declared ``code`` of ``sensor``: told once for each sensor and each of

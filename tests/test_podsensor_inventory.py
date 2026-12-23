@@ -11,17 +11,30 @@ switches, and says when the pod stopped being still."""
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import shutil
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from bladerunner.hunt.heartbeats import Beat, add_beat, read_beat
 from bladerunner.k8s import sensor_stream
 from bladerunner.podsensor import sensor
+from bladerunner.policy.checker import (
+    HELD,
+    NOT_HELD,
+    NOTHING_RAN,
+    SENSOR_LATE,
+    UNVERIFIED,
+    Answer,
+    judge_suspension,
+)
+from tests.test_policy_checker import READING
 
 OWN = 50  # the sensor's pid in the fake /proc
 START = 1000.0
@@ -651,9 +664,57 @@ def test_a_traced_process_is_told_at_once(proc: Proc) -> None:
     assert [(e["ts"], e["data"]["still_problem"]) for e in beats] == [(START, "traced")]
 
 
-def test_an_ordinary_pod_sends_no_heartbeat_before_its_interval(proc: Proc) -> None:
+def test_an_ordinary_pod_sends_a_heartbeat_at_the_first_scan_and_then_at_its_interval(
+    proc: Proc,
+) -> None:
     proc.add(7, state="S")
-    assert [e for e in _run(proc, 3) if e["kind"] == "heartbeat"] == []
+    beats = [e for e in _run(proc, 40) if e["kind"] == "heartbeat"]
+    assert [e["ts"] - START for e in beats] == [0.0, 30.0, 60.0]
+    assert beats[0]["data"]["poll_s"] == 0.0
+    assert beats[0]["data"]["complete"] is True
+
+
+def _stored(events: list[dict[str, Any]]) -> tuple[Beat, ...]:
+    """The heartbeats as the session keeps them."""
+    beats: tuple[Beat, ...] = ()
+    for event in events:
+        if event["kind"] == "heartbeat":
+            fields = {k: v for k, v in event["data"].items() if k != "sensor"}
+            at = datetime.fromtimestamp(event["ts"], UTC).isoformat()
+            said = {"accepted_at": at, "sensor": READING.sensor}
+            beats = add_beat(beats, read_beat({"fields": fields}, said, event["ts"]))
+    return beats
+
+
+def _judged(beats: tuple[Beat, ...]) -> Answer:
+    """A suspension whose stopper ended at the second second, looked at after the last one."""
+    reading = dataclasses.replace(READING, stopper_finished=int(START) + 1)
+    end = beats[-1].scan_start
+    return judge_suspension(reading, beats, datetime.fromtimestamp(end, UTC), end)[0]
+
+
+def test_a_pod_stopped_right_after_the_sensor_came_is_verified_and_only_with_that_heartbeat(
+    proc: Proc,
+) -> None:
+    """P1 of the arena: with the first heartbeat 30 s later, a fast suspension had none from before
+    it and was ``unverified``. The verifier asks for one as it did."""
+    proc.add(7, state="S")
+    beats = _stored(_run(proc, 20, {1: lambda: proc.thread(7, 7, state="T")}))
+    assert _judged(beats) == Answer(HELD, NOTHING_RAN)
+    assert _judged(beats[1:]) == Answer(UNVERIFIED, SENSOR_LATE)
+
+
+@pytest.mark.parametrize(
+    ("stops_at", "answer"),
+    [(14, Answer(HELD, NOTHING_RAN)), (16, Answer(NOT_HELD, "ran_not_stopped"))],
+)
+def test_what_escapes_the_stop_and_stops_by_itself_is_seen_from_the_next_heartbeat_on(
+    proc: Proc, stops_at: int, answer: Answer
+) -> None:
+    """The gap that ADR-016 declares (security H-m1): a heartbeat's period, and not a scan's."""
+    proc.add(7, state="S")
+    events = _run(proc, 60, {stops_at: lambda: proc.thread(7, 7, state="T")})
+    assert _judged(_stored(events)) == answer
 
 
 # --- the clocks (M-1) ------------------------------------------------------------------------------
@@ -704,7 +765,7 @@ def test_the_heartbeat_comes_at_once_when_the_stillness_starts_or_breaks(proc: P
         },
     )
     stamps = [e["ts"] for e in events if e["kind"] == "heartbeat"]
-    assert stamps == [START + 2 * sensor.INTERVAL_S, START + 5 * sensor.INTERVAL_S]
+    assert stamps == [START, START + 2 * sensor.INTERVAL_S, START + 5 * sensor.INTERVAL_S]
 
 
 def test_the_codes_are_the_ones_the_controller_takes() -> None:

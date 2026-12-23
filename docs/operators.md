@@ -129,7 +129,9 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   it, or use `hunt abort`. An accepted close answers how each containment stands (`containment`). A suspension takes about a minute
   to be verified. `containment_verified` says the rung reached, with `suspension_reason` when
   only the isolation held; one that nobody could read is `containment_unverified`, and the session
-  closes at its verifying deadline.
+  closes at its verifying deadline. A
+  `verified` suspension says that the pod is stopped now; an agent that escaped the stop and then
+  stopped by itself may have run up to some 32 s after it, with nothing that says so.
 - While the session lives its containment is looked at again every 15 s (up to about 30 s with five
   or more containments and a slow API): look for
   `containment_lost` (something does not hold any more) and `containment_rechecked` (a source went
@@ -137,14 +139,17 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   watches it.
 - The engine's detectors propose rung 1 when they detect something (TASK-026). `hunt status` shows
   them under `detectors`: `running`; `failed`, when they could not look at something (the evidence
-  has `detectors_failed` with the code: `turn_late` if a look took over a minute, `detections_capped`
-  if there was no room for more detections); `off`, when the session has no named sensor. None of them
+  has `detectors_failed` with the code: `turn_late` if a look took over a minute); `capped`,
+  when nothing failed and there was no room for more detections (`detectors_capped` in the evidence,
+  and `detections_capped` in `limits_reached`; a signed release gives room again); `off`, when the session has no named sensor. None of them
   says that the workload is clean: read the verdicts (`source` `detectors` in the evidence) with
   their `gaps` and `coverage`. In `observe` a proposal stays open until you promote, abort or close
   the session, and what is detected meanwhile is written and waits for it. `also_seen` counts, by
   rule and pattern, what the detectors saw and no verdict says (`events`, and the `last` one): a use
   that goes on behind an open proposal, or a second finding in one command. The proposal does not
-  list it: read it before you sign. `detections` lists what was
+  list it: read it before you sign. `limits_reached` with `repeat_cap_reached` says that the sensor
+  left out repeated uses of destinations it had reported: after a release, an attack that goes on may
+  not be shown. `detections` lists what was
   detected, proposed or not: what was detected while the pod was contained is not proposed after you
   release it, so read it before you do.
 - **In `enforce` the engine contains by itself**: a promotion starts the open proposal of rung 1, and
@@ -174,7 +179,8 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   `authorized` and when it `ended`, when a proposal waits for your signature (`signature_needed`), when
   what held is lost or in doubt (`containment_lost`, `containment_in_doubt`), when a release ended, when
   a sensor stays in the pod (`sensor_left`), when the detectors fail (`detectors_failed`: they may have
-  missed something, so do not wait for a proposal) and when no signature can run the open proposal
+  missed something, so do not wait for a proposal), when the sensor left out repeated uses after a
+  release (`repeat_cap_reached`, once per release: an attack that goes on may have no event) and when no signature can run the open proposal
   (`target_changed`: its pod is gone or was replaced; `proposal_not_run`: the policy does not let it, or there is no contain grant). `contained: false` in an `ended` means that nobody
   can say that the pod is contained. `todo` is what is left for you:
 

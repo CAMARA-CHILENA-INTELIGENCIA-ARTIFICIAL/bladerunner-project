@@ -19,7 +19,7 @@ see that nobody changed it. If the context itself overflows, its start is lost a
 ``MAX_DETECTED`` a session. The same finding is said again only for what was observed since, with
 no proposal open and ``REPEAT_S`` later (at once if a release came between), at most
 ``MAX_REPEATED``: repetitions never take the room of a finding that was not said. Reaching either
-bound is said too (``detections_capped``). An accepted release, which takes a signature, gives both
+bound is said too (``detectors_capped``; the state is ``capped``, not ``failed``). An accepted release, which takes a signature, gives both
 bounds again: what goes on after it must be proposed, or nobody could sign to contain it.
 What was seen and has no verdict yet is in ``also_seen``, for who signs. Each finding stands alone: one that goes on hides no
 other, and a weaker rule on a command already said is not another finding. ``no_evidence`` and ``not_detected`` are written when a heartbeat or
@@ -50,9 +50,15 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
 
+from bladerunner.hunt.detector_records import DetectorBinding
 from bladerunner.hunt.detectors import credential, destructive
 from bladerunner.hunt.detectors.base import Finding, Findings, Target
-from bladerunner.hunt.detectors.coverage import CoverageReport, assess
+from bladerunner.hunt.detectors.coverage import (
+    REPEAT_CAP_REACHED,
+    CoverageReport,
+    assess,
+    is_repeat_cap,
+)
 from bladerunner.hunt.detectors.profile import DetectorProfile
 from bladerunner.hunt.detectors.reader import EvidenceReader, EvidenceTampered, ReadEvent
 from bladerunner.hunt.detectors.verdicts import MAX_REFS, DetectorVerdict, EvidenceRef, Outcome
@@ -98,18 +104,12 @@ class _Found:
 
 @dataclass(frozen=True)
 class _Said:
-    """When a finding was last said, and the last event looked at by then."""
+    """When a finding was last said, the last event looked at by then, and the last release whose
+    later uses it was said for (0: none)."""
 
     at: float
     upto: int
-
-
-@dataclass
-class _Unsaid:
-    """Commands or connections of a finding that no verdict says."""
-
-    events: int = 0
-    last: int = 0
+    release: int
 
 
 class _Detector:
@@ -138,10 +138,14 @@ class DetectorRunner:
         labels: Mapping[str, str] | None,
         room: Callable[[], bool] = lambda: True,
         failed: Callable[[str], None] = lambda code: None,
+        after_release: Callable[[str], None] = lambda code: None,
     ) -> None:
         """``labels``: the pod's when its sensor was attached, or None if they are not known.
         ``room``: whether the evidence has room for an answer that found nothing. ``failed``: who
-        is told each code of a failure, once, after it is on the record."""
+        is told each code of a failure, once, after it is on the record. ``after_release``: told
+        the code, once per release, when the sensor's cap on repeated uses was reached in a
+        released session: what goes on there may have no event."""
+        self._after_release = after_release
         self._session, self._profile, self._propose = session, profile, propose
         scope = session.info.scope
         self._pod = TargetRef(**scope.model_dump(), uid=pod_uid)
@@ -161,18 +165,22 @@ class DetectorRunner:
         self._stopped = False
         self._context: deque[ReadEvent] = deque(maxlen=MAX_CONTEXT)
         self._carry: list[ReadEvent] = []
+        self._capped: ReadEvent | None = None  # the sensor's first report of its cap, kept for good
         self._detectors = {m.DETECTOR: _Detector() for m in (credential, destructive)}
         self._last: dict[tuple[str, str, str], _Said] = {}
         self._detected = self._repeated = self._negatives = self._asked = 0
         self._released = 0  # the release after which those bounds were given again
-        self._unsaid: Mapping[tuple[str, str, str], _Unsaid] = {}
+        self._unsaid: Mapping[tuple[str, str, str], frozenset[int]] = {}
         self._waiting: list[_Found] = []
         self._failures: set[str] = set()
+        self._full = False  # no room for what is detected, since the last release
+        self._told = 0  # the last release whose reached cap was told
 
     @property
     def state(self) -> str:
-        """``running``, or ``failed`` once anything of it failed: it may have missed something."""
-        return "failed" if self._failures else "running"
+        """``running``; ``failed`` once anything of it failed: it may have missed something; or
+        ``capped``: nothing failed, and what it detects has no room left to be said or proposed."""
+        return "failed" if self._failures else "capped" if self._full else "running"
 
     @property
     def also_seen(self) -> list[dict[str, object]]:
@@ -183,11 +191,18 @@ class DetectorRunner:
                 "detector": detector,
                 "rule": rule,
                 "pattern": pattern,
-                "events": unsaid.events,
-                "last": f"events/{unsaid.last}",
+                "events": len(unsaid),
+                "last": f"events/{max(unsaid):06d}",
             }
             for (detector, rule, pattern), unsaid in self._unsaid.items()
         ]
+
+    @property
+    def limits_reached(self) -> list[str]:
+        """The bounds that may hide a later use of something already said: the sensor's, and the
+        runner's own."""
+        sensor = [] if self._capped is None else [REPEAT_CAP_REACHED]
+        return sensor + ([DETECTIONS_CAPPED] if self._full else [])
 
     def turn(self) -> None:
         """Read, look, say and propose. Never raises; a turn while another runs does nothing."""
@@ -196,6 +211,7 @@ class DetectorRunner:
         try:
             if self._stopped or self._session.state is State.CLOSED:
                 return
+            self._give_room()
             self._look()
             self._ask()
         except EvidenceTampered:
@@ -230,11 +246,31 @@ class DetectorRunner:
             return
         self._failures.add(code)
         logger.error("%s: the detectors failed: %s", self._id, code)
+        self._record(self._session.record_detectors_failed, code)
+        self._tell_failed(code)
+
+    def _no_room(self) -> None:
+        """Not a failure: what was detected is in ``also_seen``, and a release gives room again."""
+        if self._full:
+            return
+        self._full = True
+        logger.warning("%s: no room for more detections", self._id)
+        self._record(self._session.record_detectors_capped, DETECTIONS_CAPPED)
+
+    def _record(self, write: Callable[[DetectorBinding, str], str | None], code: str) -> None:
         try:
-            self._session.record_detectors_failed(self._binding, code)
+            write(self._binding, code)
         except Exception as exc:  # noqa: BLE001 - said in the log and in the session's status
             logger.error("%s: not on the record: %s", self._id, type(exc).__name__)
-        self._tell_failed(code)
+
+    def _tell_after_release(self, gaps: Sequence[str]) -> None:
+        """Once per release: an attack that goes on may have no event (``REPEAT_CAP_REACHED``)."""
+        if REPEAT_CAP_REACHED in gaps and self._told < self._released:
+            self._told = self._released
+            try:
+                self._after_release(REPEAT_CAP_REACHED)
+            except Exception as exc:  # noqa: BLE001 - it is in the status and in the verdicts
+                logger.error("%s: nobody was told: %s", self._id, type(exc).__name__)
 
     # --- look and say ---
 
@@ -244,11 +280,15 @@ class DetectorRunner:
         if not any(event.source != "session" for event in new):
             self._keep(new)  # nothing was observed: the answer is the one it gave
             return
-        every = {event.seq: event for event in (*self._context, *self._carry, *new)}
+        if self._capped is None:
+            self._capped = next((event for event in new if is_repeat_cap(event)), None)
+        kept = () if self._capped is None else (self._capped,)
+        every = {event.seq: event for event in (*kept, *self._context, *self._carry, *new)}
         window = [every[seq] for seq in sorted(every)]
         beat = any((event.source, event.type) == HEARTBEAT for event in new)
         report = assess(window, head_seq=batch.head_seq, head_sha256=batch.head_sha256)
         self._keep(new)
+        self._tell_after_release(report.gaps)
         for module in (credential, destructive):
             own = self._detectors[module.DETECTOR]
             try:
@@ -306,20 +346,18 @@ class DetectorRunner:
             ):  # the same pattern, seen weaker, is the same fact
                 self._not_said(key, finding.hits)
             return
-        released = self._session.released_at
-        if released > self._released:
-            self._released, self._detected, self._repeated = released, 0, 0
+        released = self._give_room()
         since = [hit for hit in fresh if hit[0].seq > released]
         now = self._now()
         if last is not None:
-            anew = released > last.upto and bool(since)  # after a release it is another matter
+            anew = released > last.release and bool(since)  # after a release it is another matter
             if self._session.state is not State.OBSERVING or (
                 now - last.at < REPEAT_S and not anew
             ):
                 return self._not_said(key, fresh)
         if (self._detected >= MAX_DETECTED) if last is None else (self._repeated >= MAX_REPEATED):
             self._not_said(key, fresh)
-            return self._fail(DETECTIONS_CAPPED)
+            return self._no_room()
         # After a release, what a person signs to contain again rests on what came after it.
         said = replace(finding, hits=tuple(since or fresh))
         verdict = findings.only(said).verdict(report, self._profile)
@@ -329,8 +367,12 @@ class DetectorRunner:
         else:
             self._repeated += 1
         upto = report.coverage.to_seq
-        self._last[key] = _Said(now, upto)
-        self._unsaid = {k: unsaid for k, unsaid in self._unsaid.items() if k != key}
+        told = 0 if last is None else last.release
+        self._last[key] = _Said(now, upto, released if since else told)
+        self._not_said(key, fresh)
+        left = self._unsaid[key] - {ref.seq for ref in verdict.evidence_refs}
+        others = {k: unsaid for k, unsaid in self._unsaid.items() if k != key}
+        self._unsaid = {**others, key: left} if left else others
         own.cited.update(event.seq for hit in finding.hits for event in hit)
         if since:
             hits = dict.fromkeys(
@@ -340,10 +382,18 @@ class DetectorRunner:
 
     def _not_said(self, key: tuple[str, str, str], hits: Sequence[tuple[ReadEvent, ...]]) -> None:
         """Count each of ``hits`` once. A new mapping each time: ``also_seen`` has no lock."""
-        was = self._unsaid.get(key, _Unsaid())
-        more = {hit[0].seq for hit in hits if hit[0].seq > was.last}
-        if more:
-            self._unsaid = {**self._unsaid, key: _Unsaid(was.events + len(more), max(more))}
+        was = self._unsaid.get(key, frozenset())
+        more = was | {hit[0].seq for hit in hits}
+        if more != was:
+            self._unsaid = {**self._unsaid, key: more}
+
+    def _give_room(self) -> int:
+        """After a signed release, the bounds of what is detected again, and the last release."""
+        released = self._session.released_at
+        if released > self._released:
+            self._released, self._detected, self._repeated = released, 0, 0
+            self._full = False  # said again if it is reached again
+        return released
 
     def _say_nothing_found(self, own: _Detector, verdict: DetectorVerdict, beat: bool) -> None:
         fresh = [g for g in verdict.gaps if g not in own.gaps and g not in _RECOMPUTED]
