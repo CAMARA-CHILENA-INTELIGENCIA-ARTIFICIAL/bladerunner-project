@@ -96,7 +96,7 @@ def release_steps(
     resume = _Resume(cluster, order.session_id, notes, image, wait_s, pause, clock)
     if not done(resume.run(signal=what.signal)):
         return False
-    kept = _deleting(cluster, order)
+    kept = _deleting(cluster, order) if _policy_there(cluster) else None
     if kept is not None:
         note(kept)
         return False
@@ -128,6 +128,16 @@ def _dict(value: object) -> dict[str, Any]:
 
 def _terminating(pod: dict[str, Any]) -> bool:
     return _dict(pod.get("metadata")).get("deletionTimestamp") is not None
+
+
+def _policy_there(cluster: ScopedCluster) -> bool:
+    """Whether the session's policy is still there to be kept: one removed by hand, or another
+    under its name (``differs``, which the policy's step leaves), has nothing to keep, and the
+    release goes on to the other steps. A failed read counts as there."""
+    try:
+        return cluster.isolation_held()
+    except KubeError:
+        return True
 
 
 def _deleting(cluster: ScopedCluster, order: Order) -> str | None:

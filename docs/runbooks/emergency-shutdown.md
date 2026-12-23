@@ -637,7 +637,10 @@ is not done twice. These need a person:
   `Terminating`. `..._unknown` means the ReplicaSet is gone, could not be read, or has not counted
   them (a cluster older than the field, or a status not written yet): its pods may still be being
   deleted. List them with the same command; once none is in `Terminating`, delete the policy by
-  hand with the command above and sign a new release, which then finds it absent.
+  hand with the command above and sign a new release, which then finds it absent and goes on to
+  the label and the pins. The ReplicaSet does not count a pod that no longer matches its selector
+  (someone relabelled it), even one that keeps the template hash: list by the hash, never trust
+  the count alone.
 - `isolation_policy_differs`: someone changed the session's policy. The release does not delete
   what it does not recognize. Find out who did it, then delete it by hand with the command above.
 - `contain_not_granted` (in `release_rejected`, with the session still open): the pod was replaced

@@ -780,6 +780,42 @@ def test_the_wide_form_with_the_target_gone_and_no_replacement_deleted_is_releas
     assert POLICY_PATH not in spy.objects
 
 
+@pytest.mark.parametrize("status", [None, {"observedGeneration": 3, "terminatingReplicas": 1}])
+def test_a_policy_a_person_removed_is_not_kept_and_the_release_reaches_the_pins(
+    status: dict[str, Any] | None,
+) -> None:
+    """Re-review 1 of d69cd54, RR1-I1: the runbook's way out of ``..._replicas_unknown`` is to
+    delete the policy by hand and sign again, which must then end."""
+    spy = Cluster(WIDE_FORM)
+    del spy.objects[POD_PATH]
+    del spy.objects[POLICY_PATH]
+    _replicas(spy, status)
+    outcome = released(spy, isolation=WIDE_FORM)
+    assert outcome.ok
+    assert [code for code, _ in steps(outcome)][:2] == [
+        "resume_not_applicable",
+        "isolation_policy_absent",
+    ]
+    assert spy.spec(DEPLOY_PATH)["paused"] is False
+
+
+def test_a_policy_that_cannot_be_read_back_is_kept_by_the_replicas_check() -> None:
+    spy = Cluster(WIDE_FORM)
+    _replicas(spy, None)
+    policy_reads: list[str] = []
+
+    def before(method: str, path: str) -> None:
+        if (method, path) == ("GET", POLICY_PATH):
+            policy_reads.append(path)
+            if len(policy_reads) == 1:
+                raise KubeError("lost")
+
+    spy.before = before
+    outcome = released(spy, isolation=WIDE_FORM)
+    assert steps(outcome)[-1] == ("isolation_policy_kept_replicas_unknown", False)
+    assert POLICY_PATH in spy.objects
+
+
 def test_the_narrow_form_does_not_read_the_replicaset() -> None:
     spy = Cluster()
     _replicas(spy, None)
@@ -825,7 +861,7 @@ def test_a_policy_that_cannot_be_read_back_is_unverified() -> None:
     def before(method: str, path: str) -> None:
         if (method, path) == ("GET", POLICY_PATH):
             reads.append(1)
-            if len(reads) > 1:
+            if len(reads) > 2:  # whether it is there, then the read before its delete
                 raise KubeError("unreachable")
 
     spy.before = before

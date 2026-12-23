@@ -33,6 +33,12 @@ The control plane lives in the `bladerunner-system` namespace and is described i
 watcher (one Deployment with an unpinned `:latest` image, a Service and a Secret example) were
 removed: the v0.1 watcher is not deployed to Kubernetes.
 
+The signed release of a containment in the wide isolation form needs ReplicaSets to report
+`status.terminatingReplicas` (written by kind v1.37, where it was measured). On a cluster that
+does not write it, every such release stops at `isolation_policy_kept_replicas_unknown`, with the
+isolation kept, and a person checks the pods and removes the policy by hand (runbook, "When `hunt
+release` ends partial").
+
 What runs, all from one image, `bladerunner` (`deploy/images/bladerunner/Dockerfile`, pinned in
 `deploy/pins.json`):
 
