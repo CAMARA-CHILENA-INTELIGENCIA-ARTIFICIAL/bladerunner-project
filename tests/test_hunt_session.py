@@ -41,6 +41,7 @@ from bladerunner.hunt.session import (
     TransitionRejected,
     Trigger,
 )
+from bladerunner.log_lines import LINES
 from tests.hunt_fakes import (
     TEST_POLICY,
     EngineDriver,
@@ -1226,6 +1227,9 @@ def run_interrupted(operation: Callable[[], object], at: int, action: Callable[[
                 action()
         return trace
 
+    # Python 3.12 can crash tracing opcodes while another thread runs: the log's writer is one,
+    # left by any earlier test that wrote a line through it.
+    assert LINES.stop(10)
     previous = sys.gettrace()
     sys._getframe().f_trace_opcodes = True  # Python 3.12 ignores requests made after settrace
     sys.settrace(trace)

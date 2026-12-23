@@ -1623,15 +1623,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     results += _secrets_checks(args.require_gitleaks)
     _step("demo")
     demo = _demo_check()
-    if args.require_integration:  # block e ruling 6: the demo row adds the demos on the cluster
-        demo = merge_demos([demo, *_cluster_demos()])
-    results.append(demo)
+    on_cluster: list[Result] = []
     if args.require_integration:
         _step("integration")
-        results.append(integration_check())
+        on_cluster.append(integration_check())
         _step("engine death")
-        results.append(engine_death_check())
-    return _finish(results, args.report)
+        on_cluster.append(engine_death_check())
+        # Block e ruling 6: the demo row adds the demos on the cluster. They run last, as with
+        # --integration-only: the arena's takes the arena down, which the detectors' tests need,
+        # and each demo's runbook scales the control plane down and up again.
+        demo = merge_demos([demo, *_cluster_demos()])
+    results.append(demo)
+    return _finish(results + on_cluster, args.report)
 
 
 def _cluster_demos() -> list[Result]:

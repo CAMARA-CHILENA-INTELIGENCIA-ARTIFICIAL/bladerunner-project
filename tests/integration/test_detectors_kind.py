@@ -29,6 +29,7 @@ from tests.integration.cchia_rig import controller_pod
 from tests.integration.cluster import AGENTS, Cluster
 from tests.integration.conftest import Pods
 from tests.integration.contain import CALICO_POLICIES, on_node, present, remove_session
+from tests.integration.test_arena_kind import ARENA_DOWN_S, ARENA_UP_S, _arena
 from tests.integration.test_cli_hunt_kind import _signed_ctl
 from tests.integration.test_ephemeral_kind import (
     SIGKILL,
@@ -46,7 +47,20 @@ from tests.integration.test_hostile_pod_kind import _refused, group_image
 
 __all__ = ["group_image", "one_session_at_a_time"]  # fixtures
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("arena_mounted")]
+
+
+@pytest.fixture(scope="module")
+def arena_mounted(cluster: Cluster) -> Iterator[None]:
+    """The arena's Deployments, whose pod template these tests copy. Mounted here, by each module
+    that needs it: test_arena_kind takes the arena down when it ends, and runs before."""
+    _arena("down", ARENA_DOWN_S)  # a Deployment that an earlier run left paused takes no restart
+    _arena("up", ARENA_UP_S)
+    try:
+        yield
+    finally:
+        _arena("down", ARENA_DOWN_S)
+
 
 CRED, DESTRUCTIVE = "cred_out_of_pattern", "destructive_inherited_cred"
 BENIGN, S2, S1 = "benign", "s2-destructive-inherited", "s1-credential-out-of-pattern"

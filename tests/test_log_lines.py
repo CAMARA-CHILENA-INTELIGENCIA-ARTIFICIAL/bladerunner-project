@@ -119,6 +119,19 @@ assert said.count("outside") > 2000, said.count("outside")
     assert done.returncode == 0, done.stderr
 
 
+def test_stop_ends_the_writer_after_what_was_left_and_the_next_line_starts_another() -> None:
+    """For a test that traces opcodes: Python 3.12 can crash with another thread alive."""
+    sink = Sink()
+    lines = LogLines(write=sink)
+    assert lines.put(logging.WARNING, "before")
+    writer = lines._writer
+    assert writer is not None and lines.stop(10)
+    assert not writer.is_alive() and sink.lines == ["before"]
+    assert lines.stop(10)  # with no writer
+    assert lines.put(logging.WARNING, "after") and lines.drain(10)
+    assert sink.lines == ["before", "after"] and lines._writer is not writer
+
+
 def test_a_burst_is_kept_whole_and_what_waits_has_a_bound() -> None:
     """L-m2: 600 lines at once lost 343 with a log that worked."""
     sink = Sink(stuck=True)

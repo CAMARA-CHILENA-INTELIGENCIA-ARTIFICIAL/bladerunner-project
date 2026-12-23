@@ -2094,6 +2094,25 @@ def test_with_require_integration_the_demo_row_needs_the_cluster_demo(
     assert len(rows) == 1 and cluster.value in rows[0]
 
 
+def test_with_require_integration_the_cluster_demos_run_after_the_integration_tests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As with --integration-only: the arena's demo takes the arena down, which the detectors'
+    tests need, and each demo's runbook scales the control plane down and up again."""
+    _stub_gate(monkeypatch)
+    seen: list[str] = []
+
+    def check(name: str, row: str) -> Callable[[], object]:
+        return lambda: seen.append(name) or v.Result(row, Status.PASS, name)
+
+    monkeypatch.setattr(v, "integration_check", check("integration", "integration"))
+    monkeypatch.setattr(v, "engine_death_check", check("engine death", "engine death"))
+    monkeypatch.setattr(v, "cluster_demo_check", check("cluster demo", "demo"))
+    monkeypatch.setattr(v, "arena_demo_check", check("arena demo", "demo"))
+    assert v.main(["--require-integration"]) == 0
+    assert seen == ["integration", "engine death", "cluster demo", "arena demo"]
+
+
 def test_without_require_integration_the_cluster_demo_does_not_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

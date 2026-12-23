@@ -39,6 +39,13 @@ _STDERR: Final = 2
 Write = Callable[[int, str], None]  # a level and a line
 
 
+class _Stop:
+    """In the queue: the writer ends there."""
+
+
+_STOP: Final = _Stop()
+
+
 def _to_logging(level: int, line: str) -> None:
     """Where the lines go in a process that did not install its log: a command, a test."""
     logger.log(level, "%s", line)
@@ -56,7 +63,9 @@ class LogLines:
         self.write = write
         self.dropped = 0  # in all
         self._unsaid = 0  # dropped since the last line that was written
-        self._waiting: queue.SimpleQueue[tuple[int, str] | threading.Event] = queue.SimpleQueue()
+        self._waiting: queue.SimpleQueue[tuple[int, str] | threading.Event | _Stop] = (
+            queue.SimpleQueue()
+        )
         self._room: queue.SimpleQueue[None] = queue.SimpleQueue()
         self._free(size)
         self._lock = threading.RLock()
@@ -114,9 +123,23 @@ class LogLines:
         self._waiting.put(written)
         return self._has_writer() and written.wait(timeout_s)
 
+    def stop(self, timeout_s: float) -> bool:
+        """End the writer once every line left so far was written, at most ``timeout_s``; the next
+        line starts another. For a test that traces opcodes: Python 3.12 can crash when another
+        thread runs then. True if no writer is left."""
+        with self._lock:
+            writer = self._writer
+            if writer is None or not writer.is_alive():
+                return True
+            self._waiting.put(_STOP)
+        writer.join(timeout_s)
+        return not writer.is_alive()
+
     def _write(self) -> None:
         while True:
             item = self._waiting.get()
+            if isinstance(item, _Stop):
+                return
             if isinstance(item, threading.Event):
                 item.set()
                 continue

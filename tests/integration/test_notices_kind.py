@@ -27,6 +27,7 @@ from tests.integration.test_detectors_kind import (
     _of,
     _only_proposes,
     _run,
+    arena_mounted,
 )
 from tests.integration.test_ephemeral_kind import (
     _abort,
@@ -36,9 +37,9 @@ from tests.integration.test_ephemeral_kind import (
     one_session_at_a_time,
 )
 
-__all__ = ["one_session_at_a_time"]  # fixture
+__all__ = ["arena_mounted", "one_session_at_a_time"]  # fixtures
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("arena_mounted")]
 
 
 def logged(text: str, session_id: str) -> list[dict[str, Any]]:

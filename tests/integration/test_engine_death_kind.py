@@ -44,7 +44,9 @@ from tests.integration.test_ephemeral_kind import (
     one_session_at_a_time,
 )
 
-__all__ = ["one_session_at_a_time"]  # fixture
+arena_mounted = det.arena_mounted  # a fixture: the test of the detectors' proposal needs the arena
+
+__all__ = ["arena_mounted", "one_session_at_a_time"]  # fixtures
 
 pytestmark = pytest.mark.engine_death
 
@@ -168,6 +170,7 @@ def test_an_engine_that_dies_leaves_its_session_revoked_contained_and_declared(
         remove_session(cluster, session_id)
 
 
+@pytest.mark.usefixtures("arena_mounted")
 def test_engine_restart_revokes_orphan_session_bindings_and_roles_in_kind(
     cluster: Cluster, pods: Pods
 ) -> None:
