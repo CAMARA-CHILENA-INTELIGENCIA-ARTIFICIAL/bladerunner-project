@@ -100,7 +100,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`resume_pod_terminating`; the pod is read again right before the policy goes,
   `isolation_policy_kept_pod_terminating` or `..._pod_unread`): in kind, a process whose main
   thread ended outlived its pod's deletion, and with the pod in `Terminating` and the policy gone
-  its open connection had the whole network again. The runbook says how to end it from the node.
+  its open connection had the whole network again. With the wide form, which also isolates the
+  pod's replacements, the ReplicaSet must say for its current generation that none of its pods is
+  being deleted (`status.terminatingReplicas` 0), else `isolation_policy_kept_replicas_terminating`
+  or `..._unknown`. The runbook says how to end such a process from the node.
   After its review: a pin whose answer was lost is never taken for absent (`uncertain` in the order);
   an HPA with one direction still held is not free (`hpa_partly_disabled`);
   a deleted record has its own code (`*_record_missing`); a change of the replicas or of the HPA's

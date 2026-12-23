@@ -511,7 +511,12 @@ session's contain grant named (as step 3 printed them, and as its `contain_grant
 records them if the evidence was copied):
 
 - The isolation policy `br-<session>-isolate`, a Calico network policy that denies all traffic
-  of the pods with the session's quarantine label:
+  of the pods with the session's quarantine label (and, in its wide form, of every pod of the
+  template hash it names): never while one of those pods is listed in `Terminating` ("When `hunt
+  release` ends partial", below), so check first with
+  `kubectl -n "$NS" get pods -l "bladerunner.io/quarantine=$SESSION"` and, for the wide form,
+  `kubectl -n "$NS" get pods -l "pod-template-hash=$HASH"`, where `HASH` is the
+  `bladerunner.io/pod-template-hash` annotation of the contain Role:
   `kubectl -n "$NS" delete networkpolicies.crd.projectcalico.org "br-$SESSION-isolate"`
 - The quarantine label on the pod, which only the actuator or a member of `system:masters` may
   remove (`bladerunner-quarantine-label`); a cluster administrator impersonates the group:
@@ -558,7 +563,9 @@ records them if the evidence was copied):
   `-- python3 -c 'import os, signal; os.kill(-1, signal.SIGCONT)'` where the image has no `kill`):
   `kill(-1)` reaches every process of that uid in the pod but PID 1, the pause process. Where the
   image has neither, or the pod does not share its process namespace, delete the pod instead:
-  `kubectl -n "$NS" delete pod "$POD"`, which ends them and loses what is in its memory. `kubectl
+  `kubectl -n "$NS" delete pod "$POD"`, which ends them and loses what is in its memory (but for a
+  process that outlives the deletion: keep the isolation until the pod is gone, "When `hunt
+  release` ends partial"). `kubectl
   debug` is not the way: in a namespace that enforces the restricted Pod Security Standard its
   container cannot run as root, so it would have to run as the agent's uid, which `kubectl debug`
   does not set by itself. Do this while the pod is still isolated: the agent resumes before the
@@ -592,8 +599,8 @@ is not done twice. These need a person:
   agent may still be stopped. Resume it from its own container as above ("Processes left
   stopped"), read its state from the node, and undo the rest of the list by hand, the isolation
   policy last: a new signature ends in the same code, since an ephemeral container is never removed
-  from a pod. Where the agent cannot be trusted, delete the pod instead: the next signed release
-  then answers `resume_not_applicable` and does the rest.
+  from a pod. Where the agent cannot be trusted, delete the pod instead: once it is gone from the
+  API, the next signed release answers `resume_not_applicable` and does the rest.
 - `deployment_release_prior_unknown`, `hpa_release_prior_unknown`: the object is pinned and the
   evidence has no prior value, because the answer of that action was lost. The record on the object
   (above) is only a hint, and it may have been deleted. Look at `spec.paused` of the Deployment and
@@ -613,11 +620,24 @@ is not done twice. These need a person:
   policy removed, its open connection had the whole network again (2026-12-20). Do not remove the
   isolation policy by hand while the pod is listed. Read the processes from the pod's node, as in
   "Processes left stopped" (`ps -L -U "$AGENT_UID" -o pid=,lwp=,stat=`): a line in state `Z` or
-  `Zl` with live threads is such a process. End it from the node (`kill -9` of its pid), check that
-  `crictl ps -a` lists no container of the pod, wait until `kubectl -n "$NS" get pod "$POD"`
-  answers `NotFound`, and sign a new release: it then answers `resume_not_applicable` and does the
-  rest. `isolation_policy_kept_pod_unread` is the same with a read that failed: sign again once the
-  API answers.
+  `Zl` with live threads is such a process. The uid alone does not say whose it is: before ending
+  it, check that `/proc/<pid>/cgroup` names the pod's uid
+  (`kubectl -n "$NS" get pod "$POD" -o jsonpath='{.metadata.uid}'`; with the systemd cgroup driver
+  its dashes are underscores), since another pod of the node may run as the same uid. End it from
+  the node (`kill -9` of its pid), check that `crictl ps -a` lists no container of the pod, wait
+  until `kubectl -n "$NS" get pod "$POD"` answers `NotFound`, and sign a new release: it then
+  answers `resume_not_applicable` and does the rest. `isolation_policy_kept_pod_unread` is the same
+  with a read that failed: sign again once the API answers.
+- `isolation_policy_kept_replicas_terminating`, `isolation_policy_kept_replicas_unknown`: the
+  isolation has the wide form, which also isolates the pod's replacements, and the release cannot
+  list them: it takes the ReplicaSet's own count of its pods being deleted
+  (`status.terminatingReplicas`, for its current generation). `..._terminating` means one of them
+  is being deleted: handle it as above, pod by pod
+  (`kubectl -n "$NS" get pods -l "pod-template-hash=$HASH"`), and sign again once none is listed in
+  `Terminating`. `..._unknown` means the ReplicaSet is gone, could not be read, or has not counted
+  them (a cluster older than the field, or a status not written yet): its pods may still be being
+  deleted. List them with the same command; once none is in `Terminating`, delete the policy by
+  hand with the command above and sign a new release, which then finds it absent.
 - `isolation_policy_differs`: someone changed the session's policy. The release does not delete
   what it does not recognize. Find out who did it, then delete it by hand with the command above.
 - `contain_not_granted` (in `release_rejected`, with the session still open): the pod was replaced

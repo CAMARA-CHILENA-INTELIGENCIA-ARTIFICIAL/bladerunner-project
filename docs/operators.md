@@ -302,6 +302,9 @@ ctl proposals submit-approval SESSION PROPOSAL < bundle
   deletion under way keeps its isolation until it is gone from the API (`resume_pod_terminating`,
   or `isolation_policy_kept_pod_terminating` when the deletion began during the release): a
   process can outlive its pod's deletion, and lifting the policy then gives it the network back.
+  The wide form also isolates the pod's replacements, which the release cannot list: their
+  ReplicaSet must say, for its current generation, that none is being deleted
+  (`isolation_policy_kept_replicas_terminating`, or `..._unknown` when it does not say).
   The runbook says how to find and end it from the node ("When `hunt release` ends partial").
   Where the record of a pin was deleted the evidence's value is restored all the same, with
   `*_record_missing`: that may remove a pause the owner put there since on purpose. A pin whose

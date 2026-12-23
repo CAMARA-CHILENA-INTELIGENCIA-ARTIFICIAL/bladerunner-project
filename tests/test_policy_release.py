@@ -160,6 +160,8 @@ def test_the_codes_of_a_release_are_of_its_steps_and_parts() -> None:
         "isolation_policy_differs",
         "isolation_policy_kept_pod_terminating",
         "isolation_policy_kept_pod_unread",
+        "isolation_policy_kept_replicas_terminating",
+        "isolation_policy_kept_replicas_unknown",
         "isolation_policy_release_failed",
         "isolation_policy_release_unverified",
         "quarantine_label_release_failed",

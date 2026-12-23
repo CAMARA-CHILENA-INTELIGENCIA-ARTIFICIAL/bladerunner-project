@@ -690,9 +690,101 @@ def test_a_scope_without_owners_has_no_pins_to_release() -> None:
 # --- the policy -----------------------------------------------------------------------------------
 
 
+WIDE_FORM = OrderIsolation(WIDE, HASH)
+
+
+def _replicas(spy: Cluster, status: dict[str, Any] | None, generation: int = 3) -> None:
+    """The ReplicaSet's status as its controller writes it; None leaves no status at all."""
+    replicaset = spy.objects[RS_PATH]
+    replicaset["metadata"]["generation"] = generation  # type: ignore[index]
+    if status is None:
+        replicaset.pop("status", None)  # type: ignore[union-attr]
+    else:
+        replicaset["status"] = status  # type: ignore[index]
+
+
 def test_the_wide_form_is_released_too() -> None:
-    wide = OrderIsolation(WIDE, HASH)
-    assert released(Cluster(wide), isolation=wide).ok
+    spy = Cluster(WIDE_FORM)
+    _replicas(spy, {"observedGeneration": 3, "replicas": 1, "terminatingReplicas": 0})
+    assert released(spy, isolation=WIDE_FORM).ok
+    assert POLICY_PATH not in spy.objects
+
+
+@pytest.mark.parametrize(
+    ("status", "generation", "code"),
+    [
+        (
+            {"observedGeneration": 3, "replicas": 0, "terminatingReplicas": 1},
+            3,
+            "isolation_policy_kept_replicas_terminating",
+        ),
+        ({"observedGeneration": 3, "replicas": 1}, 3, "isolation_policy_kept_replicas_unknown"),
+        (
+            {"observedGeneration": 2, "replicas": 1, "terminatingReplicas": 0},
+            3,
+            "isolation_policy_kept_replicas_unknown",
+        ),
+        (
+            {"observedGeneration": 3, "terminatingReplicas": True},
+            3,
+            "isolation_policy_kept_replicas_unknown",
+        ),
+        (None, 3, "isolation_policy_kept_replicas_unknown"),
+    ],
+)
+def test_the_wide_form_keeps_its_policy_while_a_replacement_may_be_terminating(
+    status: dict[str, Any] | None, generation: int, code: str
+) -> None:
+    """The wide policy also isolates the replacements of the pod, which the release cannot list:
+    their ReplicaSet must say, fresh, that none of them is being deleted (security review of
+    a1c9aee, I-1: target gone, replacement in Terminating, policy deleted)."""
+    spy = Cluster(WIDE_FORM)
+    _replicas(spy, status, generation)
+    outcome = released(spy, isolation=WIDE_FORM)
+    assert not outcome.ok
+    assert steps(outcome)[-1] == (code, False)
+    assert POLICY_PATH in spy.objects
+    assert ("DELETE", POLICY_PATH) not in spy.writes()
+
+
+@pytest.mark.parametrize("how", ["gone", "unread"])
+def test_the_wide_form_with_the_target_gone_needs_its_replicaset(how: str) -> None:
+    spy = Cluster(WIDE_FORM)
+    del spy.objects[POD_PATH]
+    if how == "gone":
+        del spy.objects[RS_PATH]
+    else:
+        reads: list[str] = []
+
+        def before(method: str, path: str) -> None:
+            if (method, path) == ("GET", RS_PATH):
+                reads.append(path)
+                if len(reads) > 1:  # the first is the check of the order's scope
+                    raise KubeError("lost")
+
+        spy.before = before
+    outcome = released(spy, isolation=WIDE_FORM)
+    assert steps(outcome) == [
+        ("resume_not_applicable", True),
+        ("isolation_policy_kept_replicas_unknown", False),
+    ]
+    assert POLICY_PATH in spy.objects
+
+
+def test_the_wide_form_with_the_target_gone_and_no_replacement_deleted_is_released() -> None:
+    spy = Cluster(WIDE_FORM)
+    del spy.objects[POD_PATH]
+    _replicas(spy, {"observedGeneration": 3, "replicas": 1, "terminatingReplicas": 0})
+    outcome = released(spy, isolation=WIDE_FORM)
+    assert outcome.ok
+    assert POLICY_PATH not in spy.objects
+
+
+def test_the_narrow_form_does_not_read_the_replicaset() -> None:
+    spy = Cluster()
+    _replicas(spy, None)
+    assert released(spy).ok
+    assert ("GET", RS_PATH) not in [(m, p) for m, p, *_ in spy.calls]
 
 
 def test_another_policy_under_our_name_is_left_in_place() -> None:

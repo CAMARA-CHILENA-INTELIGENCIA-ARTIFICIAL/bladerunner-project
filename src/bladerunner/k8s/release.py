@@ -33,7 +33,10 @@ A pod that is gone or was replaced (another uid) has nothing to resume nor a lab
 (``resume_pod_terminating``), and the pod is read again right before the policy goes
 (``isolation_policy_kept_pod_terminating``, or ``..._pod_unread`` when the read fails): a process
 whose main thread ended can outlive the deletion, and with the pod in ``Terminating`` and the
-policy gone its open connection had the whole network again (kind, 2026-12-20). Once the pod is
+policy gone its open connection had the whole network again (kind, 2026-12-20). The wide form
+also isolates the pod's replacements, which the session's Role cannot list: their ReplicaSet must
+say, for its current generation, that none of its pods is being deleted
+(``isolation_policy_kept_replicas_terminating``, or ``..._replicas_unknown``). Once the pod is
 gone from the API its processes had no network with the policy or without it, and the release
 goes on; a person who finds the pod stuck in ``Terminating`` follows the runbook.
 """
@@ -50,7 +53,7 @@ import bladerunner.k8s.suspend as stopper
 import bladerunner.policy.release as codes
 from bladerunner.k8s.client import ApiError, Conflict, KubeError, Unprocessable
 from bladerunner.k8s.contain import ObjectGone, Ops, ScopedCluster, refused_by_api
-from bladerunner.policy.capability import Order
+from bladerunner.policy.capability import WIDE, Order
 
 QUARANTINE_LABEL: Final = "bladerunner.io/quarantine"
 _LABELS: Final = "/metadata/labels"
@@ -93,7 +96,7 @@ def release_steps(
     resume = _Resume(cluster, order.session_id, notes, image, wait_s, pause, clock)
     if not done(resume.run(signal=what.signal)):
         return False
-    kept = _deleting(cluster)
+    kept = _deleting(cluster, order)
     if kept is not None:
         note(kept)
         return False
@@ -127,16 +130,42 @@ def _terminating(pod: dict[str, Any]) -> bool:
     return _dict(pod.get("metadata")).get("deletionTimestamp") is not None
 
 
-def _deleting(cluster: ScopedCluster) -> str | None:
+def _deleting(cluster: ScopedCluster, order: Order) -> str | None:
     """Why the policy is kept, read right before it goes: the pod's deletion began, or the pod
-    could not be read. None when it is not being deleted, or is gone from the API."""
+    could not be read; with the wide form, also a replacement that may be being deleted. None
+    when nothing the policy isolates is known to be in ``Terminating``."""
     try:
-        pod = cluster.read_pod()
+        pod: dict[str, Any] | None = cluster.read_pod()
     except ObjectGone:
-        return None
+        pod = None
     except KubeError:
         return codes.POLICY_KEPT_UNREAD
-    return codes.POLICY_KEPT_TERMINATING if _terminating(pod) else None
+    if pod is not None and _terminating(pod):
+        return codes.POLICY_KEPT_TERMINATING
+    if order.isolation is None or order.isolation.form != WIDE:
+        return None
+    return _replacements(cluster, order)
+
+
+def _replacements(cluster: ScopedCluster, order: Order) -> str | None:
+    """The wide form's selector takes every pod of the template hash, which the session's Role
+    cannot list: its ReplicaSet's own count of the pods being deleted, written for its current
+    generation, must be 0. A ReplicaSet that is gone, unread or silent keeps the policy: its pods
+    may still be being deleted (the runbook says how a person checks them)."""
+    if order.scope is None or order.scope.replicaset is None:
+        return codes.POLICY_KEPT_REPLICAS_UNKNOWN
+    try:
+        found = cluster.read_replicaset()
+    except KubeError:  # ObjectGone included
+        return codes.POLICY_KEPT_REPLICAS_UNKNOWN
+    generation = _dict(found.get("metadata")).get("generation")
+    status = _dict(found.get("status"))
+    observed, terminating = status.get("observedGeneration"), status.get("terminatingReplicas")
+    if type(generation) is not int or observed != generation or type(observed) is not int:
+        return codes.POLICY_KEPT_REPLICAS_UNKNOWN
+    if type(terminating) is not int or terminating < 0:
+        return codes.POLICY_KEPT_REPLICAS_UNKNOWN
+    return codes.POLICY_KEPT_REPLICAS_TERMINATING if terminating else None
 
 
 # --- the resume ------------------------------------------------------------------------------

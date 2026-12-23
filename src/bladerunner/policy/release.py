@@ -49,6 +49,10 @@ POLICY_UNVERIFIED: Final = "isolation_policy_release_unverified"
 # The pod is read again right before the policy goes: its deletion began, or it could not be read.
 POLICY_KEPT_TERMINATING: Final = "isolation_policy_kept_pod_terminating"
 POLICY_KEPT_UNREAD: Final = "isolation_policy_kept_pod_unread"
+# The wide form also isolates the pod's replacements, which the release cannot list: their
+# ReplicaSet must say, fresh, that none of them is being deleted.
+POLICY_KEPT_REPLICAS_TERMINATING: Final = "isolation_policy_kept_replicas_terminating"
+POLICY_KEPT_REPLICAS_UNKNOWN: Final = "isolation_policy_kept_replicas_unknown"
 
 LABEL_RELEASED: Final = "quarantine_label_released"
 LABEL_ABSENT: Final = "quarantine_label_absent"
@@ -130,6 +134,8 @@ CODES: Final[dict[str, StepCode]] = {
     POLICY_UNVERIFIED: StepCode("policy", False, _ISOLATION),
     POLICY_KEPT_TERMINATING: StepCode("policy", False),
     POLICY_KEPT_UNREAD: StepCode("policy", False),
+    POLICY_KEPT_REPLICAS_TERMINATING: StepCode("policy", False),
+    POLICY_KEPT_REPLICAS_UNKNOWN: StepCode("policy", False),
     LABEL_RELEASED: StepCode("label", True, _ISOLATION),
     LABEL_ABSENT: StepCode("label", True, _ISOLATION),
     LABEL_CHANGED: StepCode("label", True, _ISOLATION),
