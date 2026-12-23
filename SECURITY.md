@@ -417,7 +417,14 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
     the resume container runs with the agent's uid, so an agent that is awake may kill it and spend
     the three attempts of the session: the network stays closed and the runbook ends it; a pod
     replaced before an extension leaves the contain Role with its first expiry (`scope_changed`),
-    and from then on the release is refused (`contain_not_granted`); after a complete release a late
+    and from then on the release is refused (`contain_not_granted`); a pod with a deletion under way,
+    or, in the wide form, a ReplicaSet that counts a pod being deleted or does not say, holds the
+    release partial with the isolation kept (`resume_pod_terminating`,
+    `isolation_policy_kept_*`): fail-closed, since a process can outlive its pod's deletion, but
+    whoever may delete pods, or hold one with a finalizer, can delay the release that way, and a
+    deletion that begins in the few calls between the last read and the policy's delete is not
+    seen; once the pod is gone the release reports complete, and a process that survived on the
+    node (measured once, with no network) keeps its CPU and what it holds open; after a complete release a late
     stopper cannot be undone by signature (`nothing_applied`, runbook), nor can a suspension or an
     isolation with no answer whose writes reach the API after the release found nothing: `release_rechecked` says what
     is in place for ten minutes at most, and the way out is the abort and the runbook; an abort or the TTL during a

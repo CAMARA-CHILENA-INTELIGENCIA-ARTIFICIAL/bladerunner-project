@@ -28,6 +28,7 @@ from bladerunner.engine.sessions import EngineParts, EngineSessions, engine_hand
 from bladerunner.hunt.events.normalizer import normalize
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.session import Mode
+from bladerunner.log_lines import LINES
 from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.doubles import FakeContainmentChecker
 from bladerunner.policy.engine import CancelSender, EngineError, PolicyEngine
@@ -392,7 +393,8 @@ def test_unknown_sessions_and_status(tmp_path: Path, silent_actuator: str) -> No
         "orphans": [],
         "orphans_total": 0,
         "cchia": "off",
-        "log_lines_dropped": 0,
+        # The process's own count, which other tests of this run may have raised.
+        "log_lines_dropped": LINES.dropped,
     }
     for bad in [{"session_id": "nope", "actor": "bob"}, {"session_id": session_id}]:
         with pytest.raises(RequestRefused):

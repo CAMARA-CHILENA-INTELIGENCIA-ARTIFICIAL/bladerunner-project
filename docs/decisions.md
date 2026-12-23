@@ -1703,7 +1703,12 @@ Written red first:
    HPA's prior behaviour into the contain Role, and the admission policy of the
    HPA, with that Role as parameter, admits its return to those values only. If
    the HPA changed between the grant and the pin, it is not pinned and the
-   evidence says so. A Deployment that was already paused stays paused. Close, abort and TTL leave the containment in place; after them an
+   evidence says so. A Deployment that was already paused stays paused. A pod
+   with a deletion under way keeps its isolation until it is gone from the API,
+   and in the wide form so do the pods of its ReplicaSet while it counts one
+   being deleted or does not say (amendment, 2026-12-23: in kind a process whose
+   main thread ended outlived its pod's deletion and, with the pod in
+   `Terminating` and the policy gone, had the network again). Close, abort and TTL leave the containment in place; after them an
    administrator undoes it with the runbook. This replaces "at session close" in
    ADR-013 item 5.
 10. **Evidence before the action.** The sensor sends a bounded inventory of
