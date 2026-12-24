@@ -355,8 +355,11 @@ mark the run failed if another session right is still there, in any namespace. T
 containment left in place is listed, read only, each item with the command that undoes it: it is
 containment, not a right, and stays (see [What stays in place](#what-stays-in-place)). First what
 the contain Roles named (step 3), then each item in the order to undo it: the pods with a stopper,
-whose agent may be stopped with no label or pin left to tell it, the paused Deployments, the HPAs
-pinned in both directions, the pods with the quarantine label, and the isolation policies. The
+whose agent may be stopped with no label or pin left to tell it, Flux's hold
+(`kustomize.toolkit.fluxcd.io/reconcile: disabled`) and the pin records (`bladerunner.io/pin-*`) on
+the Deployments and the HPAs, which go once the pins they record are undone, the paused
+Deployments, the HPAs pinned in either direction, each with both of its values, the pods with the
+quarantine label, and the isolation policies. The
 last two open the network, so the agent has to be resumed before them. An isolation policy that a
 contain Role named and is not there is said too: it was never made, or somebody deleted it. A
 Deployment may be paused, or an HPA pinned, by someone else: compare them with what the contain
@@ -436,6 +439,26 @@ if stoppers="$(read_list "pods with a stopper" get pods --all-namespaces \
 else
   failed=1
 fi
+# The records of each pin (`bladerunner.io/pin-<session>`) and Flux's hold
+# (`kustomize.toolkit.fluxcd.io/reconcile: disabled`), on the Deployments and the HPAs. Only the
+# word `disabled` of a value is printed: a value is the tenant's text, and a newline would forge a row.
+for kind in deployments.apps horizontalpodautoscalers.autoscaling; do
+  if held="$(read_list "annotations of the $kind" get "$kind" --all-namespaces \
+    -o go-template='{{range .items}}{{$m := .metadata}}{{range $k, $v := .metadata.annotations}}{{$m.namespace}} {{$m.name}} {{$k}} {{if and (eq $k "kustomize.toolkit.fluxcd.io/reconcile") (eq $v "disabled")}}disabled{{else}}-{{end}}{{"\n"}}{{end}}{{end}}')"; then
+    while read -r ns name key value; do
+      [[ -n "$ns" ]] || continue
+      if [[ "$key" == "kustomize.toolkit.fluxcd.io/reconcile" && "$value" == "disabled" ]]; then
+        named "$ns" "$name" || continue
+        echo "left in place: Flux hold on $kind $name in $ns (kustomize.toolkit.fluxcd.io/reconcile: disabled); to undo, once its pins are undone: kubectl -n $ns annotate $kind $name kustomize.toolkit.fluxcd.io/reconcile-"
+      elif [[ "$key" =~ ^bladerunner\.io/pin-hs-[0-9a-f]{16}$ ]]; then
+        named "$ns" "$name" || continue
+        echo "left in place: pin record $key on $kind $name in $ns; to undo, once the value it records is restored: kubectl -n $ns annotate $kind $name $key-"
+      fi
+    done <<<"$held"
+  else
+    failed=1
+  fi
+done
 if paused="$(read_list "paused Deployments" get deployments.apps --all-namespaces \
   -o jsonpath='{range .items[?(@.spec.paused==true)]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')"; then
   while read -r ns name; do
@@ -446,12 +469,14 @@ if paused="$(read_list "paused Deployments" get deployments.apps --all-namespace
 else
   failed=1
 fi
+# Pinned in either direction: the API holds `selectPolicy` to Max, Min or Disabled ("-": none).
 if pinned="$(read_list "pinned HPAs" get horizontalpodautoscalers.autoscaling --all-namespaces \
-  -o jsonpath='{range .items[?(@.spec.behavior.scaleDown.selectPolicy=="Disabled")]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')"; then
-  while read -r ns name; do
+  -o go-template='{{range .items}}{{.metadata.namespace}} {{.metadata.name}} {{with .spec.behavior}}{{with .scaleUp}}{{or .selectPolicy "-"}}{{else}}-{{end}} {{with .scaleDown}}{{or .selectPolicy "-"}}{{else}}-{{end}}{{else}}- -{{end}}{{"\n"}}{{end}}')"; then
+  while read -r ns name up down; do
     [[ -n "$ns" ]] || continue
     named "$ns" "$name" || continue
-    echo "left in place: pinned HPA $name in $ns; to undo: kubectl -n $ns patch horizontalpodautoscalers.autoscaling $name --type=merge -p '{\"spec\":{\"behavior\":{\"scaleUp\":{\"selectPolicy\":\"Max\"},\"scaleDown\":{\"selectPolicy\":\"Max\"}}}}'"
+    [[ "$up" == Disabled || "$down" == Disabled ]] || continue
+    echo "left in place: pinned HPA $name in $ns (scaleUp: $up, scaleDown: $down); to undo: kubectl -n $ns patch horizontalpodautoscalers.autoscaling $name --type=merge -p '{\"spec\":{\"behavior\":{\"scaleUp\":{\"selectPolicy\":\"Max\"},\"scaleDown\":{\"selectPolicy\":\"Max\"}}}}'"
   done <<<"$pinned"
 else
   failed=1

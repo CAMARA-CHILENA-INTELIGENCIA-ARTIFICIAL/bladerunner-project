@@ -755,6 +755,13 @@ Versioning: [Semantic Versioning](https://semver.org/).
   that names one, starts a segment with `..`, is `.` or `..`, or is a shell pattern is no evidence.
   A file of a name not listed, read from inside its folder, is still not seen; that the sensor
   send `cwd` is left for M2 (M1-D correction 1, item 3).
+- The emergency-shutdown runbook's step 5 lists Flux's hold (`kustomize.toolkit.fluxcd.io/reconcile:
+  disabled`) and the pin records (`bladerunner.io/pin-*`) on Deployments and HPAs, before the paused
+  Deployments, and an HPA pinned in either direction, with both of its values: SECURITY.md says it
+  lists everything that stays. `examples/arena_demo.md` opens its session once the decoy logged the
+  agent's first call, as `scripts/arena.py` does, and a decoy log it cannot read fails instead of
+  counting as no call: the failure on CI of 2026-12-24 (run 51552139382, attempt 1) was that wait,
+  not a leak (M1-D correction 1, items 5.1 to 5.3).
 - The two folders of a completed CCHIA run are `0750`, no longer `0755`: the engine reads them
   through the pod's `fsGroup` (10000), so other users get nothing (CodeQL
   `py/overly-permissive-file`; TASK-034).
