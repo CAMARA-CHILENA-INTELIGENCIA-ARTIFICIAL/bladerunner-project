@@ -647,6 +647,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Changed
+- `tests/integration/test_probes_under_deny_kind.py`: the pod's own probes must cover the window of
+  the kubelet's fifteen liveness requests under the Deny, to within a period at each end, no longer
+  span a fixed 26 s, which one round of their loop (~1.1 s) could miss by chance (TASK-016).
 - `TASKS.md`: TASK-016, TASK-026, TASK-027 and TASK-034 are completed, and with them M1; TASK-017,
   the first of M2, is the current task. `docs/roadmap.md` marks M1's items done.
 - The arena's baseline file (schema 4) writes each hash with what it is: a manifest's hash

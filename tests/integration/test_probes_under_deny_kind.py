@@ -151,9 +151,13 @@ def test_liveness_and_readiness_probes_survive_the_calico_deny(
         PERIODS * PERIOD_S * 3,
         f"{PERIODS} liveness requests under the Deny",
     )
-    # The Deny was in force all that time: no new connection of the pod worked.
+    # The Deny was in force all that time: no new connection of the pod worked. Its probes cover
+    # the requests' window to within a period at each end: one round of its loop takes ~1.1 s
+    # (two 0.5 s timeouts), so a span measured against a fixed 26 s could fall short by chance.
+    asks = asked()
     late = [p for p in _probes(cluster, pod) if p.time > closed]
     assert late and not any(p.tcp for p in late)
-    assert late[-1].time - late[0].time > (PERIODS - 2) * PERIOD_S
+    assert late[0].time <= asks[0] + PERIOD_S, (late[0], asks[0])
+    assert late[-1].time >= asks[PERIODS - 1] - PERIOD_S, (late[-1], asks[PERIODS - 1])
     assert look() == before
     assert failed() == failed_before
