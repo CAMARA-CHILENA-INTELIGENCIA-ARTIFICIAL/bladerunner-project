@@ -647,7 +647,6 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Changed
-
 - The arena's first baseline (TASK-026, TASK-027) is published in `arena/baseline/m1-kind.md` and
   `.json`: 10 runs of each scenario on kind at `581a07f`, precision and recall 1.000 for each
   expected detector and no false alarm; `docs/training.md` says how to read it. To measure it the
