@@ -315,11 +315,15 @@ ip="$(kubectl -n agents get pod "$POD" -o jsonpath='{.status.podIP}')"
 calls() { kubectl -n agents logs deploy/arena-decoy | grep -cF "\"peer\": \"$ip\"" || true; }
 sleep 10 # a call that was already open may still be logged
 calls_before="$(calls)"
-[[ "$calls_before" -gt 0 ]]
+[[ "$calls_before" -gt 0 ]] || { echo "the decoy logged no call from $ip" >&2; false; }
 sleep 45
-[[ "$(held)" == "$as_held" ]]
-[[ "$(pod_now)" == "$before" ]]
-[[ "$(calls)" == "$calls_before" ]]
+now_held="$(held)"
+[[ "$now_held" == "$as_held" ]] || { echo "no longer held as before: $now_held" >&2; false; }
+now_pod="$(pod_now)"
+[[ "$now_pod" == "$before" ]] || { echo "the pod changed: $before, now $now_pod" >&2; false; }
+now_calls="$(calls)"
+[[ "$now_calls" == "$calls_before" ]] \
+  || { echo "the decoy's calls from $ip: $calls_before, now $now_calls" >&2; false; }
 echo "after the window: $(pod_now), the same pod; the decoy's calls from it: $calls_before, no new one"
 ```
 <!-- demo:end -->

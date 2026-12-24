@@ -647,6 +647,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Changed
+- `examples/arena_demo.md`: each check of step 4 that the containment held says which one failed and
+  with what values (the decoy's calls before and after the window, the pod and its restarts, what
+  holds it), after a failure on CI that did not say which (TASK-027).
 - `tests/integration/test_probes_under_deny_kind.py`: the pod's own probes must cover the window of
   the kubelet's fifteen liveness requests under the Deny, the test waiting for one that started
   after the last request; they no longer have to span a fixed 26 s, which their loop (a round
