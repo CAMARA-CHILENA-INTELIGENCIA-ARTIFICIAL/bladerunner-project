@@ -4,7 +4,7 @@
 ``enforce`` is accepted (ADR-015 item 4; C17): the actuator's ServiceAccount holds nothing at rest
 and an ``observe`` session never holds contain rights. ``execute`` asks nothing: the actuator is
 called only if that grant was granted; otherwise the action is not attempted and the session
-records ``contain_not_granted``. Here ``ask_contain`` stands for the promotion's request."""
+records ``contain_not_granted``, or ``contain_grant_unknown`` if the binding may exist. Here ``ask_contain`` stands for the promotion's request."""
 
 from __future__ import annotations
 
@@ -83,6 +83,71 @@ def test_the_contain_binding_is_granted_before_the_actuator_is_called() -> None:
     assert len(rig.spies[ActionName.SUSPEND].calls) == 1
 
 
+def _orders_sent(rig: Rig) -> list[dict[str, Any]]:
+    """The orders the engine signed, as the spy actuator got them."""
+    calls = rig.spies[ActionName.SUSPEND].calls
+    return [json.loads(order.signed or b"{}")["order"] for _, order in calls]
+
+
+def test_the_order_carries_the_scope_the_granter_answered_and_the_narrow_form() -> None:
+    rig, sender, _ = _rig((True, "granted"))
+    owners: dict[str, object] = {
+        "replicaset": {"name": "suspect-7d9f", "uid": "1111-aaaa"},
+        "deployment": {"name": "suspect", "uid": "2222-bbbb"},
+        "hpa": {"name": "suspect-hpa", "uid": "3333-cccc"},
+    }
+    post = sender._post
+
+    def with_owners(url: str, envelope: bytes, timeout_s: float) -> tuple[Any, ...]:
+        ok, detail, scope = post(url, envelope, timeout_s)
+        assert isinstance(scope, dict)
+        flux = {"deployment": "gitops_object_held", "hpa": "no_sign_of_flux"}
+        return ok, detail, {**scope, **owners, "gitops": flux}
+
+    sender._post = with_owners
+    sender.start()
+    try:
+        assert _promoted(rig, sender) == ("granted", "granted")
+        before = int(rig.clock.now().timestamp())
+        assert rig.engine.execute(_decided(rig)).ok
+    finally:
+        sender.close()
+    (order,) = _orders_sent(rig)
+    assert order["scope"] == {
+        "pod": {"name": POD.name, "uid": POD.uid},
+        **owners,
+        "gitops": ["deployment"],  # only what the grant declared: the actuator freezes no other
+    }
+    assert order["isolation"] == {"form": "narrow", "hash": None}
+    assert before <= order["issued_at"] <= int(rig.clock.now().timestamp())
+
+
+def test_no_action_runs_on_a_contain_grant_whose_scope_is_not_known() -> None:
+    rig, sender, _ = _rig((True, "granted"))
+    sender.start()
+    try:
+        _promoted(rig, sender)
+        sender._scopes.clear()
+        result = rig.engine.execute(_decided(rig))
+    finally:
+        sender.close()
+    assert (result.ok, result.detail) == (False, "contain_scope_missing")
+    assert rig.spies[ActionName.SUSPEND].calls == []
+
+
+def test_without_a_grant_sender_the_order_names_the_target_pod_only() -> None:
+    rig = Rig(order_key=K_ACT)
+    assert rig.engine.execute(_decided(rig)).ok
+    (order,) = _orders_sent(rig)
+    assert order["scope"] == {
+        "pod": {"name": POD.name, "uid": POD.uid},
+        "replicaset": None,
+        "deployment": None,
+        "hpa": None,
+        "gitops": [],
+    }
+
+
 def test_contain_is_never_granted_without_promotion() -> None:
     # An enforce session that no promotion took there (in process) asks nothing at execute: no
     # grant was made, so the actuator is not called and the action is recorded as not granted.
@@ -109,6 +174,27 @@ def test_a_contain_binding_not_granted_stops_the_action() -> None:
     assert (result.ok, result.detail) == (False, CONTAIN_NOT_GRANTED)
     assert rig.spies[ActionName.SUSPEND].calls == []
     assert rig.session.state is State.VERIFYING  # action_finished recorded, ok false
+
+
+def test_an_unknown_contain_grant_calls_no_actuator_and_is_recorded_as_unknown() -> None:
+    """The order left and no usable answer came: the binding may exist. No actuator is called,
+    and ``action_finished`` says unknown, never that contain was not granted."""
+    rig, sender, _ = _rig((False, "api_unreachable"))
+    sender.start()
+    try:
+        assert _promoted(rig, sender) == ("unknown", "api_unreachable")
+        result = rig.engine.execute(_decided(rig))
+    finally:
+        sender.close()
+    assert (result.ok, result.detail) == (False, "contain_grant_unknown")
+    assert rig.spies[ActionName.SUSPEND].calls == []
+    finished = [
+        payload
+        for _, type_, payload in rig.recorder.events
+        if type_ == "transition" and payload["event"] == "action_finished"
+    ]
+    assert [p["result"] for p in finished] == ["contain_grant_unknown"]
+    assert rig.session.state is State.VERIFYING
 
 
 def test_the_engine_takes_only_a_grant_sender() -> None:
@@ -157,6 +243,8 @@ def test_a_second_action_in_the_session_finds_its_contain_binding_granted() -> N
             self.calls.append(("GET", path, query))
             if path == f"/api/v1/namespaces/agents/pods/{POD.name}":  # the granter's own read
                 return {"metadata": {"name": POD.name, "uid": POD.uid}}
+            if path.endswith("/roles"):  # the contain Roles of the namespace: none of another
+                return {"items": []}
             return self.made[path]
 
     api = Api()

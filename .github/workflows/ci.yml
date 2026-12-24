@@ -66,7 +66,9 @@ jobs:
     # the bladerunner image). Informative in the PR that adds it; made required in the ruleset
     # of main by the maintainers.
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The limits of its rows and demos, and 15 minutes for the rest (scripts/verify.py,
+    # INTEGRATION_TIMEOUT_S, has the account). tests/test_workflows.py adds them up.
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,7 +80,7 @@ jobs:
       - run: pip install --require-hashes --no-deps -r requirements-gate.txt
       - run: pip install --no-deps --no-build-isolation -e .
       - run: pip check
-      # tests/integration/test_cchia_kind.py runs CCHIA (TASK-014 E7b): its isolated venv.
+      # tests/integration/test_cchia_off_kind.py needs CCHIA's isolated venv (TASK-014 E7b).
       - run: python scripts/cchia_env.py
       - name: Install kind v0.33.0 and kubectl v1.36.1 (pinned by sha256, spikes/containment/pins.json)
         env:

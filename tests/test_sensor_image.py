@@ -228,7 +228,7 @@ def test_write_config_names_renames_every_config_without_building(
     configmaps = (system / "configmaps.yaml").read_text(encoding="utf-8")
     for prefix in module.CONFIGS:
         configmaps = module.config_name_pattern(prefix).sub(prefix, configmaps)
-    for name in ("controller.yaml", "granter.yaml", "actuator.yaml"):
+    for name in ("controller.yaml", "cchia/controller.yaml", "granter.yaml", "actuator.yaml"):
         path = system / name
         text = path.read_text(encoding="utf-8")
         for prefix in module.CONFIGS:
@@ -243,7 +243,7 @@ def test_write_config_names_renames_every_config_without_building(
     monkeypatch.setattr(module, "SYSTEM", system)
     assert module.main(["--write-config-names"]) == 0
     written = (system / "configmaps.yaml").read_text(encoding="utf-8")
-    assert len(module.CONFIGS) == 5
+    assert len(module.CONFIGS) == 6
     for prefix, mounts in module.CONFIGS.items():
         name = module.config_name(written, prefix)
         assert re.fullmatch(re.escape(prefix) + "-[0-9a-f]{10}", name)
@@ -252,9 +252,9 @@ def test_write_config_names_renames_every_config_without_building(
             text = (system / mount).read_text(encoding="utf-8")
             assert name in text and prefix + "-0000000000" not in text
     # a second run changes nothing
-    before = {p.name: p.read_bytes() for p in system.iterdir()}
+    before = {p: p.read_bytes() for p in system.rglob("*.yaml")}
     assert module.main(["--write-config-names"]) == 0
-    assert {p.name: p.read_bytes() for p in system.iterdir()} == before
+    assert {p: p.read_bytes() for p in system.rglob("*.yaml")} == before
 
 
 def test_a_new_config_content_gets_a_new_name_in_both_manifests() -> None:

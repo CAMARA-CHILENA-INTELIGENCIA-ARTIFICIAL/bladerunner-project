@@ -1,12 +1,15 @@
-# What the observe binding's patch on pods/ephemeralcontainers may add (ADR-014 5; D6, D11).
-# Without this policy that patch would be an arbitrary exec. It applies to the controller's
-# requests. Each ephemeral container added must:
-# - go to the session's target pod, named by the observe binding of that namespace (the
-#   parameter: a RoleBinding labelled bladerunner.io/mode=observe; none means deny);
+# What the observe binding's patch on pods/ephemeralcontainers may add (ADR-014 5; D6, D11):
+# the sensor's shape. Without this policy that patch would be an arbitrary exec. It applies to the
+# controller's requests and has no parameter: a parameter is resolved before the match conditions,
+# so with parameterNotFoundAction Deny it refused every ephemeral container (the actuator's
+# stopper, an administrator's kubectl debug) in a namespace with no observe binding (Lb8 review
+# I1, security I2). The session's own pod and name are bladerunner-sensor-target's, which has the
+# observe binding as parameter. Each ephemeral container the controller adds must:
 # - be named br-sensor-<session> (at the session's open) or br-sensor-<session>-<n> (the sensor of
 #   its n-th signed extension, n from 1 to 4: hunt.session.MAX_EXTENSIONS, which the engine
 #   enforces whatever the policy file says; the next one only after the one before it
-#   terminated: one sensor per pod, below), one per patch, and use the sensor image by digest;
+#   terminated: one sensor per pod, below), with a session id of the product's shape, one per
+#   patch, and use the sensor image by digest;
 # - run the image's own entrypoint: no command, no args, no workingDir (the sensor image has no
 #   shell and runs only its fixed entrypoint, the pod sensor, TASK-014);
 # - take no environment (no env, no envFrom) and mount nothing (no volumeMounts, volumeDevices);
@@ -30,10 +33,10 @@
 #   pod's memory; one per pod bounds that, also for a compromised controller's unsigned
 #   open/close loop (W1, ADR-014 amendment of 2026-12-13).
 # - go to a namespace that enforces the restricted Pod Security Standard, where no workload runs as
-#   root or adds a capability, so none can take the sensor's uid to silence and impersonate it
-#   (W2; the controller also refuses a pod whose containers do not declare a safe uid and gid).
-# Declared: with two observe sessions in one namespace, each request is checked against both
-# bindings and is denied; M1 hunts one session per namespace.
+#   root or adds a capability, so none can change to the sensor's uid to silence and impersonate
+#   it (W2; the controller also refuses a pod whose containers do not declare a safe uid and gid).
+#   A container that declares uid 61000 itself is not stopped here: this policy matches only the
+#   controller, so keeping that uid free is a rule of the deployment (SECURITY.md).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -42,9 +45,6 @@ metadata:
     app.kubernetes.io/part-of: bladerunner
 spec:
   failurePolicy: Fail
-  paramKind:
-    apiVersion: rbac.authorization.k8s.io/v1
-    kind: RoleBinding
   matchConstraints:
     resourceRules:
       - apiGroups: [""]
@@ -59,7 +59,7 @@ spec:
     # The digest of the bladerunner-pod-sensor image (TASK-014), written by scripts/build_images.py
     # --write-policy from a reproducible build; tests/test_sensor_image.py rebuilds and compares.
     - name: sensorImage
-      expression: "'bladerunner-pod-sensor@sha256:b15ecc5b7032c75a9f9f02cebaba4dc175913fb135f38e576442b634b7f805eb'"
+      expression: "'bladerunner-pod-sensor@sha256:99799c8b6ed10135244de18f4665e91b6fe34fb863101a479376d4e5cab848b3'"
     - name: sensorUid
       expression: "61000"
     - name: sensorGid
@@ -79,11 +79,6 @@ spec:
         oldObject.status.ephemeralContainerStatuses.exists(s, s.name == n &&
         has(s.state) && has(s.state.terminated))))
   validations:
-    - expression: >-
-        has(params.metadata.annotations) &&
-        'bladerunner.io/target-pod' in params.metadata.annotations &&
-        object.metadata.name == params.metadata.annotations['bladerunner.io/target-pod']
-      message: a sensor goes to the session's target pod only
     - expression: "size(variables.added) == 1"
       message: a patch adds one sensor
     - expression: "size(variables.liveSensors) == 0"
@@ -94,8 +89,7 @@ spec:
         namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted'
       message: a sensor goes to a namespace that enforces the restricted Pod Security Standard
     - expression: >-
-        variables.added.all(c, c.name == 'br-sensor-' + params.metadata.labels['bladerunner.io/session'] ||
-        c.name.matches('^br-sensor-' + params.metadata.labels['bladerunner.io/session'] + '-[1-4]$'))
+        variables.added.all(c, c.name.matches('^br-sensor-hs-[0-9a-f]{16}(-[1-4])?$'))
       message: a sensor is named br-sensor-<session> or br-sensor-<session>-<n>
     - expression: "variables.added.all(c, c.image == variables.sensorImage)"
       message: a sensor runs the sensor image by digest
@@ -145,8 +139,3 @@ metadata:
 spec:
   policyName: bladerunner-sensor-attach
   validationActions: ["Deny"]
-  paramRef:
-    selector:
-      matchLabels:
-        bladerunner.io/mode: observe
-    parameterNotFoundAction: Deny

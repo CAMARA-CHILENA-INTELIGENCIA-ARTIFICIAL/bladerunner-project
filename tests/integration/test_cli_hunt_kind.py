@@ -52,7 +52,7 @@ def test_abort_from_the_cli_closes_the_session_and_its_binding_goes(
     cluster: Cluster, pods: Pods
 ) -> None:
     name = "it-ctl-abort"
-    pods.create(name)
+    pods.run(name)
     opened = ctl(
         cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
         "--ttl", "600", "--actor", "it-operator",
@@ -85,10 +85,14 @@ def test_the_cli_has_no_mode_option_on_an_open(cluster: Cluster, pods: Pods) -> 
 
 
 def _signed_ctl(
-    cluster: Cluster, request_argv: tuple[str, ...], signed_argv: tuple[str, ...]
+    cluster: Cluster,
+    request_argv: tuple[str, ...],
+    signed_argv: tuple[str, ...],
+    signed: str = "--signed",
 ) -> Any:
     """A signed command as an operator runs it: ``--request``, sign the bytes with the kind test
-    key, then ``--signed`` with the request and its signature on stdin."""
+    key, then ``--signed`` with the request and its signature on stdin (``proposals
+    submit-approval`` always reads them and has no such option)."""
     request = cluster.exec("controller", "bladerunner-ctl", *request_argv, "--request").stdout
     signature = cluster.sign(request.encode("ascii"))
     done = cluster.exec_stdin(
@@ -96,7 +100,7 @@ def _signed_ctl(
         "controller",
         "bladerunner-ctl",
         *signed_argv,
-        "--signed",
+        *([signed] if signed else []),
     )
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout)
@@ -106,7 +110,7 @@ def test_hunt_extend_through_the_deployed_controller_moves_the_deadline(
     cluster: Cluster, pods: Pods
 ) -> None:
     name = "it-ctl-extend"
-    pods.create(name)
+    pods.run(name)
     opened = ctl(
         cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
         "--ttl", "600", "--actor", "it-operator",
@@ -126,7 +130,7 @@ def test_an_extension_signed_by_an_unlisted_key_is_rejected_on_kind(
     cluster: Cluster, pods: Pods, tmp_path: Path
 ) -> None:
     name = "it-ctl-extend-bad"
-    pods.create(name)
+    pods.run(name)
     opened = ctl(
         cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
         "--ttl", "600", "--actor", "it-operator",
@@ -178,7 +182,7 @@ def test_hunt_start_enforce_is_refused_through_the_controller(cluster: Cluster, 
     ``open_is_observe_only``, whether the controller relays it or it is sent straight to the
     engine socket. No session opens and no binding is made. The same open in ``observe`` opens."""
     name = "it-ctl-enforce"
-    pods.create(name)
+    pods.run(name)
     args: dict[str, object] = {
         "namespace": AGENTS, "kind": "Pod", "name": name, "ttl_s": 600,
         "mode": "enforce", "policy": None, "actor": "it-operator",
@@ -213,7 +217,7 @@ def test_a_signed_promotion_through_the_deployed_controller(cluster: Cluster, po
     ``enforce`` and the granter makes the session's contain Role, naming the target pod, bound to
     the actuator. The abort revokes it."""
     name = "it-ctl-promote"
-    uid = pods.create(name)
+    uid = pods.run(name)
     opened = ctl(
         cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
         "--ttl", "600", "--actor", "it-operator",

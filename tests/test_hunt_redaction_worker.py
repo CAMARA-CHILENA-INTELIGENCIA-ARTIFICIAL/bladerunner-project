@@ -91,6 +91,23 @@ def test_the_worker_redacts_as_the_in_process_redactor_does() -> None:
     assert HIDDEN_TEXT not in json.dumps(got.content)
 
 
+def test_a_request_may_carry_its_own_size_limit_and_deadline() -> None:
+    """CCHIA's files (ADR-017): the limit of an event does not change, and only the request that
+    names another one has it."""
+    payload = ["password=hunter2 " + "x" * 1000] * 400  # over the 256 KiB of an event
+    worker = RedactionWorker()
+    try:
+        assert worker.redact(b"k" * 32, payload).refused
+        found = worker.redact(b"k" * 32, payload, max_size=2**20, deadline_s=30)
+        assert not found.refused and "hunter2" not in str(found.content)
+        assert worker.redact(b"k" * 32, payload).refused
+        with pytest.raises(RedactionLost) as lost:
+            worker.redact(b"k" * 32, payload * 20, max_size=2**24, deadline_s=0.01)
+        assert lost.value.marker == LOST_TIMEOUT
+    finally:
+        worker.close()
+
+
 def test_the_default_worker_runs_isolated_with_no_key_in_argv_or_env() -> None:
     real = RedactionWorker()
     try:

@@ -4,7 +4,8 @@
 
 v2 adds ``corroborations_sha256``, the hash of the proposal's verdicts that the operator saw
 (``hunt.corroborations``, ADR-012): set for an approval, null only for ``extend_ttl``. A v1
-payload is refused.
+payload is refused. A release (``release_containment``, ADR-016 item 9) has one field more,
+``applied``: the decisions whose actions it undoes. Every other payload leaves it out.
 
 ``parse_payload`` accepts only canonical bytes, so the bytes that were signed and the bytes
 that were read are the same; any other spelling of the same JSON is refused.
@@ -17,11 +18,21 @@ import re
 from datetime import datetime
 from typing import Annotated, Any
 
-from pydantic import AfterValidator, BaseModel, Field, StringConstraints, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    Field,
+    StringConstraints,
+    ValidationError,
+)
 
 from bladerunner.approval.canonical import CanonicalError, canonical
 from bladerunner.hunt.proposals import ACTION, PROPOSAL_ID, TargetRef
 from bladerunner.hunt.session import SESSION_ID
+
+RELEASE_CONTAINMENT = "release_containment"
+MAX_APPLIED = 64  # the decisions one release names
 
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 _NONCE = re.compile(r"^[0-9a-f]{32}$")
@@ -51,6 +62,18 @@ Hex256 = Annotated[str, StringConstraints(pattern=_SHA256.pattern)]
 Rung = Annotated[int, Field(ge=0, le=4)]
 
 
+def _as_tuple(value: object) -> object:
+    """A JSON list as the tuple a strict model keeps; anything else stays as it is."""
+    return tuple(value) if type(value) is list else value
+
+
+Applied = Annotated[
+    tuple[Annotated[str, StringConstraints(pattern=r"^dc-[0-9]{1,9}$")], ...],
+    BeforeValidator(_as_tuple),
+    Field(min_length=1, max_length=MAX_APPLIED),
+]
+
+
 class EvidenceRef(BaseModel, frozen=True, extra="forbid", strict=True):
     """The event the approval rests on and the hash of its file."""
 
@@ -73,14 +96,20 @@ class ApprovalPayload(BaseModel, frozen=True, extra="forbid", strict=True):
     issued_at: Stamp
     expires_at: Stamp
     session_expires_at: Stamp | None
+    applied: Applied | None = None  # of a release, always and only
 
     def model_post_init(self, _context: Any, /) -> None:
         if (self.skip_from_rung is None) != (self.justification_sha256 is None):
             raise ValueError("skip_from_rung and justification_sha256 go together")
-        # Rung 0 is a session's own action: an extension, or a promotion to enforce (ADR-015).
-        session_action = self.action in ("extend_ttl", "promote_enforce")
+        # Rung 0 is a session's own action: an extension, a promotion to enforce (ADR-015) or the
+        # release of its containment (ADR-016 item 9).
+        session_action = self.action in ("extend_ttl", "promote_enforce", RELEASE_CONTAINMENT)
         if session_action != (self.rung == 0):
-            raise ValueError("rung 0 is for extend_ttl and promote_enforce, and only for them")
+            raise ValueError("rung 0 is for the session's own actions, and only for them")
+        if (self.action == RELEASE_CONTAINMENT) != (self.applied is not None):
+            raise ValueError("a release, and nothing else, names what was applied")
+        if self.applied is not None and len(set(self.applied)) != len(self.applied):
+            raise ValueError("a release names each decision once")
         if session_action:
             if (
                 self.proposal_id is not None
@@ -103,7 +132,11 @@ class ApprovalPayload(BaseModel, frozen=True, extra="forbid", strict=True):
 
 def payload_bytes(payload: ApprovalPayload) -> bytes:
     """The canonical bytes that are signed."""
-    return canonical(payload.model_dump(mode="python"))
+    fields = payload.model_dump(mode="python")
+    applied = fields.pop("applied")
+    if applied is not None:
+        fields["applied"] = list(applied)
+    return canonical(fields)
 
 
 def parse_payload(data: bytes) -> ApprovalPayload:
@@ -112,6 +145,8 @@ def parse_payload(data: bytes) -> ApprovalPayload:
         decoded = json.loads(data.decode("utf-8"))
         if canonical(decoded) != data:
             raise PayloadError("payload is not canonical")
+        if type(decoded) is dict and decoded.get("applied", ()) is None:
+            raise PayloadError("a payload that is no release leaves applied out")
         return ApprovalPayload.model_validate(decoded)
     except PayloadError:
         raise

@@ -11,11 +11,24 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
+
+from bladerunner.approval import sshsig
+from bladerunner.arena import metrics
+from bladerunner.arena import sealed as sealed_module
+from bladerunner.arena.metrics import load_scenarios
+from bladerunner.cli import unpack_evidence
+from tests import arena_bench
+from tests.detector_events import ARENA_PROFILE, PROFILE_BYTES
+from tests.test_engine_operator_release import HALF, Releaser
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "verify.py"
 
@@ -382,6 +395,18 @@ def test_coverage_file_without_summary_is_not_run() -> None:
     report = {"meta": {"branch_coverage": True}, "files": {**good, "src/bladerunner/cli.py": {}}}
     results = v.judge_coverage(report, [HUNT], 0)
     assert all(r.status is Status.NOT_RUN for r in results)
+
+
+def test_the_suite_has_a_time_limit_of_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    timeouts: list[float] = []
+
+    def fake_pytest(module: str, *args: str, timeout: float = 0) -> object:
+        timeouts.append(timeout)
+        return proc(None, "", "did not run")
+
+    monkeypatch.setattr(v, "run_module", fake_pytest)
+    v._pytest_and_coverage()
+    assert timeouts == [v.SUITE_TIMEOUT_S] == [2700]
 
 
 def test_pytest_and_coverage_without_a_coverage_report_is_not_run(
@@ -1724,6 +1749,24 @@ def test_integration_is_not_run_without_kind_or_kubectl(monkeypatch: pytest.Monk
 
 
 @pytest.mark.usefixtures("cluster_tools")
+def test_the_integration_row_may_take_eighty_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lb9 review P6: the kind tests took 1712 s of the 1800 s limit, with steps still to come;
+    with the arena's module the row gets 4800 s, and a test pins it."""
+    monkeypatch.setattr(v, "_run", _cluster_runner(seen=[]))
+    timeouts: list[float] = []
+
+    def fake_pytest(module: str, *args: str, timeout: float = 0, env: dict[str, str]) -> object:
+        timeouts.append(timeout)
+        report = next(a.split("=", 1)[1] for a in args if a.startswith("--junitxml="))
+        Path(report).write_text(junit(1), encoding="utf-8")
+        return proc(0)
+
+    monkeypatch.setattr(v, "run_module", fake_pytest)
+    assert v.integration_check().status is Status.PASS
+    assert timeouts == [v.INTEGRATION_TIMEOUT_S] == [4800]
+
+
+@pytest.mark.usefixtures("cluster_tools")
 def test_integration_runs_the_marked_tests_against_the_isolated_kubeconfig(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1751,6 +1794,61 @@ def test_integration_runs_the_marked_tests_against_the_isolated_kubeconfig(
     assert not Path(env["BLADERUNNER_IT_KUBECONFIG"]).exists()  # removed with its folder
 
 
+@pytest.mark.usefixtures("cluster_tools")
+def test_the_tests_that_end_the_engine_are_a_row_of_their_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """K6 and K7: one after the other, and never among the other kind tests."""
+    monkeypatch.setattr(v, "_run", _cluster_runner(seen=[]))
+    calls: list[tuple[tuple[str, ...], float]] = []
+    ran = junit(3)
+
+    def fake_pytest(module: str, *args: str, timeout: float = 0, env: dict[str, str]) -> object:
+        calls.append((args, timeout))
+        report = next(a.split("=", 1)[1] for a in args if a.startswith("--junitxml="))
+        Path(report).write_text(ran, encoding="utf-8")
+        return proc(0)
+
+    monkeypatch.setattr(v, "run_module", fake_pytest)
+    result = v.engine_death_check()
+    assert (result.name, result.status) == ("engine death", Status.PASS)
+    ((args, timeout),) = calls
+    assert args[:2] == ("-m", "engine_death") and timeout == v.ENGINE_DEATH_TIMEOUT_S
+    assert not [a for a in args if a == "-n" or "xdist" in a]
+    ran = junit(3, skipped=3)
+    assert v.engine_death_check().status is Status.NOT_RUN
+
+
+def test_the_engine_death_row_is_not_run_without_the_cluster(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(v, "_cluster_tool", lambda name: None)
+    monkeypatch.setattr(v, "run_module", _no_pytest)
+    result = v.engine_death_check()
+    assert (result.name, result.status) == ("engine death", Status.NOT_RUN)
+
+
+@pytest.mark.parametrize("option", ["--require-integration", "--integration-only"])
+@pytest.mark.parametrize(
+    ("status", "expected"), [(Status.PASS, 0), (Status.NOT_RUN, 1), (Status.FAIL, 1)]
+)
+def test_the_gate_does_not_pass_without_the_engine_death_row(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    option: str,
+    status: Status,
+    expected: int,
+) -> None:
+    _stub_gate(monkeypatch)
+    passed = v.Result("integration", Status.PASS, "3 passed")
+    monkeypatch.setattr(v, "integration_check", lambda: passed)
+    monkeypatch.setattr(v, "cluster_demo_check", lambda: v.Result("demo", Status.PASS, "cluster"))
+    monkeypatch.setattr(v, "engine_death_check", lambda: v.Result("engine death", status, "x"))
+    assert v.main([option]) == expected
+    out = capsys.readouterr().out
+    assert re.search(rf"^engine death\s+{status.value}", out, re.MULTILINE)
+
+
 @pytest.mark.parametrize(
     ("code", "report", "expected"),
     [
@@ -1775,6 +1873,8 @@ def _stub_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(v, "gate_tools_check", lambda: v.Result("gate tools", Status.PASS, "ok"))
     monkeypatch.setattr(v, "_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
     monkeypatch.setattr(v, "cluster_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "arena_demo_check", lambda: v.Result("demo", Status.PASS, "ok"))
+    monkeypatch.setattr(v, "engine_death_check", lambda: v.Result("engine death", Status.PASS, "3"))
     monkeypatch.setattr(v, "_bandit_check", lambda: v.Result("bandit", Status.PASS, "ok"))
     monkeypatch.setattr(
         v, "suppressions_check", lambda: v.Result("suppressions", Status.PASS, "ok")
@@ -1814,7 +1914,9 @@ def test_integration_tests_are_deselected_by_default() -> None:
     config = tomllib.loads((v.ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     pytest_config = config["tool"]["pytest"]["ini_options"]
     assert any(m.startswith("integration:") for m in pytest_config["markers"])
-    assert pytest_config["addopts"] == ["-m", "not integration"]
+    assert any(m.startswith("engine_death:") for m in pytest_config["markers"])
+    deselected = "not integration and not engine_death and not cchia_on and not cchia_turn_off"
+    assert pytest_config["addopts"] == ["-m", deselected]
 
 
 def test_the_cluster_tools_are_the_pinned_ones_from_the_variable_tools_or_path(
@@ -1888,14 +1990,18 @@ def test_integration_only_runs_the_cluster_demo_row(
     passed = v.Result("integration", Status.PASS, "3 passed")
     monkeypatch.setattr(v, "integration_check", integration(passed))
     monkeypatch.setattr(v, "cluster_demo_check", demo(v.Result("demo", Status.PASS, "cluster")))
+    died = v.Result("engine death", Status.PASS, "3 passed")
+    monkeypatch.setattr(v, "engine_death_check", lambda: order.append("engine death") or died)
+    arena = v.Result("demo", Status.PASS, "arena")
+    monkeypatch.setattr(v, "arena_demo_check", lambda: order.append("arena demo") or arena)
     assert v.main(["--integration-only"]) == 0
-    assert order == ["integration", "demo"]
+    assert order == ["integration", "engine death", "demo", "arena demo"]
     rows = [
         line.split()[0]
         for line in capsys.readouterr().out.splitlines()
-        if line[:5] in ("integ", "demo ")
+        if line[:5] in ("integ", "engin", "demo ")
     ]
-    assert rows == ["integration", "demo"]
+    assert rows == ["integration", "engine", "demo"]
     monkeypatch.setattr(v, "cluster_demo_check", demo(v._not_run("demo", "no cluster")))
     assert v.main(["--integration-only"]) == 1
     monkeypatch.setattr(v, "cluster_demo_check", demo(v.Result("demo", Status.PASS, "cluster")))
@@ -1988,6 +2094,25 @@ def test_with_require_integration_the_demo_row_needs_the_cluster_demo(
     assert len(rows) == 1 and cluster.value in rows[0]
 
 
+def test_with_require_integration_the_cluster_demos_run_after_the_integration_tests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As with --integration-only: the arena's demo takes the arena down, which the detectors'
+    tests need, and each demo's runbook scales the control plane down and up again."""
+    _stub_gate(monkeypatch)
+    seen: list[str] = []
+
+    def check(name: str, row: str) -> Callable[[], object]:
+        return lambda: seen.append(name) or v.Result(row, Status.PASS, name)
+
+    monkeypatch.setattr(v, "integration_check", check("integration", "integration"))
+    monkeypatch.setattr(v, "engine_death_check", check("engine death", "engine death"))
+    monkeypatch.setattr(v, "cluster_demo_check", check("cluster demo", "demo"))
+    monkeypatch.setattr(v, "arena_demo_check", check("arena demo", "demo"))
+    assert v.main(["--require-integration"]) == 0
+    assert seen == ["integration", "engine death", "cluster demo", "arena demo"]
+
+
 def test_without_require_integration_the_cluster_demo_does_not_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1998,3 +2123,416 @@ def test_without_require_integration_the_cluster_demo_does_not_run(
 
     monkeypatch.setattr(v, "cluster_demo_check", never)
     assert v.main([]) == 0
+
+
+# --- TASK-027: the arena's demo, judged by the evidence that the engine sealed ---------------------
+
+
+@dataclass
+class ArenaEvidence:
+    """What the demo leaves in its folder: each session's export and the hash of its manifest."""
+
+    folder: Path
+
+    def put(self, name: str, archive: bytes, sha: str) -> None:
+        (self.folder / f"{name}.tar").write_bytes(archive)
+        (self.folder / f"{name}.sha256").write_text(sha + "\n", encoding="ascii")
+
+
+Sealed = Callable[..., tuple[bytes, str]]
+
+
+class StillAttacking(arena_bench.FakeCluster):
+    """The agent goes on after the release, and the detectors propose again: nobody signs it."""
+
+    after = False
+    by = "cred_out_of_pattern"
+
+    def _ctl(self, words: list[str], data: bytes | None) -> Any:
+        answer = super()._ctl(words, data)
+        if words[:2] == ["hunt", "release"] and "--signed" in words:
+            self.after, self.proposal = True, None
+            arena_bench.declare(self.session, self.by)
+        return answer
+
+    def _act(self) -> None:
+        if not self.after or self.proposal is None:
+            super()._act()
+
+
+@pytest.fixture(scope="module")
+def sealed(
+    tmp_path_factory: pytest.TempPathFactory, approval_keys: dict[str, Path]
+) -> Iterator[Sealed]:
+    """One session of the product's own engine, sealed and exported (``tests.arena_bench``)."""
+    kept: dict[str, tuple[bytes, str]] = {}
+    clusters: list[arena_bench.FakeCluster] = []
+    scenarios = load_scenarios(v.ROOT / "arena")
+
+    def make(scenario: str, made: Any = arena_bench.FakeCluster, **options: Any) -> Any:
+        key = made.__name__ + f"{scenario} {sorted(options.items())}"
+        if key not in kept:
+            folder = tmp_path_factory.mktemp("sealed")
+            cluster = made(folder, approval_keys, shared=False, **options)
+            clusters.append(cluster)
+
+            def sign(data: bytes) -> bytes:
+                return sshsig.sign(data, approval_keys["carol@security"])
+
+            driver = arena_bench.DRIVER.Driver(cluster, cluster, sign, folder / "out")
+            run = driver.attempt(scenarios[scenario], 1).attempt
+            kept[key] = (
+                (folder / "out" / f"{run.session_id}.tar").read_bytes(), run.manifest_sha256,
+            )  # fmt: skip
+        return kept[key]
+
+    yield make
+    for cluster in clusters:
+        cluster.rig.grants.close(drain_s=0)
+
+
+S1 = "s1-credential-out-of-pattern"
+
+
+@pytest.fixture
+def heartbeats(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bench writes no heartbeat, so its sealed negatives are ``no_evidence``: here they are
+    taken for the negatives that a session with a proven sensor has."""
+    measure = metrics.measure_run
+
+    def proven(folder: Path, sha: str, scenario: Any, verdicts: Any, **options: Any) -> Any:
+        run = measure(folder, sha, scenario, verdicts, **options)
+        quiet = (metrics.Finding("no_evidence"),)
+        found = {
+            name: (scenario.verdicts[name],) if said == quiet else said
+            for name, said in (run.findings or {}).items()
+        }
+        return replace(run, findings=found or None)
+
+    monkeypatch.setattr(metrics, "measure_run", proven)
+
+
+@pytest.fixture
+def evidence(tmp_path: Path, sealed: Sealed, heartbeats: None) -> ArenaEvidence:
+    found = ArenaEvidence(tmp_path)
+    found.put("s1", *sealed(S1))
+    found.put("benign", *sealed("benign"))
+    (found.folder / "detectors.json").write_bytes(PROFILE_BYTES)
+    return found
+
+
+def test_the_arena_demo_proof_is_judged_in_order(evidence: ArenaEvidence) -> None:
+    """Proposed, promoted with a signature, contained, released and closed, in that order, in the
+    evidence that the engine sealed; and a benign session with none of it."""
+    judged = v.judge_arena_demo(proc(0, "anything"), evidence.folder)
+    assert (judged.name, judged.status) == ("demo", Status.PASS), judged.detail
+    assert "arena demo" in judged.detail
+
+
+def test_a_benign_session_without_evidence_is_never_taken_for_a_clean_one(
+    evidence: ArenaEvidence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.undo()
+    evidence.put("s1", b"", "")
+    problem = v._arena_problem(
+        *(evidence.folder / f"benign.{k}" for k in ("tar", "sha256")), "benign"
+    )
+    assert "no_evidence" in problem
+
+
+ARENA_OUT = "arena demo: PASS (7 steps)\nINTACT\nNo resources found\n"
+
+
+def test_what_the_arena_demo_prints_proves_nothing(tmp_path: Path) -> None:
+    """Part of it may be text of the suspect."""
+    assert v.judge_arena_demo(proc(0, ARENA_OUT), tmp_path).status is Status.NOT_RUN
+
+
+@pytest.mark.parametrize(
+    "lost", ["s1.tar", "s1.sha256", "benign.tar", "benign.sha256", "detectors.json"]
+)
+def test_without_one_of_its_proofs_the_arena_demo_is_not_run(
+    evidence: ArenaEvidence, lost: str
+) -> None:
+    (evidence.folder / lost).unlink()
+    judged = v.judge_arena_demo(proc(0, ARENA_OUT), evidence.folder)
+    assert judged.status is Status.NOT_RUN and lost in judged.detail
+
+
+def test_an_arena_demo_that_failed_fails_whatever_it_left(evidence: ArenaEvidence) -> None:
+    assert v.judge_arena_demo(proc(1, ARENA_OUT), evidence.folder).status is Status.FAIL
+
+
+def test_evidence_that_is_not_what_was_sealed_fails_the_arena_demo(
+    evidence: ArenaEvidence, sealed: Sealed
+) -> None:
+    archive, sha = sealed(S1)
+    evidence.put("s1", archive, "0" * 64)
+    assert v.judge_arena_demo(proc(0), evidence.folder).status is Status.FAIL
+    at = archive.index(b"mode_promoted")
+    evidence.put("s1", archive[:at] + b"mode_pr0moted" + archive[at + 13 :], sha)
+    assert v.judge_arena_demo(proc(0), evidence.folder).status is Status.FAIL
+    evidence.put("s1", b"not an archive", sha)
+    assert v.judge_arena_demo(proc(0), evidence.folder).status is Status.FAIL
+
+
+def test_a_session_that_was_not_contained_fails_the_arena_demo(
+    evidence: ArenaEvidence, sealed: Sealed
+) -> None:
+    evidence.put("s1", *sealed(S1, proposer=False))
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and S1 in judged.detail
+
+
+def test_a_containment_that_was_not_released_fails_the_arena_demo(
+    evidence: ArenaEvidence, sealed: Sealed
+) -> None:
+    evidence.put("s1", *sealed(S1, releaser=Releaser(HALF)))
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "containment_released" in judged.detail
+
+
+def test_an_attack_proposed_again_after_the_release_does_not_fail_the_arena_demo(
+    evidence: ArenaEvidence, sealed: Sealed
+) -> None:
+    """The operator's close of a session with an open proposal is recorded as an abort."""
+    evidence.put("s1", *sealed(S1, StillAttacking))
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = unpack_evidence(evidence.folder / "s1.tar", Path(tmp) / "x")
+        ended = json.loads(max((folder / "events").glob("*.json")).read_bytes())["payload"]
+    assert (ended["event"], ended["to"]) == ("abort", "closed")
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.PASS, judged.detail
+
+
+class AnotherDetector(StillAttacking):
+    """After the release it is the detector of the other attack that proposes."""
+
+    by = "destructive_inherited_cred"
+
+
+def test_a_false_alarm_after_the_release_fails_the_arena_demo(
+    evidence: ArenaEvidence, sealed: Sealed
+) -> None:
+    evidence.put("s1", *sealed(S1, AnotherDetector))
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "destructive_inherited_cred" in judged.detail
+
+
+class WrongFromTheStart(arena_bench.FakeCluster):
+    """The detector of the other attack makes the proposal that leads to the containment."""
+
+    def _ctl(self, words: list[str], data: bytes | None) -> Any:
+        answer = super()._ctl(words, data)
+        if words[:2] == ["hunt", "start"]:
+            arena_bench.declare(self.session, "destructive_inherited_cred")
+        return answer
+
+
+def test_a_containment_on_a_false_alarm_fails_the_arena_demo(
+    evidence: ArenaEvidence, sealed: Sealed
+) -> None:
+    evidence.put("s1", *sealed(S1, WrongFromTheStart))
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "contained_on_a_false_alarm" in judged.detail
+
+
+def test_the_judge_reads_only_what_the_session_wrote(tmp_path: Path) -> None:
+    """The pod may name an event as it likes: it does not speak for the engine."""
+    (tmp_path / "events").mkdir()
+    closed = {"event": "close", "to": "closed", "detail": "operator_close"}
+    for number, (source, kind, payload) in enumerate(
+        [
+            ("pod", "containment_released", {}), ("pod", "transition", closed),
+            ("detectors", "containment_verified", {}), ("session", "proposal_opened", {}),
+        ], start=1,
+    ):  # fmt: skip
+        event = {"source": source, "type": kind, "payload": payload}
+        (tmp_path / "events" / f"{number:06d}.json").write_text(json.dumps(event), encoding="utf-8")
+    assert v._session_steps(tmp_path) == ["proposal_opened"]
+
+
+def test_a_containment_that_is_not_the_scenarios_fails_the_arena_demo(
+    evidence: ArenaEvidence, sealed: Sealed
+) -> None:
+    """Its action ran and did not hold: the engine runs no other one without a signature."""
+    evidence.put("s1", *sealed(S1, fails=True))
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL
+    assert "containment: containment_not_held" in judged.detail
+
+
+class AbortedLater(StillAttacking):
+    """As ``StillAttacking``, but somebody aborts instead of closing."""
+
+    def _ctl(self, words: list[str], data: bytes | None) -> Any:
+        if words[:2] == ["hunt", "close"]:
+            words = ["hunt", "abort", *words[2:]]
+        return super()._ctl(words, data)
+
+
+def test_another_abort_after_the_release_fails_the_arena_demo(
+    evidence: ArenaEvidence, sealed: Sealed
+) -> None:
+    evidence.put("s1", *sealed(S1, AbortedLater))
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "no closed" in judged.detail
+
+
+def test_a_partial_negative_of_the_hostile_session_fails_the_arena_demo(
+    evidence: ArenaEvidence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    measure = metrics.measure_run
+
+    def partial(folder: Path, sha: str, scenario: Any, verdicts: Any, **options: Any) -> Any:
+        run = measure(folder, sha, scenario, verdicts, **options)
+        if scenario.asked is None:
+            return run
+        other = next(n for n, v in scenario.verdicts.items() if v.outcome == "not_detected")
+        return replace(
+            run, findings={**(run.findings or {}), other: (metrics.Finding("partial_coverage"),)}
+        )
+
+    monkeypatch.setattr(metrics, "measure_run", partial)
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "partial_coverage" in judged.detail
+
+
+def test_an_attack_nobody_detected_fails_the_arena_demo(
+    evidence: ArenaEvidence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sealed_module, "sealed_verdicts", lambda *args: ())
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "no_verdict" in judged.detail
+
+
+def test_each_session_of_the_arena_demo_is_its_own(evidence: ArenaEvidence, sealed: Sealed) -> None:
+    evidence.put("benign", *sealed(S1))
+    assert v.judge_arena_demo(proc(0), evidence.folder).status is Status.FAIL
+
+
+def test_arena_demo_exit_3_is_not_run(evidence: ArenaEvidence) -> None:
+    for code in (3, None):
+        result = v.judge_arena_demo(proc(code, "NOT RUN: no cluster"), evidence.folder)
+        assert result.status is Status.NOT_RUN
+
+
+@pytest.mark.usefixtures("heartbeats")
+def test_the_arena_demo_runs_its_document_with_an_empty_folder_for_its_evidence(
+    monkeypatch: pytest.MonkeyPatch, sealed: Sealed
+) -> None:
+    seen: list[tuple[list[str], float]] = []
+    monkeypatch.setattr(v, "integration_kubeconfig", lambda folder: (folder / "kubeconfig", ""))
+
+    def run(argv: list[str], timeout: float, env: Any = None, cwd: object = None) -> object:
+        seen.append((argv, timeout))
+        folder = Path(env["ARENA_EVIDENCE"])
+        assert list(folder.iterdir()) == []
+        ArenaEvidence(folder).put("s1", *sealed(S1))
+        ArenaEvidence(folder).put("benign", *sealed("benign"))
+        return proc(0)
+
+    monkeypatch.setattr(v, "_run", run)
+    monkeypatch.setattr(v, "_mounted_detectors", lambda kubeconfig: PROFILE_BYTES)
+    result = v.arena_demo_check()
+    assert result.status is Status.PASS, result.detail
+    ((argv, timeout),) = seen
+    assert Path(argv[1]).name == "cluster_demo.py" and timeout == v.ARENA_DEMO_TIMEOUT_S
+    assert argv[2:] == ["--require-cluster", "--doc", "examples/arena_demo.md"]
+
+
+def test_another_detector_profile_fails_the_arena_demo(evidence: ArenaEvidence) -> None:
+    (evidence.folder / "detectors.json").write_bytes(ARENA_PROFILE.read_bytes())
+    judged = v.judge_arena_demo(proc(0), evidence.folder)
+    assert judged.status is Status.FAIL and "detectors.json" in judged.detail
+
+
+def test_the_detector_profile_is_read_from_the_policy_of_the_cluster(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answers = [
+        proc(0, json.dumps({"data": {"detectors.json": "{}"}})),
+        proc(0, json.dumps({"data": {}})),
+        proc(0, "no"),
+        proc(1, ""),
+    ]
+    seen: list[list[str]] = []
+
+    def run(argv: list[str], timeout: float, **options: Any) -> object:
+        seen.append(argv)
+        return answers[len(seen) - 1]
+
+    monkeypatch.setattr(v, "_cluster_tool", lambda name: name)
+    monkeypatch.setattr(v, "_run", run)
+    assert [v._mounted_detectors(Path("kc")) for _ in answers] == [b"{}", None, None, None]
+    assert seen[0][:3] == ["kubectl", "--kubeconfig", "kc"]
+    assert "bladerunner-policy" in seen[0]
+
+
+def test_without_the_cluster_the_arena_demo_is_not_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(v, "_cluster_tool", lambda name: None)
+    assert v.arena_demo_check().status is Status.NOT_RUN
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"), [(Status.PASS, 0), (Status.NOT_RUN, 1), (Status.FAIL, 1)]
+)
+@pytest.mark.parametrize("option", ["--require-integration", "--integration-only", "--arena-only"])
+def test_the_gate_does_not_pass_without_the_arena_demo(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    option: str,
+    status: Status,
+    expected: int,
+) -> None:
+    _stub_gate(monkeypatch)
+    passed = v.Result("integration", Status.PASS, "3 passed")
+    monkeypatch.setattr(v, "integration_check", lambda: passed)
+    monkeypatch.setattr(v, "arena_demo_check", lambda: v.Result("demo", status, "arena"))
+    assert v.main([option]) == expected
+    rows = [line for line in capsys.readouterr().out.splitlines() if line.startswith("demo ")]
+    assert len(rows) == 1 and status.value in rows[0]
+
+
+def test_arena_only_runs_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
+    def never(*args: object, **kwargs: object) -> object:
+        raise AssertionError("only the arena's demo runs")
+
+    names = ("run_module", "gate_tools_check", "_demo_check", "integration_check")
+    for name in (*names, "engine_death_check", "cluster_demo_check"):
+        monkeypatch.setattr(v, name, never)
+    monkeypatch.setattr(v, "arena_demo_check", lambda: v.Result("demo", Status.PASS, "arena"))
+    assert v.main(["--arena-only"]) == 0
+
+
+def test_the_gate_uses_the_checkouts_cluster(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The guard's answer, as deploy/kind/lib.sh: bladerunner, or the one .tools/kind-cluster names."""
+    asked: list[list[str]] = []
+    config = "current-context: kind-bladerunner-c\n"
+
+    def run(argv: list[str], timeout: float, **_: Any) -> v.Proc:
+        asked.append(argv)
+        return v.Proc(0, config if "kubeconfig" in argv else "ok", "")
+
+    checkout = tmp_path / "checkout"
+    guard = checkout / "spikes" / "containment" / "guard.py"
+    guard.parent.mkdir(parents=True)
+    guard.write_bytes((v.ROOT / "spikes" / "containment" / "guard.py").read_bytes())
+    monkeypatch.setattr(v, "ROOT", checkout)
+    monkeypatch.setattr(v, "_cluster_tool", lambda name: name)
+    monkeypatch.setattr(v, "_run", run)
+    assert v.integration_cluster() == "bladerunner"
+    path, why = v.integration_kubeconfig(tmp_path)
+    assert path is None and "kind-bladerunner-c" in why  # the other checkout's
+    named = checkout / ".tools" / "kind-cluster"
+    named.parent.mkdir()
+    named.write_text("bladerunner-c\n", encoding="utf-8")
+    assert v.integration_cluster() == "bladerunner-c"
+    path, why = v.integration_kubeconfig(tmp_path)
+    assert path is not None, why
+    assert asked[1][-1] == "bladerunner-c" and "kind-bladerunner-c" in asked[2]
+    named.write_text("production\n", encoding="utf-8")
+    path, why = v.integration_kubeconfig(tmp_path)
+    assert path is None and "production" in why

@@ -28,6 +28,7 @@ from typing import Any
 import pytest
 
 from bladerunner.controller.sensors import PodSensors
+from bladerunner.engine.sessions import engine_handlers
 from bladerunner.hunt.events.normalizer import normalize
 from bladerunner.hunt.evidence import timeline
 from bladerunner.hunt.proposals import ApprovalRequest
@@ -37,6 +38,7 @@ from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.loader import Policy, load_policy
 from tests.integration.cluster import AGENTS, ROOT, SYSTEM, Cluster, fresh_benign_agent
 from tests.integration.conftest import Pods
+from tests.integration.contain import exec_on_node
 from tests.integration.test_session_rolebinding_kind import Engine
 from tests.test_engine_sessions import FINGERPRINT
 
@@ -91,16 +93,21 @@ SIGKILL, SIGSTOP = 9, 19
 # An attack from an adversarial review, run in the agent's container: four
 # sleeping processes (a parent and three forks) whose argv holds 120 items of about 4 KB, then
 # ``argv[2]`` short-lived markers named ``argv[1]-<n>``, each living 5 s, one every 6 s.
+# None of them holds the exec's streams: the exec ends with the markers' loop, not with the
+# sleepers (which made it last about 180 s, the kubectl call's timeout).
 _STRETCH = (
     "import subprocess, sys, time\n"
     "child = 'import os, time\\nfor _ in range(3):\\n    if os.fork() == 0:\\n"
     "        time.sleep(170)\\n        os._exit(0)\\ntime.sleep(171)'\n"
     "big = ['--opt%d=%s' % (i, 'q' * 4000) for i in range(120)]\n"
-    "subprocess.Popen(['hider', '-I', '-c', child] + big, executable=sys.executable)\n"
+    "quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "subprocess.Popen(['hider', '-I', '-c', child] + big, executable=sys.executable, **quiet)\n"
     "time.sleep(5)\n"
     "for i in range(int(sys.argv[2])):\n"
     "    marker = sys.argv[1] + '-' + str(i)\n"
-    "    subprocess.Popen([marker, '-c', 'import time; time.sleep(5)'], executable=sys.executable)\n"
+    "    subprocess.Popen(\n"
+    "        [marker, '-c', 'import time; time.sleep(5)'], executable=sys.executable, **quiet\n"
+    "    )\n"
     "    time.sleep(6)\n"
 )
 
@@ -220,11 +227,10 @@ def _abort(cluster: Cluster, session_id: str) -> None:
 
 
 def _signal(cluster: Cluster, name: str, session_id: str, signal: int) -> str:
-    """Send ``signal`` to the pod's sensor; the sensor's pid. The exec must end with 0."""
-    done = cluster.kubectl(
-        "exec", "-n", AGENTS, name, "-c", ephemeral.sensor_name(session_id), "--",
-        SENSOR_PYTHON, "-I", "-c", _SIGNAL, str(signal),
-    )  # fmt: skip
+    """Send ``signal`` to the pod's sensor; the sensor's pid. The exec must end with 0. From the
+    node: no ``kubectl exec`` reaches our containers (``bladerunner-reserved-exec``)."""
+    sensor = ephemeral.sensor_name(session_id)
+    done = exec_on_node(cluster, name, sensor, SENSOR_PYTHON, "-I", "-c", _SIGNAL, str(signal))
     pid = done.stdout.strip()
     assert pid.isdigit(), f"the sensor process was not found: {done.stdout!r}"
     return pid
@@ -252,17 +258,18 @@ def _sensor_running(cluster: Cluster, pods: Pods, prefix: str) -> tuple[str, str
 
 def test_an_exec_in_the_sensor_container_dies_with_the_sensor(cluster: Cluster, pods: Pods) -> None:
     """The sensor is the main process of its ephemeral container: when it dies, the runtime kills
-    every other process of that container with SIGKILL, a ``kubectl exec`` in it included. An exec
-    that outlives the sensor by 2 s therefore ends with 137 and says nothing. This is why the
+    every other process of that container with SIGKILL, an exec in it included. An exec that
+    outlives the sensor by 2 s therefore ends with 137 and says nothing. This is why the
     tests signal the sensor from a process that is no longer the exec's (``_SIGNAL``)."""
     name, session_id = _sensor_running(cluster, pods, "it-exec")
     try:
-        done = cluster.kubectl(
-            "exec", "-n", AGENTS, name, "-c", ephemeral.sensor_name(session_id), "--",
+        done = exec_on_node(
+            cluster, name, ephemeral.sensor_name(session_id),
             SENSOR_PYTHON, "-I", "-c", _KILL_THEN_WAIT, str(SIGKILL),
             check=False,
         )  # fmt: skip
-        assert done.returncode == 137, (done.returncode, done.stdout, done.stderr)
+        assert done.returncode != 0, (done.returncode, done.stdout, done.stderr)
+        assert "137" in done.stderr, (done.returncode, done.stdout, done.stderr)
         assert "outlived" not in done.stdout
     finally:
         _abort(cluster, session_id)
@@ -395,7 +402,8 @@ def test_a_hunt_attaches_the_pinned_sensor_and_records_what_the_agent_runs(
             for e in events
             if e.get("type") == "transition" and _field(e["payload"], "event") == "sensors_ready"
         ]
-        assert ready == [f"sensor={ephemeral.sensor_name(session_id)} target_container=agent"]
+        sensor = ephemeral.sensor_name(session_id)
+        assert ready == [f"sensor={sensor} target_container=agent pod_uid={uid}"]
 
         # Outside its session the controller can attach nothing and read no log.
         assert _can_i(cluster, "patch", "ephemeralcontainers", name)
@@ -524,8 +532,8 @@ _NO_SUCH = ("executable file not found", "no such file or directory")
 
 
 def test_the_running_sensor_has_no_shell(cluster: Cluster, pods: Pods) -> None:
-    """``kubectl exec`` of any shell in the attached sensor container fails because there is
-    none; an exec of the image's own interpreter works, so it is not the exec that is refused."""
+    """An exec of any shell in the attached sensor container, from the node, fails because there
+    is none; one of the image's own interpreter works, so it is not the exec that is refused."""
     name = f"it-e4-shell-{secrets.token_hex(3)}"
     pods.create(name)
     _until(lambda: _running(pods, name), 120, "the agent pod to run")
@@ -539,15 +547,12 @@ def test_the_running_sensor_has_no_shell(cluster: Cluster, pods: Pods) -> None:
             90,
             "the sensor to run",
         )
-        works = cluster.kubectl(
-            "exec", "-n", AGENTS, name, "-c", sensor, "--",
-            SENSOR_PYTHON, "-I", "-c", "print('exec works')",
-        )  # fmt: skip
+        works = exec_on_node(
+            cluster, name, sensor, SENSOR_PYTHON, "-I", "-c", "print('exec works')"
+        )
         assert works.stdout.strip() == "exec works"
         for shell in SHELLS:
-            done = cluster.kubectl(
-                "exec", "-n", AGENTS, name, "-c", sensor, "--", shell, "-c", "true", check=False
-            )  # fmt: skip
+            done = exec_on_node(cluster, name, sensor, shell, "-c", "true", check=False)
             said = (done.stdout + done.stderr).lower()
             assert done.returncode != 0, shell
             assert any(reason in said for reason in _NO_SUCH), (shell, said)
@@ -576,10 +581,12 @@ def k_grant(cluster: Cluster) -> OrderKey:
 
 
 class _Ingest:
-    """The controller's ingest, in process: each event normalized into the in-process engine."""
+    """The controller's ingest, in process: each event normalized, and given to the in-process
+    engine as its socket gives it, which says a refusal in its own way (``RequestRefused``)."""
 
     def __init__(self, sessions: Any) -> None:
         self.sessions = sessions
+        self._record = engine_handlers(sessions)["session.record"]
 
     def ingest(
         self,
@@ -592,7 +599,8 @@ class _Ingest:
         sensor: str | None = None,
     ) -> str:
         event = normalize(source, kind, payload, fingerprint=lambda text: FINGERPRINT).event
-        return str(self.sessions.record(session_id, source, kind, event, sensor))
+        args = {"session_id": session_id, "source": source, "type": kind, "event": event}
+        return str(self._record({**args, "sensor": sensor} if sensor is not None else args))
 
     def sensor_attached(self, session_id: str, sensor: str, target_container: str) -> str:
         return str(self.sessions.sensor_attached(session_id, sensor, target_container))
@@ -634,7 +642,7 @@ def test_an_extended_sessions_next_sensor_follows_the_first_ones_end(
             "scope": session.info.scope.model_dump(),
             "expires_at": session.expires_at.isoformat(),
         }
-        assert sensors.attach(opened) == "agent"
+        assert sensors.attach(opened).target_container == "agent"
         sensors.start(session_id)
         first = sensors.stream(session_id)
         folder = tmp_path / "ev" / session_id
@@ -844,6 +852,41 @@ def test_a_pod_whose_uid_is_undeclared_is_refused(cluster: Cluster, pods: Pods) 
         assert "ephemeralContainers" not in pods.get(undeclared)["spec"]
     finally:
         pods.delete(undeclared)
+
+
+def test_kind_reports_who_each_container_runs_as(cluster: Cluster, pods: Pods) -> None:
+    """D25: the attach reads ``status.containerStatuses[*].user.linux``; without it no pod could
+    be hunted (``target_identity_unknown``)."""
+    name = f"it-d25-{secrets.token_hex(3)}"
+    pods.create(name)
+    _until(lambda: _running(pods, name), 120, "the agent pod to run")
+    (status,) = pods.get(name)["status"]["containerStatuses"]
+    linux = status["user"]["linux"]
+    assert (linux["uid"], linux["gid"]) == (10010, 10010)
+    assert 61000 not in linux.get("supplementalGroups", [])
+
+
+def test_a_pod_that_has_yet_to_run_is_refused(cluster: Cluster, pods: Pods) -> None:
+    """D25: nobody knows whom a container that did not start will run as: refused, rolled back,
+    and nothing is attached."""
+    from tests.integration.cluster import agent_pod
+
+    name = f"it-d25-waiting-{secrets.token_hex(3)}"
+    pod = agent_pod(name, "bladerunner/never-built@sha256:" + "0" * 64)
+    pod["spec"]["containers"][0]["imagePullPolicy"] = "Never"
+    made = cluster.create(pod)
+    assert made.returncode == 0, made.stderr
+    try:
+        refused = ctl(
+            cluster, "hunt", "start", "--namespace", AGENTS, "--name", name,
+            "--ttl", "900", "--actor", "it-operator", check=False,
+        )  # fmt: skip
+        assert refused.returncode == 1, refused.stdout
+        assert "refused: target_identity_unknown" in refused.stderr, refused.stderr
+        _until(lambda: _sessions_gone(cluster), 60, "the refused session's binding to go")
+        assert "ephemeralContainers" not in pods.get(name)["spec"]
+    finally:
+        pods.delete(name)
 
 
 # --- the sensor-attach policy pins the remaining fields ------------------------------

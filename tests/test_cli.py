@@ -685,6 +685,18 @@ def test_approve_shows_each_verdict_before_signing(tmp_path: Path, ed25519_key: 
     assert out.index("egress_burst") < out.index("credential_use")  # in proposal order
 
 
+def test_the_verdicts_say_which_ones_a_detector_wrote(capsys: pytest.CaptureFixture[str]) -> None:
+    recorded = [
+        {**VERDICTS[0], "declared_by": "detectors"},
+        {**VERDICTS[1], "declared_by": "proposer"},
+    ]
+    assert cli._show_verdicts(recorded, True)
+    head, first, second = capsys.readouterr().out.splitlines()
+    assert "2" in head and "declared by the proposer" not in head
+    assert first.endswith("written by the engine's detector")
+    assert second.endswith("declared by the proposer (no detector checked it)")
+
+
 def test_approve_says_when_there_are_no_verdicts(
     request_file: Path, ed25519_key: Any, tmp_path: Path
 ) -> None:

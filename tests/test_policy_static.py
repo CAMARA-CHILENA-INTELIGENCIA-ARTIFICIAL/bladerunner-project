@@ -23,7 +23,9 @@ Since ADR-014 the actuator that changes the cluster runs in another process and 
 order signed with ``K_act`` (``policy.capability``). These checks follow it: only the engine
 references the signer (``sign_order``); only the HTTP receiver of ``k8s.actuator`` calls
 ``perform``; nothing in ``src/`` or ``examples/`` imports ``k8s.actuator``; and ``k8s.actuator``
-imports nothing of ``bladerunner`` but the client, the resolver and the capability module.
+and
+``k8s.contain``, its only path to the cluster, import nothing of ``bladerunner`` but the modules in
+``K8S_ACTUATOR_IMPORTS``.
 """
 
 from __future__ import annotations
@@ -104,13 +106,32 @@ SIGNER_MODULES = frozenset(
 # the actuator process, and it imports nothing of bladerunner but these.
 K8S_ACTUATOR_MODULE = "bladerunner.k8s.actuator"
 K8S_ACTUATOR_PATH = "src/bladerunner/k8s/actuator.py"
+K8S_CONTAIN_PATH = "src/bladerunner/k8s/contain.py"
+K8S_ISOLATE_PATH = "src/bladerunner/k8s/isolate.py"
+# What rung 1 adds to the actuator process (b9): the pins, the stopper, and the vocabulary of the
+# answer of ``suspend``, which the engine reads too and which imports nothing of bladerunner.
+K8S_RUNG_PATHS = (
+    "src/bladerunner/k8s/pins.py",
+    "src/bladerunner/k8s/suspend.py",
+    "src/bladerunner/k8s/release.py",
+    "src/bladerunner/policy/suspension.py",
+    "src/bladerunner/policy/release.py",
+)
 K8S_ACTUATOR_IMPORTERS = frozenset({"src/bladerunner/controller/actuator_process.py"})
 K8S_ACTUATOR_IMPORTS = frozenset(
     {
         "bladerunner.k8s.client",
+        "bladerunner.k8s.contain",
+        "bladerunner.k8s.contain_scope",
+        "bladerunner.k8s.gitops",
+        "bladerunner.k8s.isolate",
+        "bladerunner.k8s.pins",
         "bladerunner.k8s.receiver",
-        "bladerunner.k8s.resolver",
+        "bladerunner.k8s.suspend",
+        "bladerunner.k8s.release",
         "bladerunner.policy.capability",
+        "bladerunner.policy.release",
+        "bladerunner.policy.suspension",
     }
 )
 
@@ -315,7 +336,7 @@ def check_k8s_actuator(sources: list[tuple[str, str]]) -> list[str]:
             if _under(module, K8S_ACTUATOR_MODULE) and rel not in K8S_ACTUATOR_IMPORTERS:
                 problems.append(f"{rel}:{line}: imports {K8S_ACTUATOR_MODULE}")
             if (
-                rel == K8S_ACTUATOR_PATH
+                rel in (K8S_ACTUATOR_PATH, K8S_CONTAIN_PATH, K8S_ISOLATE_PATH, *K8S_RUNG_PATHS)
                 and _under(module, "bladerunner")
                 and not any(_under(module, allowed) for allowed in K8S_ACTUATOR_IMPORTS)
             ):
@@ -435,7 +456,7 @@ def test_only_the_receiver_performs_an_order() -> None:
 
 def test_the_actuator_process_keeps_to_its_own_imports() -> None:
     sources = _sources()
-    assert K8S_ACTUATOR_PATH in {rel for rel, _ in sources}
+    assert {K8S_ACTUATOR_PATH, K8S_CONTAIN_PATH, K8S_ISOLATE_PATH} <= {rel for rel, _ in sources}
     assert check_k8s_actuator(sources) == []
 
 

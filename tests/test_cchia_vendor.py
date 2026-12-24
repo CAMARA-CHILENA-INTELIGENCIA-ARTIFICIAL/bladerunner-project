@@ -102,3 +102,81 @@ def test_gate_runs_mypy_on_src_only(monkeypatch: pytest.MonkeyPatch) -> None:
     mypy = [call[1:] for call in calls if call[0] == "mypy"]
     assert mypy == [("src",)]
     assert not any("vendor" in arg for call in calls for arg in call)
+
+
+def test_the_image_copies_the_pinned_commit_of_the_submodule() -> None:
+    """The image copies the submodule's worktree (ADR-017): it is the pinned commit when the
+    submodule's HEAD is the pin and its folder has nothing changed or untracked."""
+    head = subprocess.run(  # nosec B603, B607 - fixed argv, git found on PATH
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT / SUBMODULE,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if head.returncode != 0:
+        pytest.skip("the submodule is not checked out")
+    assert head.stdout.strip() == PINNED
+    status = subprocess.run(  # nosec B603, B607 - fixed argv, git found on PATH
+        # Contents up to line endings, which the image's build normalizes to the commit's LF; the
+        # image's COPY sets its own modes.
+        ["git", "-c", "core.fileMode=false", "-c", "core.autocrlf=true", "status", "--porcelain"]
+        + ["--untracked-files=all", "--", "seguridad-ia-cchia"],
+        cwd=ROOT / SUBMODULE,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert status.stdout == ""
+
+
+# --- Fix round (Le-A reviews M4, m-4): the pin is enforced when the image is built ---
+
+PIN_LISTS = ROOT / "deploy" / "images" / "bladerunner"
+
+
+def _pin_script() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "cchia_image_pin", ROOT / "scripts" / "cchia_image_pin.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_image_lists_are_the_blobs_of_the_pinned_commit() -> None:
+    """``cchia.sha256`` (every file of the skill folder at the pin, as git stores it) and
+    ``cchia.text`` (those whose line endings a checkout may change) are what the script makes from
+    the pinned commit: the build checks the copied folder against them."""
+    if not (ROOT / SUBMODULE / ".git").exists():
+        pytest.skip("the submodule is not checked out")
+    sums, text = _pin_script().lists(ROOT)
+    assert (PIN_LISTS / "cchia.sha256").read_bytes() == sums.encode("utf-8")
+    assert (PIN_LISTS / "cchia.text").read_bytes() == text.encode("utf-8")
+    names = [line.split("  ", 1)[1] for line in sums.splitlines()]
+    assert len(names) == 168 and "./scripts/cchia.py" in names
+    assert set(text.splitlines()) <= set(names)
+
+
+def test_the_text_files_are_those_without_nul_or_carriage_return() -> None:
+    module = _pin_script()
+    assert module.is_text(b"a\nb\n")
+    assert not module.is_text(b"a\r\nb\r\n")  # stored with CRLF: copied as it is
+    assert not module.is_text(b"\x00\x01")  # binary
+
+
+def test_the_skill_folder_has_nothing_ignored_either() -> None:
+    """An ignored file inside the skill folder would enter the build context too (the build's
+    check refuses it; this says so before any build)."""
+    if not (ROOT / SUBMODULE / ".git").exists():
+        pytest.skip("the submodule is not checked out")
+    status = subprocess.run(  # nosec B603, B607 - fixed argv, git found on PATH
+        ["git", "status", "--porcelain", "--ignored", "--untracked-files=all", "--"]
+        + ["seguridad-ia-cchia"],
+        cwd=ROOT / SUBMODULE,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert [line for line in status.stdout.splitlines() if line.startswith(("!!", "??"))] == []

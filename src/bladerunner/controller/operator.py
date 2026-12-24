@@ -16,8 +16,8 @@ nothing, and the engine checks every argument and verifies every signature itsel
   aborted (``ingest_unavailable``); if the sensor is not attached, it is aborted with the attach's
   code (``target_runs_as_sensor_uid``, ``attach_forbidden``, ...; ``sensor_not_attached`` for
   anything else): a hunt never runs without its sensor. The engine's ``sensors_ready`` names the
-  sensor and the container whose process namespace it shares (the pod's first), so the evidence
-  records them. A start that fails after the attach (the sensors not marked ready, the reading not
+  sensor, the container whose process namespace it shares (the pod's first) and the uid of the
+  pod the attach patch tested, so the evidence records them. A start that fails after the attach (the sensors not marked ready, the reading not
   started) is aborted too (``not_started``); the sensor runs on in the pod, since an ephemeral
   container is never removed, and the evidence records it first (UNAVAILABLE
   ``sensor_left_attached``; ``sensor_unconfirmed`` for an attach whose answer was lost and that
@@ -25,7 +25,8 @@ nothing, and the engine checks every argument and verifies every signature itsel
 * ``session.abort`` and ``session.close``: relayed, then the session's ingest and sensor are
   closed, also when the engine no longer has the session (``no_session``); a close the engine
   refuses keeps them.
-* ``session.extend`` and ``proposals.submit_approval`` carry signatures, which the engine checks
+* ``session.extend``, ``session.promote``, ``session.release`` and ``proposals.submit_approval`` carry
+  signatures, which the engine checks
   with ``ssh-keygen``: they get ``SIGNED_DEADLINE_S`` instead of the protocol's 5 s. An accepted
   extension moves the expiry the sensor is read to, after the engine's answer; the next sensor is
   attached only when the current one ends (one per pod, ``controller.sensors``). If the sensors
@@ -54,14 +55,26 @@ from bladerunner.controller import sensors as pod_sensors
 from bladerunner.controller.ingest import Send, SensorIngest
 from bladerunner.controller.wire import Handler, RequestRefused, WireError
 from bladerunner.hunt.session import SESSION_ID
-from bladerunner.k8s.ephemeral import REFUSED_UNCONFIRMED, AttachRefused, sensor_name
+from bladerunner.k8s.ephemeral import (
+    REFUSED_UNCONFIRMED,
+    Attached,
+    AttachRefused,
+    SensorLeft,
+    sensor_name,
+)
 
 logger = logging.getLogger(__name__)
 
 SIGNED_DEADLINE_S: Final = 25.0
+# The relays that wait for a CCHIA pass in the engine (ADR-017 item 5): an open, its 5 s and the
+# before-pass (``settings.MAX_BEFORE_DEADLINE_S``); a close, the after-pass
+# (``settings.MAX_AFTER_DEADLINE_S``), the seal and the revoke. tests/test_controller_ctl.py ties
+# them to those limits.
+OPEN_DEADLINE_S: Final = 25.0
+CLOSE_DEADLINE_S: Final = 135.0
 CONTROLLER_ACTOR: Final = "controller"
-SENSOR_LEFT: Final = "sensor_left_attached"  # a rolled-back start whose sensor runs on
-SENSOR_UNCONFIRMED: Final = "sensor_unconfirmed"  # an attach whose answer was lost
+SENSOR_LEFT: Final = pod_sensors.SENSOR_LEFT  # a rolled-back start whose sensor runs on
+SENSOR_UNCONFIRMED: Final = pod_sensors.SENSOR_UNCONFIRMED
 EXTENSION_SENSOR: Final = "extension_sensor_not_attached"  # an extension whose sensor can't follow
 READER_LOST: Final = "reader_lost"  # an open session whose sensor nobody reads
 OPEN_LOCK_WAIT_S: Final = 10.0  # an open behind another one waits this long, then is refused
@@ -76,10 +89,16 @@ _PLAIN: Final = (
     "session.status",
     "session.extension_request",
     "session.promotion_request",
+    "session.release_request",
     "proposals.list",
     "proposals.show",
 )
-_SIGNED: Final = ("session.extend", "session.promote", "proposals.submit_approval")
+_SIGNED: Final = (
+    "session.extend",
+    "session.promote",
+    "session.release",
+    "proposals.submit_approval",
+)
 _CLOSING: Final = ("session.abort", "session.close")
 OPERATOR_COMMANDS: Final = ("session.open", *_PLAIN, *_SIGNED, *_CLOSING)
 
@@ -87,7 +106,7 @@ OPERATOR_COMMANDS: Final = ("session.open", *_PLAIN, *_SIGNED, *_CLOSING)
 class Sensors(Protocol):
     """The pod sensors of the sessions (``controller.sensors.PodSensors``)."""
 
-    def attach(self, opened: Mapping[str, object]) -> str | None: ...
+    def attach(self, opened: Mapping[str, object]) -> Attached | None: ...
 
     def start(self, session_id: str) -> None: ...
 
@@ -103,7 +122,7 @@ class Sensors(Protocol):
 class _NoSensors:
     """No pod sensor: the sessions run on the ingest alone (tests of the relay only)."""
 
-    def attach(self, opened: Mapping[str, object]) -> str | None:
+    def attach(self, opened: Mapping[str, object]) -> Attached | None:
         return None
 
     def start(self, session_id: str) -> None:
@@ -142,12 +161,22 @@ def operator_handlers(
 
 
 def operator_service(
-    send: Send, signed: Send, ingest: SensorIngest, *, sensors: Sensors | None = None
+    send: Send,
+    signed: Send,
+    ingest: SensorIngest,
+    *,
+    sensors: Sensors | None = None,
+    open_send: Send | None = None,
+    close_send: Send | None = None,
 ) -> tuple[dict[str, Handler], Callable[[], None]]:
     """The operator's commands and ``forget_lost``, the controller's start check: an open
     session nobody reads is declared ``reader_lost`` and aborted (``RequestRefused`` when the
-    engine cannot be asked)."""
+    engine cannot be asked). ``open_send`` and ``close_send`` relay ``session.open`` and
+    ``session.close`` (``OPEN_DEADLINE_S`` and ``CLOSE_DEADLINE_S``: the CCHIA passes); ``send``
+    by default."""
     pods: Sensors = sensors if sensors is not None else _NoSensors()
+    to_open = open_send or send
+    to_close = close_send or send
     opening = threading.Lock()  # an open and the reader check, one at a time
 
     def forget_closed(limit: int | None = MAX_LOST_PER_OPEN) -> None:
@@ -198,7 +227,7 @@ def operator_service(
 
     def _open(args: Mapping[str, object]) -> object:
         forget_closed()
-        opened = _relay(send, "session.open", args)
+        opened = _relay(to_open, "session.open", args)
         if not isinstance(opened, dict):
             raise RequestRefused("engine_unreachable")
         session_id = opened.get("session_id")
@@ -211,30 +240,35 @@ def operator_service(
             roll_back(session_id)
             raise RequestRefused("ingest_unavailable") from None
         try:
-            target = pods.attach(opened)
+            attached = pods.attach(opened)
         except Exception as exc:  # noqa: BLE001 - no sensor, no hunt
             code = exc.code if isinstance(exc, AttachRefused) else "sensor_not_attached"
-            logger.error("%s: the sensor was not attached: %s", session_id, code)
+            if isinstance(exc, SensorLeft):  # the patch was sent: the sensor runs on (C-I2)
+                logger.error("%s: the sensor is not to be read: %s", session_id, exc.why)
+            else:
+                logger.error("%s: the sensor was not attached: %s", session_id, code)
+            if code == SENSOR_LEFT:
+                leave(session_id, opened)
             if code == REFUSED_UNCONFIRMED:  # it may run in the pod: on the record
                 declare(session_id, SENSOR_UNCONFIRMED)
             ingest.close(session_id)
             roll_back(session_id)
             raise RequestRefused(code) from None
         ready_args: dict[str, object] = {"session_id": session_id}
-        if target is not None:
-            ready_args.update(sensor=sensor_name(session_id), target_container=target)
+        if attached is not None:
+            ready_args.update(sensor=sensor_name(session_id), **attached._asdict())
         try:
             ready = _relay(send, "session.sensors_ready", ready_args)
         except RequestRefused as refused:
             logger.error("%s: the sensors were not marked ready: %s", session_id, refused.code)
-            not_started(session_id, target, opened)
+            not_started(session_id, attached, opened)
         try:
             pods.start(session_id)
         except Exception as exc:  # noqa: BLE001 - never observing with nobody reading
             logger.error(
                 "%s: the sensor's reading did not start: %s", session_id, type(exc).__name__
             )
-            not_started(session_id, target, opened)
+            not_started(session_id, attached, opened)
         return ready
 
     def declare(session_id: str, code: str, generation: int = 0) -> bool:
@@ -245,25 +279,33 @@ def operator_service(
             return False
         return True
 
-    def not_started(session_id: str, target: str | None, opened: Mapping[str, object]) -> NoReturn:
-        """Undo a start past the attach: the sensor runs on in the pod (an ephemeral container
-        is never removed), which the session's evidence records before its abort. If the
-        session is closed already (a close raced the open, final review m-10), the record cannot
-        take it: the controller's log names the sensor and its pod instead."""
+    def leave(session_id: str, opened: Mapping[str, object]) -> None:
+        """Record the sensor that stays in the pod (an ephemeral container is never removed). If
+        the session is closed already (a close raced the open, final review m-10), the record
+        cannot take it: the controller's log names the sensor and its pod instead."""
+        if declare(session_id, SENSOR_LEFT):
+            return
+        scope = opened.get("scope")
+        where = (
+            f"{scope.get('namespace')}/{scope.get('name')}"
+            if isinstance(scope, dict)
+            else "its target pod"
+        )
+        logger.error(
+            "%s: sensor %s left attached in %s after the session closed: not on its record",
+            session_id,
+            sensor_name(session_id),
+            where,
+        )
+
+    def not_started(
+        session_id: str, attached: Attached | None, opened: Mapping[str, object]
+    ) -> NoReturn:
+        """Undo a start past the attach: the session's evidence records the sensor that runs on
+        before its abort."""
         pods.stop(session_id)
-        if target is not None and not declare(session_id, SENSOR_LEFT):
-            scope = opened.get("scope")
-            where = (
-                f"{scope.get('namespace')}/{scope.get('name')}"
-                if isinstance(scope, dict)
-                else "its target pod"
-            )
-            logger.error(
-                "%s: sensor %s left attached in %s after the session closed: not on its record",
-                session_id,
-                sensor_name(session_id),
-                where,
-            )
+        if attached is not None:
+            leave(session_id, opened)
         ingest.close(session_id)
         roll_back(session_id)
         raise RequestRefused("not_started") from None
@@ -277,10 +319,12 @@ def operator_service(
             pass  # the engine's sweep and the granter's reaper still close it
 
     def closing(kind: str) -> Handler:
+        sender = to_close if kind == "session.close" else send
+
         def handle(args: Mapping[str, object]) -> object:
             session_id = args.get("session_id")
             try:
-                answer = _relay(send, kind, args)
+                answer = _relay(sender, kind, args)
             except RequestRefused as refused:
                 if refused.code == "no_session" and type(session_id) is str:
                     pods.stop(session_id)  # the engine forgot it: so do the sensor

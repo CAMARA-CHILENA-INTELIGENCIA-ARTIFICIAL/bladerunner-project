@@ -1,16 +1,19 @@
 # The shape of a session RoleBinding (ADR-014 4; diseño §4 item 5; ADR-015 item 6). It applies to
 # every rolebinding that refers to a bladerunner-session-* role or to a session's Role
-# br-hs-<16 hex>-(observe|contain), to every rolebinding that carries the bladerunner.io/session or
+# br-hs-<16 hex>-(observe|contain|cchia), to every rolebinding that carries the bladerunner.io/session or
 # bladerunner.io/mode label (V1 fix wave V7: the sensor-attach policy's parameter is every
 # RoleBinding labelled bladerunner.io/mode=observe, so only the granter may set that label, at
 # creation or by relabelling), and to every rolebinding the granter creates, whatever it refers to.
 # Such a binding must:
 # - be created by the granter, and refer to the Role br-<its session>-<its mode>: observe
-#   (TASK-014 E5) or contain (ADR-015 item 5), both pinned by bladerunner-session-role. No
+#   (TASK-014 E5), contain (ADR-015 item 5) or cchia (ADR-017 item 2), all pinned by
+#   bladerunner-session-role. No
 #   session binding refers to a cluster role;
-# - have one subject: the controller's ServiceAccount for observe, the actuator's for contain;
+# - have one subject: the controller's ServiceAccount for observe, the actuator's for contain,
+#   bladerunner-cchia for cchia;
 # - carry the session label, the mode label of its role, the target-pod annotation, and an
-#   expires-at annotation (RFC 3339, UTC) at most 8 hours after its creation.
+#   expires-at annotation (RFC 3339, UTC) at most 8 hours after its creation;
+# - carry no finalizer: it would outlive its deletion, with its right.
 # creationTimestamp is set before validating admission runs; the integration test of batch c4a2
 # confirms it on kind. An evaluation error denies (failurePolicy Fail).
 apiVersion: admissionregistration.k8s.io/v1
@@ -31,7 +34,7 @@ spec:
     - name: session-binding-or-granter
       expression: >-
         object.roleRef.name.startsWith('bladerunner-session-') ||
-        object.roleRef.name.matches('^br-hs-[0-9a-f]{16}-(observe|contain)$') ||
+        object.roleRef.name.matches('^br-hs-[0-9a-f]{16}-(observe|contain|cchia)$') ||
         (has(object.metadata.labels) &&
          ('bladerunner.io/session' in object.metadata.labels ||
           'bladerunner.io/mode' in object.metadata.labels)) ||
@@ -48,7 +51,9 @@ spec:
     - name: annotations
       expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
     - name: subject
-      expression: "variables.mode == 'observe' ? 'bladerunner-controller' : 'bladerunner-actuator'"
+      expression: >-
+        variables.mode == 'observe' ? 'bladerunner-controller' :
+        variables.mode == 'cchia' ? 'bladerunner-cchia' : 'bladerunner-actuator'
   validations:
     - expression: >-
         request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-granter'
@@ -57,26 +62,29 @@ spec:
         object.roleRef.apiGroup == 'rbac.authorization.k8s.io' &&
         object.roleRef.kind == 'Role' &&
         variables.session.matches('^hs-[0-9a-f]{16}$') &&
-        variables.mode in ['observe', 'contain'] &&
+        variables.mode in ['observe', 'contain', 'cchia'] &&
         object.roleRef.name == 'br-' + variables.session + '-' + variables.mode
       message: >-
-        a session binding refers to its session's Role br-<session>-observe (observe) or
-        br-<session>-contain (contain)
+        a session binding refers to its session's Role br-<session>-observe (observe),
+        br-<session>-contain (contain) or br-<session>-cchia (cchia)
     - expression: >-
         has(object.subjects) && size(object.subjects) == 1 &&
         object.subjects[0].kind == 'ServiceAccount' &&
         object.subjects[0].namespace == 'bladerunner-system' &&
         object.subjects[0].name == variables.subject
-      message: observe binds the controller, contain binds the actuator, and nobody else
+      message: observe binds the controller, contain the actuator, cchia CCHIA's account, and nobody else
     - expression: >-
         'bladerunner.io/session' in variables.labels &&
         variables.labels['bladerunner.io/session'].matches('^hs-[0-9a-f]{16}$') &&
-        variables.mode in ['observe', 'contain']
+        variables.mode in ['observe', 'contain', 'cchia']
       message: a session binding carries its session and mode labels
     - expression: >-
         'bladerunner.io/target-pod' in variables.annotations &&
         variables.annotations['bladerunner.io/target-pod'].matches('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$')
       message: a session binding names its target pod
+    - expression: >-
+        !has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0
+      message: a session binding carries no finalizer
     - expression: >-
         'bladerunner.io/expires-at' in variables.annotations &&
         variables.annotations['bladerunner.io/expires-at'].matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$') &&

@@ -17,7 +17,8 @@ Each process has its own entry module, so the static checks can tell who builds 
 Each main takes ``--config <file>`` and nothing from the environment but the API server's
 address, which Kubernetes sets for every pod. Anything missing or malformed (config, key, signer
 config, policy, ServiceAccount files) prints why and exits 2 with nothing served: fail closed.
-The running process stops on SIGTERM or SIGINT.
+The running process stops on SIGTERM or SIGINT. Its log is the one of ``bladerunner.log_lines``:
+nothing that a process does waits for it, nor does its end.
 """
 
 from __future__ import annotations
@@ -28,13 +29,14 @@ import signal
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
 from bladerunner.controller.server import ControlServer, allow_uids, unix_listener
 from bladerunner.controller.wire import Handler
-from bladerunner.k8s.client import ApiConfig, KubeClient
+from bladerunner.k8s.client import DEFAULT_TIMEOUT_S, ApiConfig, KubeClient
+from bladerunner.log_lines import install, last_lines
 
 # The engine's and the resolver's sockets are shared between the two containers of the
 # controller pod through its fsGroup; each answers only the other container's uid.
@@ -46,9 +48,11 @@ ClientFactory = Callable[[Mapping[str, str]], Any]
 S = TypeVar("S")
 
 
-def in_cluster_client(env: Mapping[str, str]) -> KubeClient:
+def in_cluster_client(
+    env: Mapping[str, str], *, timeout_s: float = DEFAULT_TIMEOUT_S
+) -> KubeClient:
     """A client with the pod's ServiceAccount token and CA, over verified TLS."""
-    return KubeClient(ApiConfig.in_cluster(env))
+    return KubeClient(replace(ApiConfig.in_cluster(env), timeout_s=timeout_s))
 
 
 class Runtime(Protocol):
@@ -136,8 +140,12 @@ def _main(
     parser = argparse.ArgumentParser(prog=prog)
     parser.add_argument("--config", required=True, type=Path)
     args = parser.parse_args(argv)
+    install()  # before anything of the process runs, and until it ends
     try:
-        runtime = build(load(args.config))
-    except Exception as exc:  # noqa: BLE001 - anything at startup is a refusal to start
-        return _refuse(exc)
-    return run(runtime)
+        try:
+            runtime = build(load(args.config))
+        except Exception as exc:  # noqa: BLE001 - anything at startup is a refusal to start
+            return _refuse(exc)
+        return run(runtime)
+    finally:
+        last_lines()

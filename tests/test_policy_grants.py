@@ -15,6 +15,7 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -27,7 +28,15 @@ from bladerunner.policy.capability import (
     OrderTarget,
     OrderVerifier,
 )
-from bladerunner.policy.grants import GRANTED, MAX_GRANT_OUTCOMES, MAX_PENDING, GrantSender
+from bladerunner.policy.grants import (
+    GRANTED,
+    MAX_GRANT_OUTCOMES,
+    MAX_PENDING,
+    REFUSED,
+    UNKNOWN,
+    GrantSender,
+)
+from bladerunner.policy.remote import NotSent
 
 K_GRANT = OrderKey(b"g" * 32)
 URL = "http://granter:8080"
@@ -138,10 +147,10 @@ def test_no_grant_is_sent_once_the_session_is_revoked() -> None:
     sender.send_pending()
     assert granter.orders == []  # nothing left, so nothing to revoke
     assert sender.outcomes() == [
+        (S1, "grant_contain", "session_revoked"),  # contain grants go first
         (S1, "grant_observe", "session_revoked"),
         (S1, "regrant", "session_revoked"),
-        (S1, "grant_contain", "session_revoked"),
-        (S1, "revoke", "nothing_granted"),  # revokes go after the grants waiting
+        (S1, "revoke", "nothing_granted"),  # after the orders of its own session
     ]
 
 
@@ -310,6 +319,235 @@ def test_a_contain_grant_already_sent_is_waited_for_to_its_answer() -> None:
     assert granter.sent() == [(S1, "grant_contain", UNTIL)]
 
 
+def _eventually(check: Callable[[], bool], what: str, timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not check():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.01)
+
+
+def test_a_started_contain_grant_answered_late_is_unknown_not_refused() -> None:
+    """The order left and the granter granted it after the waiter's last wait: the answer is
+    ``unknown`` from the moment the order leaves, and the late grant does not change it, since
+    the evidence never recorded it."""
+    granter = Granter()
+    granter.hang = threading.Event()
+    sender = _registered(granter, S1, timeout_s=0.05)
+    assert sender.contain_answer(S1) == REFUSED  # never asked: nothing can exist
+    sender.start()
+    try:
+        assert sender.ask_contain(S1, UNTIL, wait_s=0.2) == (UNKNOWN, "send_failed")
+        assert sender.contain_answer(S1) == UNKNOWN
+        granter.hang.set()
+        _eventually(lambda: bool(sender.outcomes()), "the late answer")
+        assert sender.outcomes() == [(S1, "grant_contain", "granted")]
+        assert sender.contain_answer(S1) == UNKNOWN
+        assert sender.contain_granted(S1) is False
+        sender.revoke(S1)
+        assert sender.contain_answer(S1) == REFUSED  # no action runs in a revoked session
+    finally:
+        granter.hang.set()
+        sender.close()
+
+
+def test_a_contain_grant_on_its_way_is_unknown_until_its_answer() -> None:
+    granter = Granter()
+    granter.hang = threading.Event()
+    sender = _registered(granter, S1)
+    sender.start()
+    waiter = threading.Thread(target=sender.ask_contain, args=(S1, UNTIL), kwargs={"wait_s": 5})
+    try:
+        waiter.start()
+        _eventually(lambda: sender.contain_answer(S1) == UNKNOWN, "the order to leave")
+        granter.hang.set()
+        waiter.join(5)
+        assert sender.contain_answer(S1) == GRANTED
+    finally:
+        granter.hang.set()
+        sender.close()
+
+
+def _ask_in_background(sender: GrantSender, session_id: str) -> threading.Thread:
+    """``ask_contain`` in a thread, returned once its order is queued."""
+    queued = threading.Event()
+    enqueue = sender._enqueue
+
+    def enqueued(pending: Any) -> bool:
+        accepted = enqueue(pending)
+        queued.set()
+        return accepted
+
+    sender._enqueue = enqueued  # type: ignore[method-assign]
+    waiter = threading.Thread(
+        target=sender.ask_contain, args=(session_id, UNTIL), kwargs={"wait_s": 10}, daemon=True
+    )
+    waiter.start()
+    assert queued.wait(5), "the contain order was not queued"
+    sender._enqueue = enqueue  # type: ignore[method-assign]
+    return waiter
+
+
+def test_contain_grants_jump_the_observe_queue() -> None:
+    """The promotion waits for its contain grant a bounded time, so the observe grants and
+    regrants of other sessions, however many, do not go before it."""
+    granter = Granter()
+    others = [f"hs-{n:016x}" for n in range(100)]
+    sender = _registered(granter, S1, S2, *others)
+    for session_id in others:
+        sender.grant_observe(session_id, UNTIL)
+    sender.regrant(S2, UNTIL)
+    waiter = _ask_in_background(sender, S1)
+    sender.send_pending()
+    waiter.join(5)
+    sent = [(o.session_id, o.action) for o in granter.orders]
+    assert sent[0] == (S1, "grant_contain")
+    assert sent[1:] == [(s, "grant_observe") for s in others] + [(S2, "regrant")]
+    assert sender.contain_answer(S1) == GRANTED
+
+
+def test_a_contain_grant_jumps_the_observe_retries_but_never_a_due_revoke() -> None:
+    """A contain grant asked for while lost observe grants are sent again goes before the next
+    one; a revoke due by then still goes first, as it would have without the contain grant."""
+    others = [f"hs-{n:016x}" for n in range(3)]
+    mono = Mono()
+    granter = Granter()
+    sender = _registered(granter, S1, S2, *others, monotonic=mono)
+    sender.grant_observe(S2, UNTIL)
+    sender.send_pending()
+    granter.answer = (False, "api_error_503")
+    for session_id in others:
+        sender.grant_observe(session_id, UNTIL)
+    sender.send_pending()
+    granter.answer = (True, "granted")
+    granter.orders.clear()
+    mono.t += 0.5  # every retry is due
+    waiters: list[threading.Thread] = []
+    post = sender._post
+
+    def first_then_ask(url: str, envelope: bytes, timeout_s: float) -> Any:
+        sender._post = post
+        sender.revoke(S2)
+        waiters.append(_ask_in_background(sender, S1))
+        return post(url, envelope, timeout_s)
+
+    sender._post = first_then_ask
+    sender.send_pending()
+    waiters[0].join(5)
+    assert [(o.session_id, o.action) for o in granter.orders] == [
+        (others[0], "grant_observe"),
+        (S2, "revoke"),
+        (S1, "grant_contain"),
+        (others[1], "grant_observe"),
+        (others[2], "grant_observe"),
+    ]
+
+
+def test_a_due_revoke_goes_ahead_of_the_queued_orders_of_other_sessions() -> None:
+    """Rights that must end do not wait behind grants of other sessions; within its own session
+    the revoke still goes after the orders asked for before it."""
+    granter = Granter()
+    others = [f"hs-{n:016x}" for n in range(20)]
+    sender = _registered(granter, S1, *others)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    for session_id in others:
+        sender.grant_observe(session_id, UNTIL)
+    sender.regrant(S1, UNTIL + 60)
+    sender.revoke(S1)
+    sender.send_pending()
+    assert granter.sent() == [
+        (S1, "grant_observe", UNTIL),
+        (S1, "revoke", None),
+        *((session_id, "grant_observe", UNTIL) for session_id in others),
+    ]
+    own = [(action, outcome) for s, action, outcome in sender.outcomes() if s == S1]
+    assert own[1:] == [("regrant", "session_revoked"), ("revoke", "revoked")]
+
+
+def test_a_revoke_asked_for_while_the_queue_is_sent_goes_next() -> None:
+    granter = Granter()
+    others = [f"hs-{n:016x}" for n in range(3)]
+    sender = _registered(granter, S1, *others)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    for session_id in others:
+        sender.grant_observe(session_id, UNTIL)
+    post = sender._post
+
+    def revoke_then(url: str, envelope: bytes, timeout_s: float) -> Any:
+        sender._post = post
+        sender.revoke(S1)
+        return post(url, envelope, timeout_s)
+
+    sender._post = revoke_then
+    sender.send_pending()
+    assert [(o.session_id, o.action) for o in granter.orders[1:]] == [
+        (others[0], "grant_observe"),
+        (S1, "revoke"),
+        (others[1], "grant_observe"),
+        (others[2], "grant_observe"),
+    ]
+
+
+def test_an_order_whose_target_is_still_being_resolved_has_not_left() -> None:
+    """The waiter that gives up meanwhile is told the truth (``refused``), and the order is never
+    sent afterwards."""
+    granter = Granter()
+    sender = _sender(granter)
+    resolving, go_on = threading.Event(), threading.Event()
+
+    def slow() -> OrderTarget:
+        resolving.set()
+        go_on.wait(10)
+        return POD
+
+    sender.register(S1, slow)
+    sender.start()
+    answers: list[tuple[str, str]] = []
+    waiter = threading.Thread(
+        target=lambda: answers.append(sender.ask_contain(S1, UNTIL, wait_s=0.3)), daemon=True
+    )
+    try:
+        waiter.start()
+        assert resolving.wait(5)
+        waiter.join(8)
+        assert answers == [(REFUSED, "waiter_gone")]
+        assert sender.contain_answer(S1) == REFUSED
+        go_on.set()
+        _eventually(lambda: bool(sender.outcomes()), "the order to be given up")
+        assert sender.outcomes() == [(S1, "grant_contain", "waiter_gone")]
+        assert granter.orders == []
+    finally:
+        go_on.set()
+        sender.close()
+
+
+def test_a_session_revoked_while_its_target_is_resolved_is_not_granted() -> None:
+    granter = Granter()
+    sender = _sender(granter)
+
+    def revoked_meanwhile() -> OrderTarget:
+        sender.revoke(S1)
+        return POD
+
+    sender.register(S1, revoked_meanwhile)
+    sender.grant_observe(S1, UNTIL)
+    sender.send_pending()
+    assert [o.action for o in granter.orders] != ["grant_observe"]
+    assert sender.outcomes()[0] == (S1, "grant_observe", "session_revoked")
+
+
+def test_contain_grants_count_towards_the_bound_of_the_queue() -> None:
+    granter = Granter()
+    sender = _registered(granter, S1, S2, max_pending=1)
+    waiter = _ask_in_background(sender, S1)
+    assert sender.ask_contain(S2, UNTIL, wait_s=0.01) == (REFUSED, "not_queued")
+    sender.grant_observe(S2, UNTIL)  # dropped too: the contain grant fills the queue
+    sender.send_pending()
+    waiter.join(5)
+    assert [(o.session_id, o.action) for o in granter.orders] == [(S1, "grant_contain")]
+
+
 def test_a_revoke_never_waits_for_a_hung_granter() -> None:
     granter = Granter()
     granter.hang = threading.Event()
@@ -342,8 +580,8 @@ def test_the_queue_is_bounded_but_a_revoke_is_always_accepted(
     sender.send_pending()
     assert granter.sent() == [
         (S1, "grant_observe", UNTIL),
-        (S2, "grant_observe", UNTIL),
         (S1, "revoke", None),
+        (S2, "grant_observe", UNTIL),
     ]
 
 
@@ -645,7 +883,7 @@ def test_a_grant_contain_marks_the_session_promoted_and_no_other_order_does() ->
         assert sender.ask_contain(S1, UNTIL, wait_s=5) == ("granted", "granted")
     finally:
         sender.close()
-    observe, contain = granter.orders
+    contain, observe = sorted(granter.orders, key=lambda order: order.action)  # either goes first
     assert observe.promoted is None and "promoted" not in observe.fields()
     assert contain.action == "grant_contain" and contain.promoted is True
     assert contain.fields()["promoted"] is True
@@ -657,6 +895,8 @@ def test_a_grant_contain_marks_the_session_promoted_and_no_other_order_does() ->
         ((True, "granted"), None, ("granted", "granted")),
         ((False, "api_error_403"), None, ("refused", "api_error_403")),
         ((True, "granted"), OSError("no answer"), ("unknown", "send_failed")),
+        # The connection was never made, so the order did not leave: no binding can exist.
+        ((True, "granted"), NotSent("ConnectionRefusedError"), ("refused", "not_sent")),
     ],
 )
 def test_ask_contain_gives_the_granters_answer(
@@ -669,6 +909,7 @@ def test_ask_contain_gives_the_granters_answer(
     try:
         assert sender.ask_contain(S1, UNTIL, wait_s=5) == expected
         assert sender.contain_granted(S1) is (expected[0] == "granted")
+        assert sender.contain_answer(S1) == expected[0]
     finally:
         sender.close()
 
@@ -696,6 +937,7 @@ def test_a_contain_grant_is_forgotten_at_the_revoke() -> None:
         ("api_error_500", "unknown"),
         ("api_error_503", "unknown"),
         ("malformed_answer", "unknown"),
+        ("undo_failed", "unknown"),  # revoked while it was made, and left there
         ("api_error_409", "refused"),
         ("scope_changed", "refused"),
         ("not_promoted", "refused"),
@@ -709,3 +951,44 @@ def test_a_granter_failure_after_a_possible_change_is_unknown(detail: str, answe
         assert sender.ask_contain(S1, UNTIL, wait_s=5) == (answer, detail)
     finally:
         sender.close()
+
+
+def test_a_forced_pass_sends_each_revoke_once() -> None:
+    granter = Granter()
+    sender = _registered(granter, S1, S2)
+    for session_id in (S1, S2):
+        sender.grant_observe(session_id, UNTIL)
+    sender.send_pending()
+    granter.answer = (False, "api_error_503")
+    sender.revoke(S1)
+    sender.send_pending()  # fails: not due again for half a second
+    sender.revoke(S2)
+    granter.orders.clear()
+    sender.send_pending(force=True)
+    assert [(o.session_id, o.action) for o in granter.orders] == [(S2, "revoke"), (S1, "revoke")]
+
+
+def test_a_contain_grant_waits_for_one_revoke_not_for_all_those_due() -> None:
+    """Three revokes to a granter that does not answer would use up the time a promotion waits.
+    The contain order of a revoked session still never leaves."""
+    granter = Granter()
+    others = [f"hs-{n:016x}" for n in range(3)]
+    sender = _registered(granter, S1, *others)
+    for session_id in others:
+        sender.grant_observe(session_id, UNTIL)
+    sender.send_pending()
+    granter.orders.clear()
+    waiters = [_ask_in_background(sender, S1), _ask_in_background(sender, others[2])]
+    for session_id in others:
+        sender.revoke(session_id)
+    sender.send_pending()
+    for waiter in waiters:
+        waiter.join(5)
+    assert [(o.session_id, o.action) for o in granter.orders] == [
+        (others[0], "revoke"),
+        (S1, "grant_contain"),
+        (others[1], "revoke"),
+        (others[2], "revoke"),
+    ]
+    own = [(action, outcome) for s, action, outcome in sender.outcomes() if s == others[2]]
+    assert own[1:] == [("grant_contain", "session_revoked"), ("revoke", "revoked")]

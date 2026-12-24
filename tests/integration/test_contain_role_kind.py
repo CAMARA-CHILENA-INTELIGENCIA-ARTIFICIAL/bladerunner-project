@@ -44,6 +44,7 @@ from tests.integration.test_actuator_writes_kind import _deployment, _hpa
 pytestmark = pytest.mark.integration
 
 ISOLATION_VAP = "bladerunner-isolation-policy"
+SHAPE_VAP = "bladerunner-isolation-shape"
 PODS = f"/api/v1/namespaces/{AGENTS}/pods"
 DEPLOYMENTS = f"/apis/apps/v1/namespaces/{AGENTS}/deployments"
 HPAS = f"/apis/autoscaling/v2/namespaces/{AGENTS}/horizontalpodautoscalers"
@@ -95,7 +96,7 @@ def workloads(cluster: Cluster) -> Iterator[tuple[str, str]]:
             cluster.kubectl("delete", "deployment", found, "-n", AGENTS, "--ignore-not-found")
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture  # one contain grant per namespace (ADR-016 item 3): one per test
 def contained(cluster: Cluster, workloads: tuple[str, str]) -> Iterator[Contained]:
     name, other = workloads
     target, other_pod = _pods_of(cluster, name, 2)
@@ -220,7 +221,7 @@ def test_the_actuator_cannot_create_an_isolation_policy_of_another_shape(
     ):
         admitted, error = create_as_actuator(cluster, shape, dry_run=True)
         assert not admitted, json.dumps(shape)
-        assert ISOLATION_VAP in error, error
+        assert ISOLATION_VAP in error or SHAPE_VAP in error, error
     admitted, error = create_as_actuator(cluster, isolation_policy(session_id), dry_run=True)
     assert admitted, error
 
@@ -261,6 +262,7 @@ def test_revoke_and_reaper_delete_the_contain_role_but_not_the_isolation_policy(
     granter's reaper at its expiry. Each had put its isolation policy in place as the actuator;
     the granter deletes the Role and the binding and never a containment object."""
     revoked, reaped = (f"hs-{secrets.token_hex(8)}" for _ in range(2))
+    remove_session(cluster, contained.session_id)  # only one contain grant per namespace
     try:
         with granter_sender(cluster) as sender:
             grant_contain(sender, revoked, contained.target, contained.target_uid, _expiry(3600))
@@ -300,6 +302,7 @@ def test_a_regrant_with_the_contain_grant_gone_is_scope_changed_and_regrants_obs
     observe fresh until the new expiry. Nothing contain-related is made again."""
     session_id = f"hs-{secrets.token_hex(8)}"
     observe = binding_name(session_id, "observe")
+    remove_session(cluster, contained.session_id)  # only one contain grant per namespace
     try:
         with granter_sender(cluster) as sender:
             sender.register(

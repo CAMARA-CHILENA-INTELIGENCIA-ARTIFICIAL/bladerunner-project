@@ -31,7 +31,11 @@ STATUS = ("sensors", "sensor_status")
 TEXT = ("pod", "text")
 LIMIT = ("sensors", "limit_exceeded")
 POD_NET = ("pod", "net")  # TASK-014, E4: the pod sensor's connections
-PAIRS = (EXEC, NET, POD_NET, FILE, STATUS, TEXT, LIMIT)
+BEAT = ("pod", "heartbeat")  # TASK-016 b10: the count of processes not stopped
+INVENTORY = ("pod", "inventory")  # and the live processes and current connections
+REPORT = ("pod", "sensor_report")  # TASK-026 c10b: the pod sensor's own words
+PAIRS = (EXEC, NET, POD_NET, FILE, STATUS, TEXT, LIMIT, BEAT, INVENTORY, REPORT)
+VERDICT = ("detectors", "verdict")
 COUNTS = (
     "dropped_rate",
     "dropped_sensor_bytes",
@@ -87,7 +91,8 @@ class Loud(str):
 
 
 def test_registered_pairs_are_the_documented_ones() -> None:
-    assert set(REGISTERED_PAIRS) == set(PAIRS) == set(PAIR_SCHEMAS)
+    # A detector's verdict is written by the session as it is, never normalized (TASK-026, c11).
+    assert set(REGISTERED_PAIRS) == {*PAIRS, VERDICT} == set(PAIR_SCHEMAS)
     assert REGISTERED_PAIRS[EXEC] == frozenset(
         {"argv", "exe", "pid", "uid", "cwd", "namespace", "truncated"}
     )
@@ -98,7 +103,7 @@ def test_registered_pairs_are_the_documented_ones() -> None:
     assert REGISTERED_PAIRS[LIMIT] == frozenset({"sensor", *COUNTS, "window_seconds"})
 
 
-@pytest.mark.parametrize("pair", PAIRS)
+@pytest.mark.parametrize("pair", [*PAIRS, VERDICT])
 def test_each_pair_has_a_closed_fields_schema(pair: tuple[str, str]) -> None:
     schema = load_schema("event.v1")
     node = schema["$defs"][PAIR_SCHEMAS[pair]]
@@ -370,6 +375,183 @@ def test_an_unknown_pair_is_generic() -> None:
         }
         assert result.limits_hit == ()
         assert validate_event(result.event) == []
+
+
+# --- heartbeat and inventory (TASK-016 b10) ---------------------------------------------------
+
+WHOLE_BEAT: dict[str, object] = {
+    "poll_s": 2.0,
+    "scan_start": 1765411200.5,
+    "complete": True,
+    "partial": None,
+    "not_stopped": 0,
+    "stopped": 3,
+    "pid1_start": 10,
+    "sensor_pid": 50,
+    "sensor_start": 900,
+    "still_since": 1765411190,
+    "still_breaks": 1,
+    "still_break": "cpu_time",
+    "still_break_at": 1765411180.5,
+    "still_problem": None,
+}
+
+
+def test_heartbeat_event() -> None:
+    result = run(BEAT, WHOLE_BEAT)
+    assert result.event["fields"] == WHOLE_BEAT
+    assert result.limits_hit == ()  # a true flag here is not a cut argv
+    assert REGISTERED_PAIRS[BEAT] == frozenset(WHOLE_BEAT)
+    assert valid(result)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "note"),
+    [
+        ("scan_start", -1.0, "out_of_range"),
+        ("scan_start", 1e12, "out_of_range"),
+        ("scan_start", float("nan"), "non_finite_float"),
+        ("scan_start", float("inf"), "non_finite_float"),
+        ("scan_start", True, "wrong_type"),
+        ("scan_start", "5", "wrong_type"),
+        ("scan_start", [5], "wrong_type"),
+        ("complete", 1, "wrong_type"),
+        ("complete", "true", "wrong_type"),
+        ("not_stopped", 0.0, "wrong_type"),
+        ("not_stopped", False, "wrong_type"),
+        ("not_stopped", -1, "out_of_range"),
+        ("partial", 3, "wrong_type"),
+    ],
+)
+def test_a_wrong_heartbeat_field_is_null_never_a_zero(field: str, value: object, note: str) -> None:
+    result = run(BEAT, {field: value})
+    assert result.event["fields"] == {field: None}
+    assert result.limits_hit == (f"{note}: fields['{field}']",)
+    assert valid(result)
+
+
+def test_an_unknown_code_of_a_heartbeat_stays_untrusted_text() -> None:
+    result = run(BEAT, {"partial": "because", "still_problem": "x"})
+    assert result.event["fields"] == {"partial": text("because"), "still_problem": text("x")}
+    assert valid(result)
+
+
+PROCESS = {"pid": 7, "uid": 1000, "state": "T", "start": 111, "threads": 2}
+PEER = {"dst": "10.0.0.2", "port": 443, "proto": "tcp", "state": "ESTABLISHED"}
+
+
+def test_inventory_event() -> None:
+    payload = {
+        "processes": [PROCESS, {**PROCESS, "uid": None}],
+        "processes_total": 2,
+        "connections": [PEER],
+        "connections_total": 1,
+        "truncated": True,
+        "pod_uid": "uid-1",
+    }
+    result = run(INVENTORY, payload)
+    fields = result.event["fields"]
+    assert fields["processes"] == payload["processes"]
+    assert fields["connections"] == [{**PEER, "dst": text("10.0.0.2")}]
+    assert (fields["processes_total"], fields["connections_total"]) == (2, 1)
+    assert fields["pod_uid"] == text("uid-1")
+    assert fields["truncated"] is True and result.limits_hit == ()
+    assert result.raw_view["fields"] == payload
+    assert valid(result)
+    assert run(INVENTORY, {"connections": None}).event["fields"] == {"connections": None}
+
+
+@pytest.mark.parametrize(
+    ("item", "expected", "note"),
+    [
+        (7, None, "wrong_type: fields['processes'][0]"),
+        ("x", None, "wrong_type: fields['processes'][0]"),
+        ([1], None, "wrong_type: fields['processes'][0]"),
+        (None, None, None),
+        ({"pid": "7"}, {"pid": text("7")}, None),
+        ({"pid": -1}, {"pid": None}, "out_of_range: fields['processes'][0]['pid']"),
+        ({"pid": 7, "cmd": "x"}, {"pid": 7}, "unknown_field: fields['processes'][0]['cmd']"),
+        ({"pid": 7, 3: "x"}, {"pid": 7}, "non_str_key: fields['processes'][0]"),
+        ({"state": "stopped"}, {"state": text("stopped")}, None),
+        (object(), None, "unsupported_type: fields['processes'][0]"),
+        ({"pid": object()}, {"pid": None}, "unsupported_type: fields['processes'][0]['pid']"),
+    ],
+)
+def test_the_records_of_an_inventory_are_closed_and_typed(
+    item: object, expected: object, note: str | None
+) -> None:
+    result = run(INVENTORY, {"processes": [item]})
+    assert result.event["fields"] == {"processes": [expected]}
+    assert result.limits_hit == (() if note is None else (note,))
+    assert valid(result)
+
+
+@pytest.mark.parametrize("value", ["x", 3, {"pid": 7}, True])
+def test_an_inventory_list_of_another_type_is_null(value: object) -> None:
+    result = run(INVENTORY, {"processes": value})
+    assert result.event["fields"] == {"processes": None}
+    assert result.limits_hit == ("wrong_type: fields['processes']",)
+    assert valid(result)
+
+
+def test_an_inventory_past_its_caps_is_cut_and_noted() -> None:
+    from bladerunner.podsensor import sensor
+
+    caps = {"processes": sensor.MAX_INVENTORY_PROCS, "connections": sensor.MAX_INVENTORY_NETS}
+    payload = {
+        "processes": [PROCESS] * (caps["processes"] + 1),
+        "connections": [PEER] * (caps["connections"] + 1),
+    }
+    result = run(INVENTORY, payload)
+    assert {name: len(result.event["fields"][name]) for name in caps} == caps
+    assert result.limits_hit == ("items: fields['processes']", "items: fields['connections']")
+    assert valid(result)
+
+
+def test_a_hostile_inventory_stays_within_every_limit() -> None:
+    record = {"dst": "\x00" * 70_000, **{f"k{i}": i for i in range(5000)}}
+    result = run(INVENTORY, {"processes": [record] * 5000, "connections": [record] * 5000})
+    assert stored(result) <= Limits().event
+    assert valid(result)
+    small = run(INVENTORY, {"processes": [PROCESS] * 256}, limits=Limits(nodes=40))
+    assert any(note.startswith("nodes") for note in small.limits_hit) and valid(small)
+    tight = run(INVENTORY, {"connections": [PEER] * 128}, limits=Limits(event=MIN_EVENT))
+    assert any(note.startswith("event_size") for note in tight.limits_hit) and valid(tight)
+    assert stored(tight) <= MIN_EVENT
+
+
+@pytest.mark.parametrize(
+    ("note", "limits"),
+    [
+        ("nodes", [Limits(nodes=size) for size in range(1, 90)]),
+        ("event_size", [Limits(event=MIN_EVENT + size) for size in range(200)]),
+    ],
+)
+def test_an_inventory_cut_at_any_point_stays_valid_and_says_so(
+    note: str, limits: list[Limits]
+) -> None:
+    """Wherever the budget ends (a list, a record, a key or a value), what is left is valid."""
+    payload = {"processes": [{"pid": 7, "uid": 5}] * 250, "connections": [PEER] * 128}
+    for tight in limits:
+        result = run(INVENTORY, payload, limits=tight)
+        assert valid(result), tight
+        assert len(result.event["fields"].get("processes") or []) < 250, tight
+        assert any(found.startswith(note) for found in result.limits_hit), tight
+
+
+def test_a_full_inventory_of_the_sensor_is_stored_whole() -> None:
+    from bladerunner.podsensor import sensor
+
+    process = {"pid": 4_194_303, "uid": 4_294_967_294, "state": "S", "start": 2**53 - 1,
+               "threads": 4096}  # fmt: skip
+    peer = {"dst": "ffff:" * 7 + "ffff", "port": 65_535, "proto": "tcp", "state": "ESTABLISHED"}
+    payload = {
+        "processes": [process] * sensor.MAX_INVENTORY_PROCS,
+        "connections": [peer] * sensor.MAX_INVENTORY_NETS,
+        "truncated": False,
+    }
+    result = run(INVENTORY, payload)
+    assert result.limits_hit == () and result.raw_view["fields"] == payload
 
 
 # --- truncated and hostile ---------------------------------------------------------------------

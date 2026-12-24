@@ -33,6 +33,7 @@ event (sorted keys, ASCII escapes). Without a worker the observation is redacted
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -50,12 +51,18 @@ from bladerunner.hunt.redaction import Redacted, Redactor
 from bladerunner.hunt.redaction_worker import RedactionLost, RedactionWorker
 from bladerunner.hunt.session import SESSION_ID, EvidenceError, SessionInfo
 
+
+class CchiaOutputTooLarge(EvidenceError):
+    """A CCHIA output over its byte limit or the evidence quota: it is not hashed, never sealed."""
+
+
 _VERSION = 1
 _SESSION = "session.json"
 _MANIFEST = "manifest.json"
 _PARTIAL_MANIFEST = "manifest.partial"
 _EVENTS = "events"
 _CCHIA = "cchia"
+ENGINE_RESTARTED = "engine_restarted"  # the session's engine died and another one found it
 CCHIA_PHASES = ("before", "after")
 # A hostile CCHIA output cannot make verification walk without end.
 _MAX_CCHIA_FILES = 10_000
@@ -166,6 +173,21 @@ class EvidenceStore:
         except RedactionLost as lost:
             return self._lost(payload, lost.marker)
 
+    def redact_cchia(
+        self,
+        worker: RedactionWorker,
+        payload: object,
+        stop: Callable[[], bool],
+        *,
+        max_size: int,
+        deadline_s: float,
+    ) -> Redacted:
+        """Redact a file of CCHIA's output with this session's key, in ``worker``, the pass's own
+        (ADR-017, amendment 1, point 5); ``RedactionLost`` if it fails or ``stop`` says so."""
+        return worker.redact(
+            self._key, payload, stop=stop, max_size=max_size, deadline_s=deadline_s
+        )
+
     def stop_redaction(self) -> None:
         """Kill this session's redaction worker, without waiting: it is sealed, aborted or past
         its TTL. No lock: an abort calls it."""
@@ -259,11 +281,12 @@ class EvidenceStore:
                 raise EvidenceError(f"cannot create {_CCHIA}/") from exc
             return self._path / _CCHIA / phase
 
-    def add_cchia(self, phase: str) -> dict[str, str]:
+    def add_cchia(self, phase: str, *, max_bytes: int | None = None) -> dict[str, str]:
         """Hash every file CCHIA left in ``cchia/<phase>`` into the manifest, and return them.
 
         A link, a special file or an output over the limits raises ``EvidenceError``: such an
-        output can never verify, and the caller records that CCHIA gave no evidence.
+        output can never verify, and the caller records that CCHIA gave no evidence. Files over
+        ``max_bytes`` in all, or that ``_take_cchia`` refuses, raise ``CchiaOutputTooLarge``.
         """
         _check_phase(phase)
         with self._lock:
@@ -276,8 +299,19 @@ class EvidenceStore:
                 raise EvidenceError(f"cannot read {_CCHIA}/{phase}") from exc
             if problems:
                 raise EvidenceError(f"{_CCHIA}/{phase}: not only regular files, or too many")
+            try:
+                size = sum(os.lstat(self._path / name).st_size for name in found)
+            except OSError as exc:
+                raise EvidenceError(f"cannot read {_CCHIA}/{phase}") from exc
+            if max_bytes is not None and size > max_bytes:
+                raise CchiaOutputTooLarge(f"{_CCHIA}/{phase}: over {max_bytes} bytes")
+            self._take_cchia(size)
             self._cchia.update(found)
             return dict(found)
+
+    def _take_cchia(self, size: int) -> None:
+        """Count ``size`` bytes of CCHIA output in the evidence; ``CchiaOutputTooLarge`` if they do
+        not fit. Here, nothing: a store with a quota counts them."""
 
     def chain_head(self) -> tuple[int, str]:
         """The number and SHA-256 of the last event written. Event 0 is ``session.json``."""
@@ -307,12 +341,73 @@ class EvidenceStore:
 
     def _write(self, name: str, data: bytes) -> str:
         try:
-            with open(self._path / name, "xb") as file:
-                file.write(data)
+            _write_new(self._path / name, data)
         except OSError as exc:
             raise EvidenceError(f"cannot write {name}") from exc
         self._head = self._hashes[name] = hashlib.sha256(data).hexdigest()
         return self._head
+
+
+def declare_restart(
+    path: Path, payload: Mapping[str, object], *, clock: Clock | None = None
+) -> tuple[str, int] | None:
+    """Chain an ``engine_restarted`` event to the evidence at ``path``, whose writer died with the
+    session open, and return its citation and the bytes written (0 if its last event already is
+    one). Only for a process that knows the writer is gone: a session has one writer at a time.
+
+    It seals nothing: an interrupted session never looks like one that closed. None, and nothing
+    written, if the session is sealed, its chain is not intact (the writer died in a write, or the
+    evidence was changed), it is a link, or the disk fails. ``payload`` is the caller's fixed
+    codes, stored as given: nothing here redacts it.
+
+    The event is written whole beside the session's folder and then placed under its name at once,
+    never over a file: a disk that fills up, or a process that dies at any point, leaves the chain
+    as it was or with the whole event. A file left beside it is removed by the next call.
+    """
+    path = Path(os.path.abspath(path))
+    partial = path.with_name(f".{path.name}.{ENGINE_RESTARTED}.partial")
+    last: dict[str, object] = {}
+
+    def keep(_: int, event: dict[str, object]) -> None:
+        last.clear()
+        last.update(event)
+
+    try:
+        _discard(partial)
+        if any(is_link(folder) for folder in (path, path / _EVENTS)):
+            return None
+        if os.path.lexists(path / _MANIFEST):
+            return None
+        seq, _ = chain_head(path)
+        head = verify_prefix(path, seq, visit=keep)
+        if head is None:
+            return None
+        if (last.get("source"), last.get("type")) == ("session", ENGINE_RESTARTED):
+            return f"{_EVENTS}/{seq:06d}", 0
+        citation = f"{_EVENTS}/{seq + 1:06d}"
+        data = _encode(
+            {
+                "v": _VERSION,
+                "seq": seq + 1,
+                "session_id": path.name,
+                "recorded_at": (clock or SystemClock()).now().astimezone(timezone.utc).isoformat(),
+                "prev_hash": head,
+                "source": "session",
+                "type": ENGINE_RESTARTED,
+                "payload": dict(payload),
+            }
+        )
+        try:
+            _write_new(partial, data)
+            _sync(partial)
+            os.link(partial, path / f"{citation}.json")  # at once, and it never replaces a file
+        except OSError:
+            _discard(partial)
+            return None
+        _discard(partial)
+    except (EvidenceError, OSError):
+        return None
+    return citation, len(data)
 
 
 def verify_evidence(
@@ -361,7 +456,7 @@ def timeline(path: Path, *, source: str | None = None) -> list[dict[str, Any]]:
 
 def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> None:
     for folder in (path, path / _EVENTS):
-        if _is_link(folder) or not folder.is_dir():
+        if is_link(folder) or not folder.is_dir():
             problems.append(f"{folder.name!r}: missing, or not a directory")
             return
 
@@ -371,9 +466,9 @@ def _verify(path: Path, expected_manifest: str | None, problems: list[str]) -> N
     for entry in sorted([*path.iterdir(), *(path / _EVENTS).iterdir()]):
         name = entry.relative_to(path).as_posix()
         is_known = name in (_SESSION, _MANIFEST) or _EVENT_FILE.fullmatch(name)
-        if is_known and entry.is_file() and not _is_link(entry):
+        if is_known and entry.is_file() and not is_link(entry):
             found.add(name)
-        elif name == _CCHIA and entry.is_dir() and not _is_link(entry):
+        elif name == _CCHIA and entry.is_dir() and not is_link(entry):
             cchia = _cchia_files(path, problems)
         elif name != _EVENTS:
             problems.append(f"{name!r}: unexpected")
@@ -424,7 +519,7 @@ def _cchia_files(path: Path, problems: list[str]) -> dict[str, str]:
     unexpected."""
     hashes: dict[str, str] = {}
     for entry in sorted((path / _CCHIA).iterdir()):
-        if entry.name in CCHIA_PHASES and entry.is_dir() and not _is_link(entry):
+        if entry.name in CCHIA_PHASES and entry.is_dir() and not is_link(entry):
             hashes.update(_cchia_phase(path, entry, problems))
         else:
             problems.append(f"{entry.relative_to(path).as_posix()!r}: unexpected")
@@ -440,7 +535,7 @@ def _cchia_phase(path: Path, folder: Path, problems: list[str]) -> dict[str, str
         current, depth = pending.pop()
         for entry in sorted(current.iterdir()):
             name = entry.relative_to(path).as_posix()
-            if _is_link(entry):
+            if is_link(entry):
                 problems.append(f"{name!r}: unexpected")
             elif entry.is_dir() and depth < _MAX_CCHIA_DEPTH:
                 pending.append((entry, depth + 1))
@@ -510,13 +605,13 @@ def _verify_prefix(
     path: Path, upto: int, visit: Callable[[int, dict[str, object]], None] | None = None
 ) -> str | None:
     for folder in (path, path / _EVENTS):
-        if _is_link(folder) or not folder.is_dir():
+        if is_link(folder) or not folder.is_dir():
             return None
     digest, session_id = "", path.name
     # Lazily, so that a huge ``upto`` stops at the first file that is missing.
     for seq in range(upto + 1):
         entry = path / (_SESSION if seq == 0 else f"{_EVENTS}/{seq:06d}.json")
-        if _is_link(entry) or not entry.is_file():
+        if is_link(entry) or not entry.is_file():
             return None
         previous = digest
         digest, event = _read(entry)
@@ -552,6 +647,22 @@ def _encode(content: object) -> bytes:
     return text.encode("ascii")
 
 
+def _write_new(path: Path, data: bytes) -> None:
+    with open(path, "xb") as file:  # never over a file that is there
+        file.write(data)
+
+
+def _sync(path: Path) -> None:
+    with open(path, "rb+") as file:
+        os.fsync(file.fileno())
+
+
+def _discard(path: Path) -> None:
+    """Remove a file that may be there. One that stays is beside the evidence, never part of it."""
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
 def _read(path: Path) -> tuple[str, dict[str, object]]:
     """The SHA-256 of a file and its content, which is empty if it is not valid."""
     data = _read_up_to(_MAX_SIZE, path)
@@ -569,7 +680,7 @@ def _read_up_to(size: int, path: Path) -> bytes:
         return file.read(min(size, path.stat().st_size) + 1)
 
 
-def _is_link(path: Path) -> bool:
+def is_link(path: Path) -> bool:
     """Whether it is a symbolic link or, on Windows, a junction."""
     try:
         os.readlink(path)

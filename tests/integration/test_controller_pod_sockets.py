@@ -11,7 +11,7 @@ import secrets
 
 import pytest
 
-from tests.integration.cluster import AGENTS, Cluster
+from tests.integration.cluster import AGENTS, Cluster, cchia_is_on
 from tests.integration.conftest import Pods
 
 pytestmark = pytest.mark.integration
@@ -107,7 +107,12 @@ def test_another_uid_is_not_answered_on_either_socket(cluster: Cluster) -> None:
         # The server closes without reading the request: the client sees the end of the stream
         # or, when its request is still unread, a reset.
         assert answer in ({"dropped": "WireError"}, {"dropped": "ConnectionResetError"}), answer
-    assert _ask(cluster, "controller", ENGINE_SOCKET, "status", {})["result"] == {
+    status = _ask(cluster, "controller", ENGINE_SOCKET, "status", {})["result"]
+    assert status.pop("log_lines_dropped") >= 0
+    assert status == {
         "sessions": [],
         "pending_revokes": [],
+        "orphans": [],
+        "orphans_total": 0,
+        "cchia": "on" if cchia_is_on(cluster) else "off",
     }

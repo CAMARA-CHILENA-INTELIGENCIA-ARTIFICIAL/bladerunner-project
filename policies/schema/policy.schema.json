@@ -4,7 +4,8 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "version", "rung_actions", "signer_roles", "signature_required_rungs",
-               "two_person_rungs", "approval_validity_s", "deadlines", "max_ttl_extensions"],
+               "two_person_rungs", "approval_validity_s", "deadlines", "max_ttl_extensions",
+               "gitops_reverify_s"],
   "properties": {
     "schema": {"const": 1},
     "version": {"type": "string", "minLength": 1, "maxLength": 64},
@@ -35,11 +36,12 @@
       "additionalProperties": false,
       "required": ["containing_s", "verifying_s"],
       "properties": {
-        "containing_s": {"type": "integer", "minimum": 1, "maximum": 3600},
-        "verifying_s": {"type": "integer", "minimum": 1, "maximum": 3600}
+        "containing_s": {"type": "integer", "minimum": 55, "maximum": 3600},
+        "verifying_s": {"type": "integer", "minimum": 90, "maximum": 3600}
       }
     },
-    "max_ttl_extensions": {"type": "integer", "minimum": 0, "maximum": 4}
+    "max_ttl_extensions": {"type": "integer", "minimum": 0, "maximum": 4},
+    "gitops_reverify_s": {"type": "integer", "minimum": 30, "maximum": 3600}
   },
   "$defs": {
     "actions": {
@@ -50,8 +52,8 @@
     },
     "grants": {
       "type": "array",
-      "maxItems": 6,
-      "items": {"enum": [1, 2, 3, 4, "extend_ttl", "promote_enforce"]}
+      "maxItems": 7,
+      "items": {"enum": [1, 2, 3, 4, "extend_ttl", "promote_enforce", "release_containment"]}
     },
     "rungs": {
       "type": "array",

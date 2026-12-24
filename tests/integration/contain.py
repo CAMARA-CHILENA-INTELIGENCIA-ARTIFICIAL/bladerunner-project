@@ -7,6 +7,7 @@ would create it, ``auth can-i`` and the objects of a session read back."""
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -15,10 +16,13 @@ from typing import Any
 from bladerunner.k8s.session_rbac import CALICO_GROUP, SESSION_LABEL, isolation_name
 from bladerunner.policy.capability import OrderKey, OrderTarget
 from bladerunner.policy.grants import GrantSender
-from tests.integration.cluster import AGENTS, SYSTEM, Cluster
+from tests.integration.cluster import AGENTS, CLUSTER, SYSTEM, Cluster
 
 GRANTER = f"system:serviceaccount:{SYSTEM}:bladerunner-granter"
 ACTUATOR = f"system:serviceaccount:{SYSTEM}:bladerunner-actuator"
+# An administrator as bladerunner-quarantine-label and bladerunner-calico-precedence exempt one
+# (ADR-016, third amendment): kind's own admin is in kubeadm:cluster-admins, not system:masters.
+MASTERS = ("--as=bladerunner-it-admin", "--as-group=system:masters")
 CALICO_POLICIES = f"networkpolicies.{CALICO_GROUP}"
 
 
@@ -27,6 +31,71 @@ def until(check: Callable[[], bool], timeout_s: float, what: str) -> None:
     while not check():
         assert time.monotonic() < deadline, f"timed out waiting for {what}"
         time.sleep(0.5)
+
+
+def on_node(node: str, *command: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run ``command`` on a node of the kind cluster, past the API and its admission."""
+    assert node.startswith(f"{CLUSTER}-"), node  # this cluster's own node, nothing else
+    done = subprocess.run(
+        ["docker", "exec", node, *command],
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=False,
+    )  # fmt: skip
+    assert not check or done.returncode == 0, done.stderr
+    return done
+
+
+def container_on_node(cluster: Cluster, pod: str, name: str) -> tuple[str, str]:
+    """The node of ``pod`` and the runtime's id of its container ``name``."""
+    live = cluster.get("pod", pod, "-n", AGENTS)
+    statuses = [
+        status
+        for key in ("containerStatuses", "ephemeralContainerStatuses")
+        for status in live["status"].get(key, [])
+        if status["name"] == name
+    ]
+    (status,) = statuses
+    return str(live["spec"]["nodeName"]), str(status["containerID"]).removeprefix("containerd://")
+
+
+# One line a process of the node: its pid, its pid namespace, its real user, its state and its pid in
+# each namespace, the innermost last. One that ends meanwhile gives a short line, or none.
+_PROCESSES = r"""
+for p in /proc/[0-9]*; do
+  ns="$(readlink "$p/ns/pid" 2>/dev/null)" || continue
+  echo "${p#/proc/} $ns $(awk '/^State:/ {s=$2} /^Uid:/ {u=$2} /^NSpid:/ {$1=""; n=$0}
+    END {print u, s n}' "$p/status" 2>/dev/null)"
+done
+"""
+
+
+def process_states(listed: str, pid: int) -> list[str]:
+    """The state of each process of the container whose first process is ``pid`` on the node: of
+    its namespace and its user, but PID 1 there (which no stopper can stop) and the zombies."""
+    rows = [line.split() for line in listed.splitlines()]
+    found = {int(row[0]): row[1:] for row in rows if len(row) >= 5}
+    assert pid in found, f"no process {pid} on the node"
+    namespace, user = found[pid][:2]
+    return [
+        state
+        for other, uid, state, *pids in found.values()
+        if (other, uid) == (namespace, user) and state != "Z" and pids[-1] != "1"
+    ]
+
+
+def states_on_node(cluster: Cluster, pod: str, name: str) -> list[str]:
+    """``process_states`` of a container, with nothing run in its pod."""
+    node, container = container_on_node(cluster, pod, name)
+    told = json.loads(on_node(node, "crictl", "inspect", "-o", "json", container).stdout)
+    return process_states(on_node(node, "sh", "-c", _PROCESSES).stdout, int(told["info"]["pid"]))
+
+
+def exec_on_node(
+    cluster: Cluster, pod: str, name: str, *command: str, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    """Run ``command`` in a container of ours as its own user, from the node: no ``kubectl exec``
+    reaches one (``bladerunner-reserved-exec``)."""
+    node, container = container_on_node(cluster, pod, name)
+    return on_node(node, "crictl", "exec", container, *command, check=check)
 
 
 @contextmanager
@@ -59,8 +128,8 @@ def grant_contain(
 
 
 def isolation_policy(session_id: str, **spec: Any) -> dict[str, Any]:
-    """The rung 2 isolation of ``session_id`` in the shape the admission policy admits, with
-    ``spec`` changed."""
+    """The narrow isolation of ``session_id`` in the shape the actuator writes and the admission
+    policies admit (labelled with its session), with ``spec`` changed."""
     found: dict[str, Any] = {
         "selector": f"bladerunner.io/quarantine == '{session_id}'",
         "types": ["Ingress", "Egress"],
@@ -72,7 +141,11 @@ def isolation_policy(session_id: str, **spec: Any) -> dict[str, Any]:
     return {
         "apiVersion": f"{CALICO_GROUP}/v1",
         "kind": "NetworkPolicy",
-        "metadata": {"name": isolation_name(session_id), "namespace": AGENTS},
+        "metadata": {
+            "name": isolation_name(session_id),
+            "namespace": AGENTS,
+            "labels": {SESSION_LABEL: session_id},
+        },
         "spec": found,
     }
 

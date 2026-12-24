@@ -32,9 +32,11 @@ from bladerunner.k8s.actuator import (
     QuarantineLabelActuator,
 )
 from bladerunner.k8s.client import ApiError, Conflict, KubeClient, Unprocessable
+from bladerunner.k8s.contain import ACCESS_REVIEWS_PATH
 from bladerunner.policy.capability import KIND_ACT, OrderKey, OrderTarget, new_order, sign_order
 from tests.integration.cluster import AGENTS, Cluster
 from tests.integration.conftest import Pods
+from tests.k8s_fakes import act_parts
 
 pytestmark = pytest.mark.integration
 
@@ -45,7 +47,8 @@ OTHER_UID = "00000000-0000-4000-8000-000000000000"
 
 
 class Recorder:
-    """A ``KubeClient`` that records each mutating call and the status it got."""
+    """A ``KubeClient`` that records each mutating call and the status it got. Reads and the
+    actuator's review of its own rights change nothing and are not recorded."""
 
     def __init__(self, client: KubeClient) -> None:
         self._client = client
@@ -60,6 +63,13 @@ class Recorder:
         self.calls.append((verb, 200))
         return answer
 
+    def get(self, path: str, query: Mapping[str, str] | None = None) -> dict[str, Any]:
+        return self._client.get(path, query)
+
+    def create(self, path: str, obj: Mapping[str, object]) -> dict[str, Any]:
+        assert path == ACCESS_REVIEWS_PATH
+        return self._client.create(path, obj)
+
     def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
         return self._record("patch", lambda: self._client.patch(path, ops))
 
@@ -72,6 +82,21 @@ class Recorder:
         return self._record(
             "delete", lambda: self._client.delete(path, uid=uid, propagation=propagation)
         )
+
+
+class _ReadsAs:
+    """A client whose reads show ``uid``, as they did before the pod was recreated."""
+
+    def __init__(self, client: KubeClient, uid: str) -> None:
+        self._client = client
+        self._uid = uid
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+    def get(self, path: str, query: Mapping[str, str] | None = None) -> dict[str, Any]:
+        found = self._client.get(path, query)
+        return {**found, "metadata": {**found["metadata"], "uid": self._uid}}
 
 
 @pytest.fixture(scope="module")
@@ -113,13 +138,15 @@ def _path(name: str) -> str:
 
 
 def _order(name: str, uid: str) -> bytes:
+    target = OrderTarget(kind="Pod", namespace=AGENTS, name=name, uid=uid)
     order = new_order(
         kind=KIND_ACT,
         session_id=SESSION,
         decision_id=f"dc-{secrets.randbelow(10**9)}",
         action=QUARANTINE_ACTION,
-        target=OrderTarget(kind="Pod", namespace=AGENTS, name=name, uid=uid),
-        now=time.time(),
+        target=target,
+        now=time.time() + 1,  # its time is in whole seconds: never before the actuator started
+        **act_parts(target),
     )
     return sign_order(K_ACT, order)
 
@@ -141,15 +168,20 @@ def test_a_pod_recreated_between_the_decision_and_the_action_is_not_touched(
     mutator: KubeClient, pods: Pods, labels: dict[str, str] | None
 ) -> None:
     """C13: the decision names the uid of the pod it saw; the pod is recreated with the same
-    name; the action's uid test fails (422) on each call it makes and nothing is applied."""
+    name. The actuator reads another uid and writes nothing. Recreated after that read, the uid
+    test of the write fails (422); nothing is applied either way."""
     name = _name()
     decided = pods.create(name, labels)
     now = pods.recreate(name, labels)
     assert now != decided
     recorder = Recorder(mutator)
     outcome = QuarantineLabelActuator(recorder, K_ACT).perform(_order(name, decided))
+    assert outcome == Outcome(False, "target_recreated")
+    assert recorder.calls == []
+    late = Recorder(_ReadsAs(mutator, decided))  # the read came before the pod was recreated
+    outcome = QuarantineLabelActuator(late, K_ACT).perform(_order(name, decided))
     assert outcome == Outcome(False, "precondition_failed_422")
-    assert recorder.calls == [("patch", 422), ("patch", 422)]
+    assert late.calls == [("patch", 422), ("patch", 422)]
     pod = pods.get(name)
     assert pod["metadata"]["uid"] == now
     assert _labels(pods, name) == labels  # nothing applied

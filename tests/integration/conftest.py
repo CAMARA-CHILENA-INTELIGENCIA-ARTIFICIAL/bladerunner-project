@@ -4,7 +4,11 @@
 
 The tests here carry ``pytestmark = pytest.mark.integration`` and are deselected by default
 (``addopts``); ``pytest -m integration`` or ``scripts/verify.py --require-integration`` runs
-them against the cluster ``deploy/kind/up.sh`` brings up.
+them against the cluster ``deploy/kind/up.sh`` brings up, where CCHIA is off.
+
+The tests marked ``cchia_on`` or ``cchia_turn_off`` need CCHIA turned on and are not marked
+``integration``: the gate neither runs nor counts them. Asked for (``pytest -m cchia_on``) on a
+deployment with CCHIA off, they fail and say how to turn it on.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from tests.integration.cchia_rig import require_cchia_on
 from tests.integration.cluster import (
     AGENTS,
     Cluster,
@@ -42,6 +47,17 @@ def cluster(tmp_path_factory: pytest.TempPathFactory) -> Cluster:
     return found
 
 
+def check_cchia_is_as_asked(request: pytest.FixtureRequest) -> None:
+    if any(request.node.get_closest_marker(name) for name in ("cchia_on", "cchia_turn_off")):
+        require_cchia_on(request.getfixturevalue("cluster"))
+
+
+@pytest.fixture(autouse=True)
+def cchia_as_asked(request: pytest.FixtureRequest) -> None:
+    """A test that needs CCHIA turned on fails, never skips, where it is off."""
+    check_cchia_is_as_asked(request)
+
+
 class Pods:
     """Pods of the huntable namespace made by one test, and removed after it."""
 
@@ -62,6 +78,15 @@ class Pods:
         assert done.returncode == 0, done.stderr
         self._names.add(name)
         return str(json.loads(done.stdout)["metadata"]["uid"])
+
+    def run(self, name: str) -> str:
+        """Create a pod and wait until it runs, as a hunt needs (D25: the attach refuses a container
+        whose identity nobody reports yet). Return its uid."""
+        uid = self.create(name)
+        self._cluster.kubectl(
+            "wait", "--for=condition=Ready", f"pod/{name}", "-n", AGENTS, "--timeout=120s"
+        )
+        return uid
 
     def delete(self, name: str) -> None:
         self._cluster.kubectl(

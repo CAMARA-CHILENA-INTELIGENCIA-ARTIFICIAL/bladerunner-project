@@ -18,14 +18,33 @@ The patch is a JSON patch on ``pods/ephemeralcontainers`` that starts with a ``t
 container as uid or gid 61000 is refused (``REFUSED_SENSOR_UID``): such a workload would share the
 sensor's identity, and with it ``/proc/<pid>/environ`` and ptrace (SECURITY.md). An earlier hunt's
 sensor (``br-sensor-<session>`` running ``bladerunner-pod-sensor@sha256:...``) is exempt, since an
-ephemeral container is never removed; the already-attached check runs first. Only what the pod
-declares is checked; a container image whose own ``USER`` is 61000 is not visible here, so the
-pod must declare it (W2): every container and init container needs a ``runAsUser`` and a
+ephemeral container is never removed; the already-attached check runs first. What the pod declares
+is checked first (W2): every container and init container needs a ``runAsUser`` and a
 ``runAsGroup`` (its own or the pod's) that are not 61000 nor root, ``runAsNonRoot``, and no added
 capability nor ``privileged``, and the pod's namespace must enforce the restricted Pod Security
 Standard (``pod-security.kubernetes.io/enforce=restricted``, read by ``attach``), or the attach is
 refused (``REFUSED_UID_UNSAFE``). An agent sharing the sensor's uid and gid could stop it and
 write forged lines to its stdout (SECURITY.md).
+
+Then **who runs** (D25), as the kubelet reports it in each container status (``user.linux``): an
+image's ``/etc/group`` can put the agent's user in group 61000, which no spec shows. A uid, gid or
+supplementary group 61000 is ``target_runs_as_sensor_uid``. A container whose identity is not
+reported, whole and well formed, is ``target_identity_unknown``, and so is one that has yet to run
+or can run again: it would join the sensor later, as nobody knows whom. Only an init or debug
+container that ended for good needs none. Only an ephemeral sensor is exempt.
+
+It is who each first process ran as when the pod was read. The spec fixes the uid and the gid, not
+the groups: whoever can edit the pod can give a running container another image, whose
+``/etc/group`` may add 61000. So ``attach`` looks again after the patch: an image that changed
+meanwhile, or a container that does not say who it runs as within the wait, is refused. A change
+made later is not seen (SECURITY.md, C-m2).
+
+That refusal comes **after the patch**, and an ephemeral container is never removed: the sensor
+stays in the pod. It is ``SensorLeft``, never the code of an attach that did nothing: its code is
+``sensor_left_attached`` (or ``attach_unconfirmed``, when not even the patch's answer is known) and
+``why`` is what was not confirmed. Where it can change (``later``), ``confirm`` looks once more, at
+the same pod, the same sensor and the same images, with no other patch (security review C-I2: the
+suspect chooses when its process ends).
 
 **One sensor per pod** (W1): an ephemeral container takes no resources of its own, so every
 sensor draws on the target pod's memory, and sensors left running would get the agent
@@ -40,8 +59,8 @@ its first container as the target of ``targetContainerName``, and sends the patc
 observe Role is created by the granter from the engine's sender thread, so a refusal (403) is
 tried again every ``ATTACH_RETRY_S`` for ``ATTACH_WAIT_S`` at most; every other failure is a
 fixed code (``AttachRefused``). A patch whose answer was lost (a transport or server error) may
-have been applied: the pod is read again, and a sensor of that name on it is attached; one the pod
-cannot be read to confirm is ``attach_unconfirmed``. ``sensor_terminated`` reads the sensor's own
+have been applied: the pod is read again, and the container that was sent, whole and not only its
+name, is attached (another of that name is ``attach_failed``); one the pod cannot be read to confirm is ``attach_unconfirmed``. ``sensor_terminated`` reads the sensor's own
 state from the pod's ``ephemeralContainerStatuses``.
 """
 
@@ -51,7 +70,7 @@ import copy
 import re
 import time
 from collections.abc import Callable, Mapping
-from typing import Any, Final, Protocol
+from typing import Any, Final, NamedTuple, Protocol
 
 from bladerunner.hunt import sensor_names
 from bladerunner.hunt.sensor_names import parse_sensor_name, sensor_name
@@ -77,15 +96,20 @@ REFUSED_SENSOR_LIVE: Final = (
     REFUSED_SENSOR_STARTING,
 )
 REFUSED_UID_UNSAFE: Final = "target_uid_unsafe"  # an identity undeclared, root or capable
+REFUSED_IDENTITY_UNKNOWN: Final = "target_identity_unknown"  # who runs is not reported
 PSA_ENFORCE: Final = "pod-security.kubernetes.io/enforce"
 REFUSED_NOT_FOUND: Final = "target_not_found"
 REFUSED_FORBIDDEN: Final = "attach_forbidden"  # no rights (yet) after the wait
 REFUSED_INVALID: Final = "attach_invalid"  # the uid test failed, or the admission refused it
 REFUSED_FAILED: Final = "attach_failed"
 REFUSED_UNCONFIRMED: Final = "attach_unconfirmed"  # its answer was lost and the pod is unreadable
+REFUSED_LEFT: Final = (
+    "sensor_left_attached"  # it is in the pod, and who runs beside it is not known
+)
 
 # How long a refusal is tried again: the grant is on its way, and a lost one is sent again with a
 # backoff from 0.5 s (policy.grants, W5): this covers its first five tries.
+MAX_LABELS = 64  # of a pod, sent to the engine
 ATTACH_WAIT_S: Final = 30.0
 ATTACH_RETRY_S: Final = 0.5
 
@@ -99,12 +123,39 @@ _IMAGE: Final = re.compile(
 )
 
 
+# What the API adds to a container that does not say them.
+_API_DEFAULTS: Final[Mapping[str, Any]] = {
+    "resources": {},
+    "terminationMessagePath": "/dev/termination-log",
+    "terminationMessagePolicy": "File",
+}
+
+
 class AttachRefused(Exception):
     """The sensor is not attached to this pod; ``code`` says why."""
 
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+class SensorLeft(AttachRefused):
+    """Refused after the patch: the sensor is in the pod (``sensor_left_attached``), or may be
+    (``attach_unconfirmed``). ``why`` is what was not confirmed, ``attached`` what the patch names,
+    ``before`` the images it was built from, ``sent`` its container, and ``later`` whether ``confirm`` can still do it."""
+
+    def __init__(
+        self,
+        code: str,
+        why: str,
+        attached: Attached,
+        before: list[tuple[object, object]],
+        sent: Mapping[str, Any],
+        later: bool,
+    ) -> None:
+        super().__init__(code)
+        self.why, self.attached, self.before = why, attached, before
+        self.sent, self.later = sent, later
 
 
 def pod_path(namespace: str, pod: str) -> str:
@@ -125,7 +176,7 @@ def namespace_path(namespace: str) -> str:
 
 def _restricted(client: _PodApi, namespace: str) -> None:
     """Refuse unless the namespace enforces the restricted Pod Security Standard (W2): there no
-    container runs as root or adds a capability, so none can take the sensor's uid. A namespace
+    container runs as root or adds a capability, so none can change to the sensor's uid. A namespace
     the controller cannot read is not known to be restricted."""
     try:
         found = client.get(namespace_path(namespace))
@@ -212,6 +263,50 @@ def _identity_unsafe(spec: Mapping[str, Any]) -> bool:
     return False
 
 
+def _runtime_ids(status: Mapping[str, Any]) -> list[int] | None:
+    """The uid, gid and supplementary groups a container status reports, or None if it does not
+    report them whole. The API omits an empty list of groups, never the uid or the gid."""
+    user = status.get("user")
+    linux = user.get("linux") if isinstance(user, Mapping) else None
+    if not isinstance(linux, Mapping):
+        return None
+    groups = linux.get("supplementalGroups")
+    if groups is not None and not isinstance(groups, list):
+        return None
+    ids = [linux.get("uid"), linux.get("gid"), *(groups or [])]
+    known = [value for value in ids if type(value) is int]
+    return known if len(known) == len(ids) else None
+
+
+def _check_runtime_identity(pod: Mapping[str, Any], spec: Mapping[str, Any]) -> None:
+    """Refuse a pod that runs a container with the sensor's uid, gid or group, or one whose
+    identity nobody reports (D25). See the module."""
+    status = pod.get("status")
+    reported: Mapping[str, Any] = status if isinstance(status, Mapping) else {}
+    unknown = False
+    for kind, key in (
+        ("containers", "containerStatuses"),
+        ("initContainers", "initContainerStatuses"),
+        ("ephemeralContainers", "ephemeralContainerStatuses"),
+    ):
+        by_name = {item.get("name"): item for item in _containers(reported, key)}
+        for container in _containers(spec, kind):
+            if kind == "ephemeralContainers" and _is_sensor(container):
+                continue  # only these: a normal or init container with its name is the workload's
+            found = by_name.get(container.get("name"), {})
+            ids = _runtime_ids(found)
+            if ids is not None:
+                if SENSOR_UID in ids or SENSOR_GID in ids:
+                    raise AttachRefused(REFUSED_SENSOR_UID)
+                continue
+            state = found.get("state")
+            ended = isinstance(state, Mapping) and "terminated" in state
+            again = kind == "containers" or container.get("restartPolicy") == "Always"
+            unknown = unknown or again or not ended
+    if unknown:
+        raise AttachRefused(REFUSED_IDENTITY_UNKNOWN)
+
+
 def _is_sensor(container: Mapping[str, Any]) -> bool:
     """An earlier sensor, of this hunt or another: named ``br-sensor-<session>[-<n>]`` and
     running the sensor image."""
@@ -245,9 +340,8 @@ def attach_patch(
         target_container=target_container,
         generation=generation,
     )
-    metadata = pod.get("metadata")
-    uid = metadata.get("uid") if isinstance(metadata, Mapping) else None
-    if not isinstance(uid, str) or not uid:
+    uid = pod_uid(pod)
+    if uid is None:
         raise AttachRefused(REFUSED_NO_UID)
     spec = pod.get("spec")
     if not isinstance(spec, Mapping):
@@ -266,6 +360,7 @@ def attach_patch(
         raise AttachRefused(REFUSED_SENSOR_UID)
     if _identity_unsafe(spec):
         raise AttachRefused(REFUSED_UID_UNSAFE)
+    _check_runtime_identity(pod, spec)
     live = live_sensors(pod)
     if live:
         raise AttachRefused(_live_code(pod, live))
@@ -280,6 +375,16 @@ def attach_patch(
     else:
         add = {"op": "add", "path": "/spec/ephemeralContainers", "value": [container]}
     return [test, add]
+
+
+class Attached(NamedTuple):
+    """Where a sensor was attached: the container whose process namespace it shares, and the uid
+    of its pod, the one the patch tested. ``labels``: the pod's then, which choose the detectors'
+    pattern (TASK-026); None if they cannot be read or are over ``MAX_LABELS``."""
+
+    target_container: str
+    pod_uid: str
+    labels: dict[str, str] | None = None
 
 
 class _PodApi(Protocol):
@@ -307,9 +412,12 @@ def attach(
     pause: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     generation: int = 0,
-) -> str:
-    """Attach the session's sensor to ``pod`` and return the target container's name, or
-    ``AttachRefused`` with a fixed code. See the module."""
+    expected_uid: str | None = None,
+) -> Attached:
+    """Attach the session's sensor to ``pod`` and return the target container's name and the uid
+    the patch tested (the API attaches to that pod or to none), or ``AttachRefused`` with a fixed
+    code (``SensorLeft`` once the patch was sent). A pod that is not ``expected_uid`` (the one the
+    hunt began with) is not the target (``target_not_found``). See the module."""
     if not wait_s > 0:
         raise ValueError("wait_s must be positive")
     try:
@@ -318,6 +426,8 @@ def attach(
         raise AttachRefused(REFUSED_NOT_FOUND) from None
     except KubeError:
         raise AttachRefused(REFUSED_FAILED) from None
+    if expected_uid is not None and pod_uid(found) != expected_uid:
+        raise AttachRefused(REFUSED_NOT_FOUND)  # made again under the same name
     target = target_container(found)
     if target is None:
         raise AttachRefused(REFUSED_NO_TARGET)
@@ -327,6 +437,11 @@ def attach(
         image=image,
         target_container=target,
         generation=generation,
+    )
+    attached = Attached(target, str(ops[0]["value"]), pod_labels(found))
+    before = _images(found)
+    sent = sensor_container(
+        session_id=session_id, image=image, target_container=target, generation=generation
     )
     _restricted(client, namespace)
     deadline = clock() + wait_s
@@ -345,21 +460,134 @@ def attach(
             raise AttachRefused(REFUSED_NOT_FOUND) from None
         except KubeError:
             # The answer may be lost and the patch applied: what does the pod say?
-            if _was_applied(client, namespace, pod, sensor_name(session_id, generation)):
-                return target
-            raise AttachRefused(REFUSED_FAILED) from None
-        return target
+            try:
+                applied = _was_applied(client, namespace, pod, sent, attached.pod_uid)
+            except KubeError:
+                code = REFUSED_UNCONFIRMED
+                raise SensorLeft(code, code, attached, before, sent, True) from None
+            if not applied:
+                raise AttachRefused(REFUSED_FAILED) from None
+        break
+    while True:
+        try:
+            _confirm_identity(client, namespace, pod, attached, before, sent)
+            return attached
+        except SensorLeft as left_there:
+            left = deadline - clock()
+            if not left_there.later or left <= 0:
+                raise
+        pause(min(ATTACH_RETRY_S, left))
 
 
-def _was_applied(client: _PodApi, namespace: str, pod: str, name: str) -> bool:
-    """Whether the pod holds the sensor ``name``; ``attach_unconfirmed`` if it cannot be read."""
+def confirm(
+    client: _PodApi,
+    namespace: str,
+    pod: str,
+    left: SensorLeft,
+) -> Attached:
+    """Look once more at the pod that ``left``'s sensor was left in, and patch nothing.
+    ``SensorLeft`` again while it is not confirmed; ``attach_failed`` if the pod does not hold the
+    container that was sent."""
+    _confirm_identity(
+        client, namespace, pod, left.attached, left.before, left.sent, unread=left.code, held=True
+    )
+    return left.attached
+
+
+def _images(pod: Mapping[str, Any]) -> list[tuple[object, object]]:
+    spec = pod.get("spec")
+    if not isinstance(spec, Mapping):
+        return []
+    every = _containers(spec, "containers") + _containers(spec, "initContainers")
+    return [(container.get("name"), container.get("image")) for container in every]
+
+
+def _confirm_identity(
+    client: _PodApi,
+    namespace: str,
+    pod: str,
+    attached: Attached,
+    before: list[tuple[object, object]],
+    sent: Mapping[str, Any],
+    *,
+    unread: str = REFUSED_LEFT,
+    held: bool = False,
+) -> None:
+    """Look, once the patch was sent, at who runs in the pod it was built from (``before``, its
+    images); see the module. With ``held``, the pod must also hold ``sent``. ``unread`` is the
+    code when the pod cannot be read: what was known of the patch before."""
     try:
-        found = client.get(pod_path(namespace, pod))
+        now = client.get(pod_path(namespace, pod))
+    except NotFound:
+        raise AttachRefused(REFUSED_NOT_FOUND) from None
     except KubeError:
-        raise AttachRefused(REFUSED_UNCONFIRMED) from None
-    spec = found.get("spec")
+        raise SensorLeft(unread, REFUSED_UNCONFIRMED, attached, before, sent, True) from None
+    if pod_uid(now) != attached.pod_uid:
+        raise AttachRefused(REFUSED_NOT_FOUND)
+    if held and not _holds_sent(now, sent):
+        raise AttachRefused(REFUSED_FAILED)  # a patch whose answer was lost was never applied
+    if _images(now) != before:
+        raise SensorLeft(REFUSED_LEFT, REFUSED_IDENTITY_UNKNOWN, attached, before, sent, False)
+    spec = now.get("spec")
+    try:
+        _check_runtime_identity(now, spec if isinstance(spec, Mapping) else {})
+    except AttachRefused as refused:
+        later = refused.code == REFUSED_IDENTITY_UNKNOWN
+        raise SensorLeft(REFUSED_LEFT, refused.code, attached, before, sent, later) from None
+
+
+def _was_applied(
+    client: _PodApi, namespace: str, pod: str, sent: Mapping[str, Any], uid: str
+) -> bool:
+    """Whether the pod is still ``uid`` and holds the container that was ``sent``."""
+    found = client.get(pod_path(namespace, pod))
+    return pod_uid(found) == uid and _holds_sent(found, sent)
+
+
+def pod_uid(pod: Mapping[str, Any]) -> str | None:
+    """The uid the API gives the pod, or None. A pod made again under the same name has another."""
+    metadata = pod.get("metadata")
+    uid = metadata.get("uid") if isinstance(metadata, Mapping) else None
+    return uid if isinstance(uid, str) and uid else None
+
+
+def pod_labels(pod: Mapping[str, Any]) -> dict[str, str] | None:
+    """The pod's labels, or None if they cannot be read or are over ``MAX_LABELS``: the detectors
+    then have no pattern for it, and say so."""
+    metadata = pod.get("metadata")
+    labels = metadata.get("labels", {}) if isinstance(metadata, Mapping) else None
+    if not isinstance(labels, dict) or len(labels) > MAX_LABELS:
+        return None
+    if not all(type(k) is str and type(v) is str for k, v in labels.items()):
+        return None
+    return dict(labels)
+
+
+def _holds(pod: Mapping[str, Any], name: str) -> bool:
+    spec = pod.get("spec")
     earlier = _containers(spec, "ephemeralContainers") if isinstance(spec, Mapping) else []
     return any(c.get("name") == name for c in earlier)
+
+
+def _holds_sent(pod: Mapping[str, Any], sent: Mapping[str, Any]) -> bool:
+    """Whether the pod holds the ephemeral container that was ``sent``, with nothing in it but what
+    the API adds: another one with its name is somebody else's (security review C-m4). An ephemeral
+    container never changes, so what is seen once is so for the pod's life."""
+    spec = pod.get("spec")
+    every = _containers(spec, "ephemeralContainers") if isinstance(spec, Mapping) else []
+    return any({**_API_DEFAULTS, **c} == {**_API_DEFAULTS, **sent} for c in every)
+
+
+def holds_sensor(
+    pod: Mapping[str, Any], uid: str | None, session_id: str, generation: int = 0
+) -> bool:
+    """Whether ``pod`` is the one the attach patch tested (``uid``) and holds the session's sensor
+    as an **ephemeral** container: a normal one with its name is the workload's. ``ValueError``
+    when either uid is not known."""
+    found = pod_uid(pod)
+    if found is None or uid is None:
+        raise ValueError("the pod's uid is not known")
+    return found == uid and _holds(pod, sensor_name(session_id, generation))
 
 
 def _states(pod: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:

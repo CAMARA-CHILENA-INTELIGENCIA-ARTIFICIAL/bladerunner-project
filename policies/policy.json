@@ -8,12 +8,13 @@
     "4": ["terminate"]
   },
   "signer_roles": {
-    "operator": [3, "extend_ttl", "promote_enforce"],
-    "security": [3, 4, "extend_ttl", "promote_enforce"]
+    "operator": [1, 2, 3, "extend_ttl", "promote_enforce", "release_containment"],
+    "security": [1, 2, 3, 4, "extend_ttl", "promote_enforce", "release_containment"]
   },
   "signature_required_rungs": [3, 4],
   "two_person_rungs": [4],
   "approval_validity_s": 600,
   "deadlines": {"containing_s": 600, "verifying_s": 600},
-  "max_ttl_extensions": 4
+  "max_ttl_extensions": 4,
+  "gitops_reverify_s": 120
 }

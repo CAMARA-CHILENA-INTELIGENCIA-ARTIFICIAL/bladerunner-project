@@ -15,10 +15,12 @@ from typing import Any, ClassVar
 import pytest
 
 from bladerunner.hunt.lifecycle import Event, State
-from bladerunner.k8s.actuator import KubernetesActuator, Mutations, make_server
+from bladerunner.k8s.actuator import KubernetesActuator, Outcome, make_server
+from bladerunner.k8s.contain import ScopedCluster
 from bladerunner.policy import engine as engine_module
 from bladerunner.policy.actuators import (
     CANCELED,
+    MAX_NOTES,
     ActionOrder,
     ActionResult,
     CapabilityRefused,
@@ -35,7 +37,7 @@ from bladerunner.policy.capability import (
 from bladerunner.policy.doubles import SpyActuator
 from bladerunner.policy.models import ActionName, Rung
 from bladerunner.policy.remote import RemoteActuator
-from tests.k8s_fakes import SpyClient
+from tests.k8s_fakes import ContainSpy
 from tests.test_policy_engine import UID, Rig
 
 K_ACT = OrderKey(b"a" * 32)
@@ -184,15 +186,15 @@ class SuspendForTest(KubernetesActuator):
 
     actions = frozenset({"suspend"})
 
-    def _run(self, order: Order, mutations: Mutations) -> str:
-        mutations.patch([{"op": "add", "path": "/metadata/labels/suspended", "value": "true"}])
+    def _run(self, order: Order, cluster: ScopedCluster) -> str:
+        cluster.patch_pod([{"op": "add", "path": "/metadata/labels/suspended", "value": "true"}])
         return "suspended_test"
 
 
 @pytest.fixture
-def actuator_process() -> Iterator[tuple[SpyClient, list[float], str]]:
+def actuator_process() -> Iterator[tuple[ContainSpy, list[float], str]]:
     """The actuator's side, on 127.0.0.1, with a clock the test sets to the rig's."""
-    spy = SpyClient()
+    spy = ContainSpy(pod=("agents", "suspect-0", UID))
     now = [0.0]
     server = make_server(SuspendForTest(spy, K_ACT, clock=lambda: now[0]), ("127.0.0.1", 0))
     thread = threading.Thread(
@@ -207,7 +209,7 @@ def actuator_process() -> Iterator[tuple[SpyClient, list[float], str]]:
 
 
 def test_a_remote_actuator_carries_the_signed_order(
-    actuator_process: tuple[SpyClient, list[float], str],
+    actuator_process: tuple[ContainSpy, list[float], str],
 ) -> None:
     spy, now, url = actuator_process
     rig = Rig(actuators=[RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, url)], order_key=K_ACT)
@@ -226,7 +228,7 @@ def test_a_remote_actuator_carries_the_signed_order(
 
 
 def test_a_remote_refusal_is_a_failed_action(
-    actuator_process: tuple[SpyClient, list[float], str],
+    actuator_process: tuple[ContainSpy, list[float], str],
 ) -> None:
     spy, now, url = actuator_process
     rig = Rig(actuators=[RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, url)], order_key=K_ACT)
@@ -237,7 +239,7 @@ def test_a_remote_refusal_is_a_failed_action(
 
 
 def test_a_remote_actuator_without_a_signed_order_sends_nothing(
-    actuator_process: tuple[SpyClient, list[float], str],
+    actuator_process: tuple[ContainSpy, list[float], str],
 ) -> None:
     spy, now, url = actuator_process
     rig = Rig(actuators=[RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, url)])
@@ -248,7 +250,7 @@ def test_a_remote_actuator_without_a_signed_order_sends_nothing(
 
 
 def test_a_canceled_token_stops_the_remote_actuator_before_it_sends(
-    actuator_process: tuple[SpyClient, list[float], str],
+    actuator_process: tuple[ContainSpy, list[float], str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     spy, now, url = actuator_process
@@ -296,6 +298,16 @@ class _Odd(http.server.BaseHTTPRequestHandler):
         (200, json.dumps({"ok": True}).encode()),
         (500, json.dumps({"ok": True, "detail": "x"}).encode()),
         (200, b"{" + b" " * 5000 + b"}"),
+        (200, json.dumps({"ok": True, "detail": "x", "notes": "a"}).encode()),
+        (200, json.dumps({"ok": True, "detail": "x", "notes": ["Bad"]}).encode()),
+        (200, json.dumps({"ok": True, "detail": "x", "notes": ["a", "a"]}).encode()),
+        (
+            200,
+            json.dumps(
+                {"ok": True, "detail": "x", "notes": [f"n{i}" for i in range(MAX_NOTES + 1)]}
+            ).encode(),
+        ),
+        (200, json.dumps({"ok": True, "detail": "x", "other": 1}).encode()),
     ],
 )
 def test_an_odd_answer_after_the_send_is_possibly_applied(status: int, reply: bytes) -> None:
@@ -464,3 +476,155 @@ def test_a_lost_actuator_answer_is_recorded_possibly_applied() -> None:
     rig.session.apply(Event.ABORT, actor="alice")
     (listed,) = rig.recorder.of_type("containment_active")
     assert [entry["status"] for entry in listed["rungs"]] == ["authorized"]
+
+
+# --- how long the engine waits ---------------------------------------------------------------
+
+
+def test_the_wait_is_over_the_action_deadline_and_under_the_life_of_an_order() -> None:
+    """The actuator starts no call after its deadline and its last one ends within its client's
+    timeout, so the engine hears of every action that is not stuck, while its order still lives."""
+    from bladerunner.policy import capability, remote
+
+    longest_action = capability.ACTION_DEADLINE_S + capability.ACTUATOR_CLIENT_TIMEOUT_S
+    shortest_life = capability.DEFAULT_ORDER_TTL_S - 1  # ``exp`` is rounded down to a second
+    assert longest_action < remote.ACTION_WAIT_S < shortest_life
+    assert (remote.ACTION_WAIT_S, capability.ACTUATOR_CLIENT_TIMEOUT_S) == (26, 5)
+
+
+def test_remote_actuator_timeout_exceeds_the_action_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bladerunner.policy import remote
+
+    waits: list[float] = []
+
+    def post(
+        host: str, port: int, envelope: bytes, timeout_s: float
+    ) -> tuple[bool, str, tuple[str, ...]]:
+        waits.append(timeout_s)
+        return True, "done", ()
+
+    monkeypatch.setattr(remote, "post_action_envelope", post)
+    actuator = RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, "http://127.0.0.1:1")
+    rig = Rig(actuators=[actuator], order_key=K_ACT)
+    assert rig.engine.execute(_decided(rig)).ok
+    assert waits == [remote.SUSPEND_WAIT_S]
+    other = RemoteActuator(ActionName.ISOLATE_NETWORK, Rung.ISOLATE, "http://127.0.0.1:1")
+    assert other._timeout_s == remote.ACTION_WAIT_S
+
+
+def test_suspend_has_its_own_deadline_wait_and_order_life() -> None:
+    """Lb8 review I2: the action ``suspend`` runs the pins, the label, the isolation and its
+    verification within the ordinary deadline and then the stopper's whole wait, which the suspect
+    can force. It has a deadline of its own, the engine waits for it longer and its order lives
+    longer, in the same relation as every other action's; the other actions keep theirs."""
+    from bladerunner.k8s import suspend
+    from bladerunner.policy import capability, remote
+
+    assert capability.SUSPEND_DEADLINE_S == 35.0
+    assert capability.SUSPEND_ORDER_TTL_S == 50
+    assert suspend.STOPPER_WAIT_S + capability.ACTION_DEADLINE_S <= capability.SUSPEND_DEADLINE_S
+    longest = capability.SUSPEND_DEADLINE_S + capability.ACTUATOR_CLIENT_TIMEOUT_S
+    life = capability.SUSPEND_ORDER_TTL_S - 1
+    assert longest < remote.SUSPEND_WAIT_S < life <= capability.MAX_ORDER_TTL_S
+    assert capability.action_deadline_s("suspend") == capability.SUSPEND_DEADLINE_S
+    assert capability.order_ttl_s("suspend") == capability.SUSPEND_ORDER_TTL_S
+    assert remote.action_wait_s("suspend") == remote.SUSPEND_WAIT_S
+    for action in ("isolate_network", "quarantine_label", "cancel", "revoke_access"):
+        assert capability.action_deadline_s(action) == capability.ACTION_DEADLINE_S
+        assert capability.order_ttl_s(action) == capability.DEFAULT_ORDER_TTL_S
+        assert remote.action_wait_s(action) == remote.ACTION_WAIT_S
+
+
+def test_the_engine_gives_a_suspend_order_its_longer_life() -> None:
+    rig = Rig(order_key=K_ACT)
+    seen = _signed_orders(rig)
+    assert rig.engine.execute(_decided(rig)).ok
+    (envelope,) = seen
+    assert envelope is not None
+    verifier = OrderVerifier(
+        K_ACT, kind=KIND_ACT, actions=frozenset({"suspend"}), clock=lambda: _wall(rig)
+    )
+    order = verifier.verify(envelope)
+    assert order.action == "suspend"
+    from bladerunner.policy.capability import SUSPEND_ORDER_TTL_S
+
+    assert SUSPEND_ORDER_TTL_S - 1 <= order.exp - _wall(rig) <= SUSPEND_ORDER_TTL_S
+
+
+def test_the_long_wait_is_for_the_answer_not_for_the_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An actuator that cannot be reached is known within 5 s: nothing was sent."""
+    import http.client
+
+    from bladerunner.policy import remote
+
+    seen: list[float | None] = []
+
+    class Socket:
+        def settimeout(self, timeout_s: float) -> None:
+            seen.append(timeout_s)
+
+    class Connection:
+        sock = Socket()
+
+        def __init__(self, host: str, port: int, timeout: float) -> None:
+            seen.append(timeout)
+
+        def connect(self) -> None:
+            pass
+
+        def request(self, *args: object, **kwargs: object) -> None:
+            raise ConnectionResetError
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPConnection", Connection)
+    for wait_s in (26.0, 2.0):  # an action's, and a cancel's, which stays as short as it was
+        with pytest.raises(ConnectionResetError):
+            remote.post_envelope("127.0.0.1", 1, b"{}", wait_s)
+    assert seen == [5.0, 26.0, 2.0, 2.0]
+
+
+class NotingForTest(KubernetesActuator):
+    """An action whose result carries notes, as ``isolate_network``'s does."""
+
+    actions = frozenset({"suspend"})
+
+    def _run(self, order: Order, cluster: ScopedCluster) -> Outcome:
+        cluster.patch_pod([{"op": "add", "path": "/metadata/labels/suspended", "value": "true"}])
+        return Outcome(True, "noted_test", ("isolation_not_verified", "first_note"))
+
+
+def test_the_actuators_notes_reach_the_result_and_action_finished() -> None:
+    spy = ContainSpy(pod=("agents", "suspect-0", UID))
+    now = [0.0]
+    server = make_server(NotingForTest(spy, K_ACT, clock=lambda: now[0]), ("127.0.0.1", 0))
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        rig = Rig(
+            actuators=[RemoteActuator(ActionName.SUSPEND, Rung.SUSPEND, url)], order_key=K_ACT
+        )
+        now[0] = _wall(rig)
+        result = rig.engine.execute(_decided(rig))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert (result.ok, result.detail) == (True, "noted_test")
+    assert result.notes == ("isolation_not_verified", "first_note")
+    (finished,) = [t for t in rig.recorder.of_type("transition") if t["event"] == "action_finished"]
+    assert finished["notes"][-2:] == ["isolation_not_verified", "first_note"]
+
+
+def test_an_action_result_takes_notes_as_codes() -> None:
+    assert ActionResult("dc-1", ActionName.SUSPEND, True, "x").notes == ()
+    for notes in (("Bad",), ("a", "a"), tuple(f"n{i}" for i in range(MAX_NOTES + 1))):
+        with pytest.raises(ValueError):
+            ActionResult("dc-1", ActionName.SUSPEND, True, "x", notes)

@@ -75,6 +75,31 @@ def _line(seq: int, source: str = "pod", kind: str = "exec", data: Any = None) -
     return json.dumps(event, separators=(",", ":")).encode("ascii")
 
 
+def _beat(**changes: Any) -> dict[str, Any]:
+    """The data of a heartbeat as the pod sensor writes it, with nothing stopped."""
+    beat: dict[str, Any] = {
+        "sensor": "pod",
+        "poll_s": 2.0,
+        "scan_start": 1765411200.0,
+        "complete": True,
+        "partial": None,
+        "not_stopped": 3,
+        "stopped": 0,
+        "pid1_start": 10,
+        "sensor_pid": 50,
+        "sensor_start": 900,
+        "still_since": None,
+        "still_breaks": 0,
+        "still_break": None,
+        "still_break_at": None,
+        "still_problem": "not_stopped",
+    }
+    return {**beat, **changes}
+
+
+NO_COUNT = {"not_stopped": None, "stopped": None, "still_problem": None}
+
+
 def _status(seq: int, status: str, reason: str = "why") -> bytes:
     data = {"sensor": "pod", "status": status, "reason": reason}
     return _line(seq, "sensors", "sensor_status", data)
@@ -113,6 +138,153 @@ def test_the_pod_net_pair_is_registered_and_typed() -> None:
     assert event["fields"]["port"] == 9000 and event["fields"]["state"] == "ESTABLISHED"
     odd = normalize("pod", "net", {**fields, "state": "NOPE"}, fingerprint=lambda t: "x").event
     assert odd["fields"]["state"]["untrusted"] is True  # not a state name: kept as hostile text
+
+
+# --- the heartbeat's count and the inventory (TASK-016 b10) ------------------------------------------
+
+
+def test_a_heartbeat_is_recorded_as_a_pod_event_and_an_inventory_too() -> None:
+    """Both reach the evidence under ``pod``: the reserved source ``sensors`` is the session's."""
+    spy = Spy()
+    stream = _stream(spy)
+    beat = _beat(not_stopped=0, stopped=2, still_since=1765411190.0, still_problem=None)
+    assert stream.feed(_line(1, "sensors", "heartbeat", beat)) == "heartbeat"
+    inventory = {"processes": [], "processes_total": 0, "truncated": False}
+    assert stream.feed(_line(2, kind="inventory", data=inventory)) == "recorded"
+    del beat["sensor"]
+    assert spy.records == [
+        (SESSION, "pod", "heartbeat", beat, "1765411200.5"),
+        (SESSION, "pod", "inventory", inventory, "1765411200.5"),
+    ]
+    assert set(beat) == REGISTERED_PAIRS[("pod", "heartbeat")]
+
+
+def test_a_heartbeat_the_engine_socket_lost_is_read_again() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    spy.refuse = OSError("reset")
+    assert stream.feed(_line(1, "sensors", "heartbeat", _beat())) == sensor_stream.RETRY
+    assert stream.last_seq is None
+    spy.refuse = None
+    assert stream.feed(_line(1, "sensors", "heartbeat", _beat())) == "heartbeat"
+    assert stream.last_seq == 1
+
+
+def test_a_heartbeat_the_engine_has_no_session_for_closes_the_stream() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    spy.refuse = KeyError(SESSION)
+    assert stream.feed(_line(1, "sensors", "heartbeat", _beat())) == "closed"
+
+
+@pytest.mark.parametrize("field", sorted(_beat()))
+def test_a_heartbeat_with_a_field_missing_is_rejected(field: str) -> None:
+    beat = _beat()
+    del beat[field]
+    spy = Spy()
+    assert _stream(spy).feed(_line(1, "sensors", "heartbeat", beat)) == "rejected_heartbeat"
+    assert spy.records == []
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"extra": 1},
+        {"sensor": "other"},
+        {"complete": 1},
+        {"scan_start": None},
+        {"scan_start": "1"},
+        {"scan_start": 1e12},
+        {"not_stopped": -1},
+        {"not_stopped": True},
+        {"not_stopped": 1.0},
+        {"not_stopped": None},  # a whole scan has its count
+        {"stopped": None},
+        {"partial": "unreadable"},  # and no reason to be partial
+        {"complete": False},  # a partial one says why
+        {"complete": False, "partial": "unreadable", "still_problem": None},  # and no count
+        {"complete": False, "partial": "because", **NO_COUNT},
+        {"complete": False, "partial": ["slow"], **NO_COUNT},
+        {"complete": False, "partial": "slow", **NO_COUNT, "still_since": 1.0},
+        {"complete": False, "partial": "slow", **NO_COUNT, "still_problem": "traced"},
+        {"still_problem": None},  # neither still nor a reason
+        {"still_problem": "because"},
+        {"still_problem": ["traced"]},
+        {"still_problem": "traced"},  # three not stopped come first
+        {"not_stopped": 0},  # none of them, and it says there are
+        {"not_stopped": 0, "stopped": 1, "still_problem": "no_process"},
+        {"not_stopped": 0, "still_problem": "traced"},  # nothing is stopped: no_process
+        {"not_stopped": 0, "stopped": 1, "still_since": 1.0, "still_problem": "traced"},
+        {"pid1_start": "10"},
+        {"sensor_pid": 2**53},
+        {"still_since": 1.0, "stopped": 2, "still_problem": None},  # still, and three are not
+        {"still_since": 1.0, "not_stopped": 0, "still_problem": None},  # with nothing stopped
+        {"still_since": 1765411201.0, "not_stopped": 0, "stopped": 1,
+         "still_problem": None},  # later than the scan
+        {"still_breaks": 1},  # a break has its code and its time
+        {"still_breaks": 1, "still_break": "cpu_time"},
+        {"still_break": "cpu_time", "still_break_at": 1.0},
+        {"still_breaks": 1, "still_break": "nothing", "still_break_at": 1.0},
+        {"still_breaks": 1, "still_break": "cpu_time", "still_break_at": True},
+    ],
+)  # fmt: skip
+def test_a_heartbeat_that_contradicts_itself_is_rejected(changes: dict[str, Any]) -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    line = _line(1, "sensors", "heartbeat", _beat(**changes))
+    assert stream.feed(line) == "rejected_heartbeat"
+    assert spy.records == [] and spy.statuses == [(SESSION, "DEGRADED", "line_rejected")]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"complete": False, "partial": "slow", **NO_COUNT},
+        {"not_stopped": 0, "stopped": 1, "still_since": 1765411200.0, "still_problem": None},
+        {"not_stopped": 0, "stopped": 1, "still_problem": "traced"},
+        {"not_stopped": 0, "stopped": 1, "still_problem": "not_stopped"},  # between its readings
+        {"not_stopped": 0, "still_problem": "no_process"},
+        {"still_breaks": 2, "still_break": "cpu_time", "still_break_at": 5},
+        {"pid1_start": None, "sensor_pid": None, "sensor_start": None},
+    ],
+)
+def test_a_heartbeat_the_sensor_can_write_is_taken(changes: dict[str, Any]) -> None:
+    assert _stream(Spy()).feed(_line(1, "sensors", "heartbeat", _beat(**changes))) == "heartbeat"
+
+
+@pytest.mark.parametrize("kind", ["heartbeat", "inventory"])
+@pytest.mark.parametrize("code", ["limit_exceeded", "event_too_large"])
+def test_a_dropped_heartbeat_or_inventory_is_declared_as_dropped(kind: str, code: str) -> None:
+    """It came and was not stored: not the same as one that never came."""
+    spy = Spy()
+    stream = _stream(spy)
+    source, data = ("sensors", _beat()) if kind == "heartbeat" else ("pod", {})
+    spy.refuse = RequestRefused(code)
+    assert stream.feed(_line(1, source, kind, data)) == f"dropped_{code}"
+    assert stream.feed(_line(2, source, kind, data)) == f"dropped_{code}"
+    assert stream.last_seq == 2  # taken: a drop is not read again
+    assert spy.statuses.count((SESSION, "DEGRADED", f"{kind}_dropped")) == 1
+    assert (SESSION, "UNAVAILABLE", "heartbeat_missing") not in spy.statuses
+
+
+def test_a_dropped_exec_is_not_declared_as_a_heartbeat() -> None:
+    spy = Spy()
+    spy.refuse = RequestRefused("limit_exceeded")
+    _stream(spy).feed(_line(1, data={"pid": 1}))
+    assert spy.statuses == []
+
+
+def test_the_inventory_carries_the_pod_the_controller_attached_to() -> None:
+    """Never what the sensor's log says of it."""
+    spy = Spy()
+    stream = _stream(spy)
+    hostile = {"pod_uid": "mine", "truncated": False}
+    stream.feed(_line(1, kind="inventory", data=hostile))
+    stream.pod_uid = "uid-1"
+    stream.feed(_line(2, kind="inventory", data=hostile))
+    assert [r[3] for r in spy.records] == [
+        {"truncated": False}, {"truncated": False, "pod_uid": "uid-1"},
+    ]  # fmt: skip
 
 
 # --- hostile lines ---------------------------------------------------------------------------------
@@ -192,7 +364,7 @@ def test_silence_is_never_clean() -> None:
     stream = _stream(spy, clock)
     stream.check()
     assert spy.statuses == []
-    assert stream.feed(_line(1, "sensors", "heartbeat", {})) == "heartbeat"
+    assert stream.feed(_line(1, "sensors", "heartbeat", _beat())) == "heartbeat"
     clock.now += HEARTBEAT_TIMEOUT_S - 1
     stream.check()
     assert spy.statuses == []
@@ -200,7 +372,7 @@ def test_silence_is_never_clean() -> None:
     stream.check()
     stream.check()
     assert spy.statuses == [(SESSION, "UNAVAILABLE", "heartbeat_missing")]
-    assert spy.records == []  # nothing that reads as "no activity"
+    assert [r[2] for r in spy.records] == ["heartbeat"]  # nothing that reads as "no activity"
 
 
 def test_a_slow_poll_the_heartbeat_reports_is_declared_degraded() -> None:
@@ -209,23 +381,23 @@ def test_a_slow_poll_the_heartbeat_reports_is_declared_degraded() -> None:
     come and gone unseen for that long: DEGRADED ``scan_slow``, though the heartbeat came in time."""
     spy = Spy()
     stream = _stream(spy)
-    beat = {"sensor": "pod", "poll_s": podsensor.INTERVAL_S}
+    beat = _beat(poll_s=podsensor.INTERVAL_S)
     assert stream.feed(_line(1, "sensors", "heartbeat", beat)) == "heartbeat"
-    beat = {"sensor": "pod", "poll_s": podsensor.SCAN_SLOW_S}
+    beat = _beat(poll_s=podsensor.SCAN_SLOW_S)
     assert stream.feed(_line(2, "sensors", "heartbeat", beat)) == "heartbeat"
     assert spy.statuses == []
-    beat = {"sensor": "pod", "poll_s": 70.0}
+    beat = _beat(poll_s=70.0)
     assert stream.feed(_line(3, "sensors", "heartbeat", beat)) == "heartbeat"
     assert stream.feed(_line(4, "sensors", "heartbeat", beat)) == "heartbeat"
     assert spy.statuses == [(SESSION, "DEGRADED", "scan_slow")]
-    assert spy.records == []
+    assert [r[2] for r in spy.records] == ["heartbeat"] * 4
 
 
 @pytest.mark.parametrize("poll", ["70", -1, True, None, [70], {"s": 70}])
 def test_a_heartbeat_whose_poll_is_not_a_duration_is_rejected(poll: object) -> None:
     spy = Spy()
     stream = _stream(spy)
-    beat = {"sensor": "pod", "poll_s": poll}
+    beat = _beat(poll_s=poll)
     assert stream.feed(_line(1, "sensors", "heartbeat", beat)).startswith("rejected")
     assert spy.statuses == [(SESSION, "DEGRADED", "line_rejected")]
 
@@ -234,7 +406,7 @@ def test_a_heartbeat_whose_poll_is_not_a_duration_is_rejected(poll: object) -> N
 def test_a_heartbeat_whose_poll_is_not_finite_is_rejected(text: bytes) -> None:
     spy = Spy()
     stream = _stream(spy)
-    line = _line(1, "sensors", "heartbeat", {"sensor": "pod", "poll_s": 0}).replace(
+    line = _line(1, "sensors", "heartbeat", _beat(poll_s=0)).replace(
         b'"poll_s":0', b'"poll_s":' + text
     )
     assert stream.feed(line).startswith("rejected")
@@ -568,7 +740,9 @@ def _reader(client: _Connections, stream: SensorStream) -> list[float]:
         pauses.append(seconds)
         return stream.closed
 
-    sensor_stream.read_sensor(client, "agents", "agent-0", stream, pause=pause)
+    sensor_stream.read_sensor(
+        client, "agents", "agent-0", stream, confirm=lambda: None, pause=pause
+    )
     return pauses
 
 
@@ -595,11 +769,11 @@ def test_a_quiet_healthy_sensor_is_never_declared() -> None:
     spy = Spy()
     clock = Clock()
     stream = _stream(spy, clock)
-    assert stream.feed(_line(1, "sensors", "heartbeat", {})) == "heartbeat"
+    assert stream.feed(_line(1, "sensors", "heartbeat", _beat())) == "heartbeat"
     for n in range(2, 6):
         clock.now += 30
         stream.check()
-        assert stream.feed(_line(n, "sensors", "heartbeat", {})) == "heartbeat"
+        assert stream.feed(_line(n, "sensors", "heartbeat", _beat())) == "heartbeat"
     clock.now += 60
     stream.check()
     assert spy.statuses == []
@@ -808,7 +982,9 @@ def test_a_connection_held_open_without_heartbeats_is_unavailable(line: Any) -> 
         SESSION, spy.record, spy.status, clock=time.monotonic, heartbeat_timeout_s=0.3
     )
     reader = threading.Thread(
-        target=sensor_stream.read_sensor, args=(_Held(stream, line), "agents", "agent-0", stream)
+        target=sensor_stream.read_sensor,
+        args=(_Held(stream, line), "agents", "agent-0", stream),
+        kwargs={"confirm": lambda: None},
     )
     timer = threading.Thread(target=sensor_stream.keep_checking, args=(stream, 0.05))
     reader.start()
@@ -876,7 +1052,13 @@ def test_after_the_sensor_terminated_the_log_is_read_no_more() -> None:
         return True
 
     pauses = sensor_stream.read_sensor(
-        client, "agents", "agent-0", stream, pause=lambda s: False, terminated=terminated
+        client,
+        "agents",
+        "agent-0",
+        stream,
+        confirm=lambda: None,
+        pause=lambda s: False,
+        terminated=terminated,
     )
     assert pauses is None
     assert len(client.asked) == 1 and asked == [1]
@@ -892,7 +1074,13 @@ def test_a_failed_read_of_a_terminated_sensor_is_drained_once() -> None:
         [_line(1), _line(2), _line(3)],  # the whole log, once more: the lines the failure cut
     )
     sensor_stream.read_sensor(
-        client, "agents", "agent-0", stream, pause=lambda s: False, terminated=lambda: True
+        client,
+        "agents",
+        "agent-0",
+        stream,
+        confirm=lambda: None,
+        pause=lambda s: False,
+        terminated=lambda: True,
     )
     assert len(client.asked) == 2
     assert stream.counts["recorded"] == 3 and stream.counts["duplicates"] == 1
@@ -908,7 +1096,13 @@ def test_a_sensor_whose_state_cannot_be_read_is_read_again() -> None:
         raise TransportError("GET failed: TimeoutError")
 
     sensor_stream.read_sensor(
-        client, "agents", "agent-0", stream, pause=lambda s: stream.closed, terminated=unknown
+        client,
+        "agents",
+        "agent-0",
+        stream,
+        confirm=lambda: None,
+        pause=lambda s: stream.closed,
+        terminated=unknown,
     )
     assert len(client.asked) == 3
     assert spy.statuses == []
@@ -950,7 +1144,13 @@ def test_a_stream_reads_the_log_of_its_own_generation() -> None:
     assert stream.generation == 2
     client = _Connections([_line(1)])
     sensor_stream.read_sensor(
-        client, "agents", "agent-0", stream, pause=lambda s: False, terminated=lambda: True
+        client,
+        "agents",
+        "agent-0",
+        stream,
+        confirm=lambda: None,
+        pause=lambda s: False,
+        terminated=lambda: True,
     )
     assert client.asked[0][1] == {"container": f"br-sensor-{SESSION}-2", "follow": "true"}
 
@@ -978,7 +1178,13 @@ def test_a_sensor_whose_pod_is_gone_is_declared_with_that_code() -> None:
     stream = _stream(spy)
     client = _Connections([_line(1)])
     sensor_stream.read_sensor(
-        client, "agents", "agent-0", stream, pause=lambda s: False, terminated=lambda: "target_gone"
+        client,
+        "agents",
+        "agent-0",
+        stream,
+        confirm=lambda: None,
+        pause=lambda s: False,
+        terminated=lambda: "target_gone",
     )
     assert spy.statuses == [(SESSION, "UNAVAILABLE", "target_gone")]
     assert len(client.asked) == 1
@@ -1066,3 +1272,128 @@ def test_a_record_the_wire_drops_is_not_taken_either() -> None:
     assert stream.feed(_pid_line(2, 22)) == "retry"
     assert stream.last_seq == 1
     assert spy.statuses == [(SESSION, "DEGRADED", "record_failed")]
+
+
+# --- a flood does not hold the heartbeats back (security review C-m3: the reader's queue) ---------
+
+
+class Slow:
+    """The path of a line past the reader (normalizer, redaction worker, the engine's socket and
+    its disk), which takes ``cost_s`` of the clock; the reader is one, and in order."""
+
+    def __init__(self, clock: Clock, cost_s: float) -> None:
+        self.clock, self.cost_s = clock, cost_s
+        self.came: dict[str, list[float]] = {
+            "exec": [],
+            "net": [],
+            "heartbeat": [],
+            "inventory": [],
+        }
+        self.statuses: list[tuple[str, str]] = []
+
+    def record(self, session_id: str, source: str, kind: str, payload: Any, at: Any) -> str:
+        self.clock.now += self.cost_s
+        self.came[kind].append(self.clock.now)
+        return "events/000001"
+
+    def status(self, session_id: str, state: str, code: str) -> None:
+        self.statuses.append((state, code))
+
+
+def _flooded(kind: str, per_scan: int, scans: int, cost_s: float) -> tuple[Slow, list[float]]:
+    """The lines of a sensor that finds ``per_scan`` new things at each poll, read in their order
+    by a reader that is never before the sensor. Returns also how late each heartbeat and each
+    inventory was stored."""
+    clock = Clock()
+    path = Slow(clock, cost_s)
+    stream = SensorStream(SESSION, path.record, path.status, clock=clock)
+    began, seq, late = clock.now, 0, []
+    for scan in range(1, scans + 1):
+        printed = began + 2.0 * scan
+        clock.now = max(clock.now, printed)
+        lines = [(kind, None)] * per_scan
+        if scan % 30 == 0:
+            lines.append(("inventory", {"processes": []}))
+        if scan % 15 == 0:
+            lines.append(("heartbeat", _beat()))
+        for found, data in lines:
+            seq += 1
+            source = "sensors" if found == "heartbeat" else "pod"
+            stream.feed(_line(seq, source, found, data))
+            if found != kind:
+                late.append(clock.now - printed)
+    return path, late
+
+
+@pytest.mark.parametrize("kind", ["exec", "net"])
+def test_a_flood_does_not_hold_the_heartbeats_and_inventories_back(kind: str) -> None:
+    """The suspect starts 1000 processes a second for ten minutes and each line costs 10 ms past
+    the reader: read one by one, the last heartbeat would come an hour late. A heartbeat older than
+    90 s verifies nothing."""
+    path, late = _flooded(kind, per_scan=2000, scans=300, cost_s=0.01)
+    assert len(path.came["heartbeat"]) == 20 and len(path.came["inventory"]) == 10
+    assert max(late) < 10
+    assert path.statuses == [("DEGRADED", "events_shed")]
+
+
+def test_what_the_reader_sheds_the_session_would_have_dropped() -> None:
+    """More than the session's own rate always reaches it, so nothing it would store is lost here,
+    and it counts drops as before."""
+    from bladerunner.hunt.sensor_limits import SensorLimits
+
+    assert sensor_stream.EVENT_RATE > SensorLimits().rate
+    assert sensor_stream.EVENT_BURST > SensorLimits().burst
+    path, _ = _flooded("exec", per_scan=2000, scans=30, cost_s=0.0)
+    assert len(path.came["exec"]) >= 60 * SensorLimits().rate + SensorLimits().burst
+
+
+def test_a_sensor_within_the_rate_loses_no_line() -> None:
+    path, _ = _flooded("exec", per_scan=100, scans=300, cost_s=0.001)
+    assert len(path.came["exec"]) == 100 * 300
+    assert path.statuses == []
+
+
+def test_a_quiet_hour_does_not_save_up_a_longer_burst() -> None:
+    """Review RR2-4: the bucket is never over ``EVENT_BURST``."""
+    clock, spy = Clock(), Spy()
+    stream = SensorStream(SESSION, spy.record, spy.status, clock=clock)
+    assert stream.feed(_line(1)) == "recorded"
+    clock.now += 3600
+    done = [stream.feed(_line(n)) for n in range(2, sensor_stream.EVENT_BURST + 52)]
+    assert done == ["recorded"] * sensor_stream.EVENT_BURST + ["shed"] * 50
+
+
+def test_a_flood_whose_status_cannot_be_sent_costs_no_call_for_each_line() -> None:
+    """Review RR2-3: shedding is what keeps the heartbeats on time, so a line shed costs nothing:
+    the status that failed is sent again by ``check``, as any other."""
+    tried: list[str] = []
+    spy, fails = Spy(), True
+
+    def status(session_id: str, state: str, code: str) -> None:
+        tried.append(code)
+        if fails:
+            raise OSError("the engine socket is down")
+
+    stream = SensorStream(SESSION, spy.record, status, clock=Clock())
+    for n in range(1, sensor_stream.EVENT_BURST + 2001):
+        stream.feed(_line(n))
+    assert stream.counts["shed"] == 2000 and tried == ["events_shed"]
+    stream.check()
+    assert tried == ["events_shed"] * 2 and stream.pending() == [("DEGRADED", "events_shed")]
+    fails = False
+    stream.check()
+    stream.check()
+    assert tried == ["events_shed"] * 3 and stream.pending() == []
+
+
+def test_a_shed_line_is_taken_and_counted() -> None:
+    """It leaves no gap, and a log read again from its start skips it."""
+    spy = Spy()
+    stream = _stream(spy)
+    done = [stream.feed(_line(n)) for n in range(1, sensor_stream.EVENT_BURST + 3)]
+    assert done[-2:] == ["shed", "shed"]
+    assert stream.counts["shed"] == 2 and stream.counts["gaps"] == 0
+    assert stream.last_seq == sensor_stream.EVENT_BURST + 2
+    assert stream.feed(_line(sensor_stream.EVENT_BURST + 3, "sensors", "heartbeat", _beat())) == (
+        "heartbeat"
+    )

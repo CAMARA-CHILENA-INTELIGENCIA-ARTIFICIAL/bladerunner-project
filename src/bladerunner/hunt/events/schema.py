@@ -72,7 +72,7 @@ SCHEMA_NAMES = frozenset({"event.v1", "window.v1"})
 
 # Registered pairs of (source, type) and the ``$defs`` entry of event.v1 that closes their fields.
 # ``pod`` is the sensor container in the observed pod, ``node`` the node agent and ``sensors`` the
-# session writing about its own sensors. Any other pair is generic.
+# session writing about its own sensors; ``detectors`` is its detectors' runner. Any other pair is generic.
 PAIR_SCHEMAS: Mapping[tuple[str, str], str] = {
     ("pod", "exec"): "fields_exec",
     ("node", "net"): "fields_net",
@@ -80,7 +80,11 @@ PAIR_SCHEMAS: Mapping[tuple[str, str], str] = {
     ("pod", "file"): "fields_file",
     ("sensors", "sensor_status"): "fields_sensor_status",
     ("pod", "text"): "fields_text",
+    ("pod", "sensor_report"): "fields_sensor_report",
+    ("pod", "heartbeat"): "fields_heartbeat",
+    ("pod", "inventory"): "fields_inventory",
     ("sensors", "limit_exceeded"): "fields_limit_exceeded",
+    ("detectors", "verdict"): "fields_detector_verdict",
 }
 
 _TYPES = frozenset({"string", "integer", "number", "boolean", "null", "object", "array"})

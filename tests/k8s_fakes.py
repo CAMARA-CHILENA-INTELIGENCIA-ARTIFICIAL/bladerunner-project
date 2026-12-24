@@ -16,9 +16,26 @@ from pathlib import Path
 from typing import Any
 
 from bladerunner.k8s.client import NotFound
+from bladerunner.policy.capability import (
+    CANCEL_ACTION,
+    NARROW,
+    OrderIsolation,
+    OrderObject,
+    OrderScope,
+    OrderTarget,
+)
 from tests.tls_fakes import TlsFiles, make_tls
 
 _NAMED = re.compile(r"/namespaces/[^/]+/[^/]+/[^/]+$")  # one object, not a collection
+
+
+def act_parts(target: OrderTarget, action: str = "") -> dict[str, Any]:
+    """The ``scope`` and ``isolation`` of an actuator order on a pod with no owner; none of them
+    for a ``cancel``."""
+    if action == CANCEL_ACTION:
+        return {}
+    scope = OrderScope(pod=OrderObject(target.name, target.uid))
+    return {"scope": scope, "isolation": OrderIsolation(NARROW)}
 
 
 @dataclass
@@ -121,12 +138,78 @@ def fake_api(folder: Path, *, ip: bool = True) -> Iterator[FakeApi]:
         api.close()
 
 
+class ContainSpy:
+    """Stands for the ``KubeClient`` of the actuator, with the objects of one order's scope.
+
+    ``calls`` holds the writes (``PATCH``) only; ``trace`` holds every call. A GET answers from
+    ``objects`` by path (404 if it is not there); by default, one pod with no owner. The access
+    review answers ``review``, allowed by default. ``errors`` answers a write by its path. An
+    answer that is an exception is raised."""
+
+    def __init__(
+        self,
+        errors: Mapping[str, object] | None = None,
+        *,
+        objects: Mapping[str, object] | None = None,
+        review: object = None,
+        pod: tuple[str, str, str] = ("agents", "agent-0", "0b5e7f9a-1111-4222-8333-944455556666"),
+    ) -> None:
+        namespace, name, uid = pod
+        path = f"/api/v1/namespaces/{namespace}/pods/{name}"
+        self.calls: list[tuple[str, str, Any]] = []
+        self.trace: list[tuple[str, str, Any]] = []
+        self.errors = dict(errors or {})
+        self.objects: dict[str, object] = dict(
+            {path: {"metadata": {"name": name, "uid": uid}}} if objects is None else objects
+        )
+        self.review = {"status": {"allowed": True}} if review is None else review
+
+    def record(self, method: str, path: str, body: Any) -> None:
+        self.trace.append((method, path, body))
+
+    @staticmethod
+    def _give(answer: object) -> dict[str, Any]:
+        if isinstance(answer, BaseException):
+            raise answer
+        assert isinstance(answer, dict)
+        return answer
+
+    def get(self, path: str, query: Mapping[str, str] | None = None) -> dict[str, Any]:
+        self.record("GET", path, query)
+        if path not in self.objects:
+            raise NotFound(404, "GET")
+        return self._give(self.objects[path])
+
+    def create(self, path: str, obj: Mapping[str, object]) -> dict[str, Any]:
+        """The access review answers ``review``; a create of a Calico network policy is a write:
+        ``errors`` answers it by the collection's path, else the object is stored under its name
+        (with the ``tier: default`` the CRD adds) and returned."""
+        self.record("POST", path, obj)
+        if path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews":
+            return self._give(self.review)
+        assert path.endswith("/networkpolicies"), path
+        self.calls.append(("POST", path, obj))
+        if path in self.errors:
+            return self._give(self.errors[path])
+        metadata = obj["metadata"]
+        assert isinstance(metadata, dict)
+        stored = json.loads(json.dumps(obj))
+        stored["spec"]["tier"] = "default"
+        self.objects[f"{path}/{metadata['name']}"] = stored
+        return dict(stored)
+
+    def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
+        self.calls.append(("PATCH", path, ops))
+        self.record("PATCH", path, ops)
+        return self._give(self.errors.get(path, {}))
+
+
 class SpyClient:
     """Stands for ``KubeClient``: records each call and answers from ``answers`` by path.
 
     A path not in ``answers`` gets ``{}`` (a GET of a role list, an empty list), except a GET of
     one named object, which raises ``NotFound`` as the API's 404 does; an answer that is an
-    exception is raised.
+    exception is raised. A key ``"<METHOD> <path>"`` answers that method only, before ``<path>``.
     """
 
     def __init__(self, answers: Mapping[str, object] | None = None) -> None:
@@ -138,9 +221,10 @@ class SpyClient:
         # A role list nobody set up is empty: the granter and the reaper read the session Roles
         # (E5) wherever they read the session bindings.
         empty = {"items": []} if method == "GET" and path.endswith("/roles") else {}
-        if path not in self.answers and method == "GET" and _NAMED.search(path):
+        key = f"{method} {path}" if f"{method} {path}" in self.answers else path
+        if key not in self.answers and method == "GET" and _NAMED.search(path):
             raise NotFound(404, method)  # the real client: an object that is not there
-        answer = self.answers.get(path, empty)
+        answer = self.answers.get(key, empty)
         if isinstance(answer, BaseException):
             raise answer
         assert isinstance(answer, dict)

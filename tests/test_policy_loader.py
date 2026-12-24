@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import inspect
 import json
+import math
 import re
 import shutil
 import struct
@@ -18,6 +20,7 @@ from typing import Any
 import pytest
 
 from bladerunner.approval.verifier import MAX_VALIDITY
+from bladerunner.hunt.detectors.profile import parse_profile
 from bladerunner.hunt.proposals import PolicyRef
 from bladerunner.hunt.session import MAX_EXTENSIONS
 from bladerunner.policy import loader as loader_module
@@ -30,11 +33,14 @@ FILES = (
     "policy.json",
     "namespaces.json",
     "thresholds.json",
+    "detectors.json",
     "allowed_signers",
     "schema/policy.schema.json",
     "schema/namespaces.schema.json",
     "schema/thresholds.schema.json",
+    "schema/detectors.schema.json",
 )
+JSON_NAMES = ["policy.json", "namespaces.json", "thresholds.json", "detectors.json"]
 
 
 def ed_key(seed: int) -> str:
@@ -80,8 +86,12 @@ def test_the_shipped_policy_loads(policy_dir: Path) -> None:
     assert policy.rung_actions[Rung.SUSPEND] == (ActionName.SUSPEND,)
     assert policy.rung_actions[Rung.REVOKE] == (ActionName.REVOKE_ACCESS, ActionName.SCALE_TO_ZERO)
     assert Rung.OBSERVE not in policy.rung_actions
-    assert policy.signer_roles["operator"] == frozenset({3, "extend_ttl", "promote_enforce"})
-    assert policy.signer_roles["security"] == frozenset({3, 4, "extend_ttl", "promote_enforce"})
+    assert policy.signer_roles["operator"] == frozenset(
+        {1, 2, 3, "extend_ttl", "promote_enforce", "release_containment"}
+    )
+    assert policy.signer_roles["security"] == frozenset(
+        {1, 2, 3, 4, "extend_ttl", "promote_enforce", "release_containment"}
+    )
     assert policy.signature_required_rungs == frozenset({3, 4})
     assert policy.two_person_rungs == frozenset({4})
     assert policy.approval_validity == timedelta(seconds=600)
@@ -198,6 +208,32 @@ def test_policy_ref_carries_what_the_session_records(policy_dir: Path) -> None:
     assert ref.max_extensions == 4
 
 
+# ---- the detector profile (TASK-026, ADR-012 amendment item 1) ------------------------------
+
+
+def test_the_loader_accepts_the_detector_profile_and_hashes_it(policy_dir: Path) -> None:
+    policy = load_policy(policy_dir)
+    document = json.loads((policy_dir / "detectors.json").read_text(encoding="utf-8"))
+    assert policy.detectors.sha256 == parse_profile(document).sha256
+    assert [rule.id for rule in policy.detectors.destructive_rules] == ["kubectl-delete"]
+    edit(policy_dir, "detectors.json", lambda d: d.update(correlation_s=11))
+    changed = load_policy(policy_dir)
+    assert changed.sha256 != policy.sha256
+    assert changed.detectors.sha256 != policy.detectors.sha256
+
+
+def test_a_detector_profile_the_schema_refuses_is_refused(policy_dir: Path) -> None:
+    edit(policy_dir, "detectors.json", lambda d: d.update(correlation_s=61))
+    refused(policy_dir, "detectors.json")
+
+
+def test_a_detector_profile_only_the_code_refuses_is_a_policy_error(policy_dir: Path) -> None:
+    """An interpreted path must name a rule's program (Lc-B M16): a check across fields that the
+    schema does not make, so only ``parse_profile`` refuses it, and the loader says which file."""
+    edit(policy_dir, "detectors.json", lambda d: d.update(interpreted_paths=["/tmp/ls"]))
+    assert refused(policy_dir, "detectors.json").startswith("detectors.json: ")
+
+
 # ---- the hash -------------------------------------------------------------------------------
 
 
@@ -278,6 +314,24 @@ def test_deadlines_are_in_zero_to_one_hour(policy_dir: Path, key: str, value: ob
 def test_a_deadline_of_exactly_one_hour_is_accepted(policy_dir: Path) -> None:
     edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(containing_s=3600))
     assert load_policy(policy_dir).deadlines["containing_s"] == timedelta(hours=1)
+
+
+def test_verifying_has_a_floor_that_a_verification_fits_in(policy_dir: Path) -> None:
+    """Lb11 review M-3: ``verify`` may take the whole wait of the checker and its last reading."""
+    from bladerunner.policy.checker import POLL_S, READ_TIMEOUT_S, SUSPENSION_WAIT_S
+    from bladerunner.policy.loader import MIN_VERIFYING_S, VERIFYING_MARGIN_S
+
+    total = SUSPENSION_WAIT_S + POLL_S + READ_TIMEOUT_S + VERIFYING_MARGIN_S
+    assert MIN_VERIFYING_S == math.ceil(total) == 90
+    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(verifying_s=MIN_VERIFYING_S))
+    assert load_policy(policy_dir).deadlines["verifying_s"].total_seconds() == MIN_VERIFYING_S
+    edit(
+        policy_dir, "policy.json", lambda d: d["deadlines"].update(verifying_s=MIN_VERIFYING_S - 1)
+    )
+    assert "verifying_s" in refused(policy_dir, "policy.json")
+    schema = json.loads((policy_dir / "schema" / "policy.schema.json").read_text(encoding="utf-8"))
+    said = schema["properties"]["deadlines"]["properties"]["verifying_s"]["minimum"]
+    assert said == MIN_VERIFYING_S
 
 
 def test_extensions_are_capped_by_the_module(policy_dir: Path) -> None:
@@ -617,13 +671,13 @@ def test_a_bom_is_refused(policy_dir: Path, name: str) -> None:
     assert "BOM" in refused(policy_dir, name)
 
 
-@pytest.mark.parametrize("name", ["policy.json", "namespaces.json", "thresholds.json"])
+@pytest.mark.parametrize("name", JSON_NAMES)
 def test_invalid_utf8_is_refused(policy_dir: Path, name: str) -> None:
     (policy_dir / name).write_bytes(b'{"a": "\xff"}')
     assert "UTF-8" in refused(policy_dir, name)
 
 
-@pytest.mark.parametrize("name", ["policy.json", "namespaces.json", "thresholds.json"])
+@pytest.mark.parametrize("name", JSON_NAMES)
 @pytest.mark.parametrize(
     "text", ["", "{", "nope", "{'a': 1}", '{"a": NaN}', '{"a": Infinity}', "[1] x"]
 )
@@ -634,7 +688,7 @@ def test_malformed_json_is_refused_without_a_raw_traceback(
     refused(policy_dir, name)
 
 
-@pytest.mark.parametrize("name", ["policy.json", "namespaces.json", "thresholds.json"])
+@pytest.mark.parametrize("name", JSON_NAMES)
 def test_duplicate_keys_are_refused(policy_dir: Path, name: str) -> None:
     (policy_dir / name).write_text('{"schema": 1, "schema": 1}', encoding="utf-8")
     assert "duplicate" in refused(policy_dir, name)
@@ -650,7 +704,7 @@ def test_a_huge_integer_is_refused(policy_dir: Path) -> None:
     refused(policy_dir, "policy.json")
 
 
-@pytest.mark.parametrize("name", FILES[4:])
+@pytest.mark.parametrize("name", FILES[5:])
 def test_a_schema_the_validator_does_not_accept_is_refused(policy_dir: Path, name: str) -> None:
     (policy_dir / name).write_text('{"oneOf": []}', encoding="utf-8")
     refused(policy_dir, name)
@@ -845,3 +899,127 @@ def test_promote_enforce_is_a_signer_right(policy_dir: Path) -> None:
     policy = load_policy(policy_dir)
     assert "promote_enforce" not in policy.signer_roles["operator"]
     assert "promote_enforce" in policy.signer_roles["security"]
+
+
+def test_release_containment_is_a_signer_right_of_its_own(policy_dir: Path) -> None:
+    # ADR-016 item 9: not an effect of a rung or of the right to promote.
+    edit(
+        policy_dir,
+        "policy.json",
+        lambda d: d["signer_roles"].update({"operator": [1, 2, 3, 4, "promote_enforce"]}),
+    )
+    policy = load_policy(policy_dir)
+    assert "release_containment" not in policy.signer_roles["operator"]
+    assert "release_containment" in policy.signer_roles["security"]
+
+
+# ---- rungs 1 and 2 (ADR-016 item 5) and the time an action may take --------------------------
+
+
+@pytest.mark.parametrize(
+    ("key", "rungs"),
+    [
+        ("signature_required_rungs", [1, 3, 4]),
+        ("signature_required_rungs", [2, 3, 4]),
+        ("two_person_rungs", [1, 4]),
+        ("two_person_rungs", [2, 4]),
+    ],
+)
+def test_rungs_1_and_2_need_the_same_authority(
+    policy_dir: Path, key: str, rungs: list[int]
+) -> None:
+    """The action ``suspend`` isolates too: a policy that signs one of rungs 1 and 2 and not the
+    other would let the unsigned one do what the signed one guards."""
+    edit(policy_dir, "policy.json", lambda d: d.update({key: rungs}))
+    assert "rungs 1 and 2" in refused(policy_dir, "policy.json")
+
+
+@pytest.mark.parametrize(
+    "grants", [[1, 3], [2, 3], [1, "extend_ttl"], [2]], ids=["1", "2", "1-session", "2-alone"]
+)
+def test_a_signer_role_has_the_same_authority_on_rungs_1_and_2(
+    policy_dir: Path, grants: list[int | str]
+) -> None:
+    """Lb9 review I3: a role that may sign rung 1 and not rung 2 would sign a ``suspend`` that
+    isolates (and counts for rung 2) where it could not sign ``isolate_network``; and the reverse."""
+
+    def change(document: dict[str, Any]) -> None:
+        document.update(signature_required_rungs=[1, 2, 3, 4])
+        document["signer_roles"]["operator"] = grants
+
+    edit(policy_dir, "policy.json", change)
+    message = refused(policy_dir, "policy.json")
+    assert "signer_roles[operator]" in message and "rungs 1 and 2" in message
+
+
+def test_a_signer_role_may_sign_rungs_1_and_2_together(policy_dir: Path) -> None:
+    def change(document: dict[str, Any]) -> None:
+        document.update(signature_required_rungs=[1, 2, 3, 4])
+        document["signer_roles"]["operator"] = [1, 2, 3]
+
+    edit(policy_dir, "policy.json", change)
+    assert load_policy(policy_dir).signer_roles["operator"] == frozenset({1, 2, 3})
+
+
+def test_rungs_1_and_2_may_both_be_signed(policy_dir: Path) -> None:
+    edit(policy_dir, "policy.json", lambda d: d.update(signature_required_rungs=[1, 2, 3, 4]))
+    assert load_policy(policy_dir).signature_required_rungs == frozenset({1, 2, 3, 4})
+
+
+def test_a_session_can_wait_for_its_longest_action(policy_dir: Path) -> None:
+    """``containing_s`` below the engine's wait for ``suspend`` would abort a session while its
+    actuator still works (Lb8 review R1): refused."""
+    from bladerunner.policy import engine, remote
+    from bladerunner.policy.loader import CONTAINING_MARGIN_S, MIN_CONTAINING_S
+
+    # What runs in ``containing`` after the authorization (Lb9 review I2, re-review R1): the
+    # cancels of earlier orders left unanswered, then the order's connection to the actuator
+    # (``_post`` connects within ``CONNECT_TIMEOUT_S`` before the answer's wait starts), then the
+    # wait for ``suspend``'s answer, then the margin for the evidence written around them. A
+    # summand that changes without the floor fails here.
+    assert remote.CANCEL_TIMEOUT_S == 2.0
+    assert remote.CANCEL_UNANSWERED_MAX_S == 3 * remote.CANCEL_TIMEOUT_S
+    assert remote.CONNECT_TIMEOUT_S == 5.0
+    assert remote.SUSPEND_WAIT_S == 41.0
+    assert CONTAINING_MARGIN_S == 3.0
+    total = (
+        remote.CANCEL_UNANSWERED_MAX_S
+        + remote.CONNECT_TIMEOUT_S
+        + remote.SUSPEND_WAIT_S
+        + CONTAINING_MARGIN_S
+    )
+    assert MIN_CONTAINING_S == math.ceil(total) == 55
+    assert inspect.signature(engine.CancelSender).parameters["timeout_s"].default == (
+        remote.CANCEL_TIMEOUT_S
+    )
+    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(containing_s=54))
+    assert "containing_s" in refused(policy_dir, "policy.json")
+    edit(policy_dir, "policy.json", lambda d: d["deadlines"].update(containing_s=55))
+    assert load_policy(policy_dir).deadlines["containing_s"] == timedelta(seconds=55)
+
+
+def test_the_schema_says_the_same_floor(policy_dir: Path) -> None:
+    from bladerunner.policy.loader import MIN_CONTAINING_S
+
+    schema = json.loads((policy_dir / "schema" / "policy.schema.json").read_text(encoding="utf-8"))
+    floor = schema["properties"]["deadlines"]["properties"]["containing_s"]["minimum"]
+    assert floor == MIN_CONTAINING_S
+
+
+@pytest.mark.parametrize(
+    "rungs",
+    [
+        {"1": ["suspend", "isolate_network"], "2": []},
+        {"2": ["suspend", "isolate_network"], "1": []},
+        {"2": [], "3": ["revoke_access", "scale_to_zero", "isolate_network"]},
+    ],
+    ids=["isolate_network-under-1", "suspend-under-2", "isolate_network-under-3"],
+)
+def test_suspend_and_isolate_network_keep_their_rungs(
+    policy_dir: Path, rungs: dict[str, list[str]]
+) -> None:
+    """ADR-016 item 5: ``suspend`` isolates first and counts for rung 2 when it does not suspend;
+    that holds only with ``suspend`` alone at rung 1 and ``isolate_network`` alone at rung 2. The
+    rules already there keep it so (a rung is never empty, an action never moves down)."""
+    edit(policy_dir, "policy.json", lambda d: d["rung_actions"].update(rungs))
+    refused(policy_dir, "policy.json")

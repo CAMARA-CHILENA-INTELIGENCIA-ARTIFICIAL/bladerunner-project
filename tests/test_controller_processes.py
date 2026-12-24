@@ -15,13 +15,14 @@ import json
 import os
 import socket
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 import tomllib
 
+from bladerunner import log_lines
 from bladerunner.approval import sshsig
 from bladerunner.controller import processes
 from bladerunner.controller.actuator_process import build_actuator
@@ -41,6 +42,7 @@ from bladerunner.engine import engine_process
 from bladerunner.engine.engine_process import build_engine
 from bladerunner.engine.engine_process import main as engine_main
 from bladerunner.hunt.proposals import TargetRef
+from bladerunner.log_lines import LINES
 from bladerunner.policy.capability import (
     KIND_ACT,
     KIND_GRANT,
@@ -49,8 +51,9 @@ from bladerunner.policy.capability import (
     new_order,
     sign_order,
 )
-from bladerunner.policy.engine import CancelSender, NoContainmentChecker
-from tests.k8s_fakes import SpyClient
+from bladerunner.policy.checker import GranterChecker
+from bladerunner.policy.engine import CancelSender
+from tests.k8s_fakes import ContainSpy, SpyClient, act_parts
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICIES = ROOT / "policies"
@@ -59,6 +62,18 @@ K_ACT = OrderKey(b"a" * 32)
 K_GRANT = OrderKey(b"g" * 32)
 UID = "0b5e7f9a-1111-4222-8333-944455556666"
 POD = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid=UID)
+# What the actuator process needs for ``suspend``: the stopper by digest and the nodes' ptrace_scope.
+SUSPEND = {"stopper_image": "bladerunner-pod-stopper@sha256:" + "a" * 64, "ptrace_scope": 1}
+
+
+@pytest.fixture(autouse=True)
+def the_log_is_given_back(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A process keeps its log until it ends (``log_lines.install``); this one goes on."""
+    undo: list[Callable[[], None]] = []
+    monkeypatch.setattr(processes, "install", lambda: undo.append(log_lines.install()))
+    yield
+    for one in reversed(undo):
+        one()
 
 
 @pytest.fixture(autouse=True)
@@ -222,10 +237,15 @@ def test_the_actuator_process_serves_orders_signed_with_k_act(tmp_path: Path) ->
         _write(
             tmp_path,
             "actuator.json",
-            {"k_act_file": "/keys/k_act", "listen_host": "127.0.0.1", "listen_port": port},
+            {
+                "k_act_file": "/keys/k_act",
+                "listen_host": "127.0.0.1",
+                "listen_port": port,
+                **SUSPEND,
+            },
         )
     )
-    spy = SpyClient()
+    spy = ContainSpy(pod=(POD.namespace, POD.name, POD.uid))
     runtime = build_actuator(settings, env={}, load_key=_keys, client_factory=lambda env: spy)
     runtime.start()
     try:
@@ -233,14 +253,46 @@ def test_the_actuator_process_serves_orders_signed_with_k_act(tmp_path: Path) ->
             kind=KIND_ACT,
             session_id="hs-0123456789abcdef",
             decision_id="dc-1",
+            action="isolate_network",
+            target=POD,
+            now=__import__("time").time() + 1,  # never before the actuator started
+            **act_parts(POD),
+        )
+        assert _post(port, sign_order(K_ACT, order)) == {
+            "ok": True,
+            "detail": "isolation_applied",
+            "notes": [
+                "isolation_policy_applied",
+                "quarantine_label_applied",
+                "established_connections_may_persist",
+                "isolation_not_verified",
+            ],
+        }
+        legacy = new_order(
+            kind=KIND_ACT,
+            session_id="hs-0123456789abcdef",
+            decision_id="dc-2",
             action="quarantine_label_test",
             target=POD,
-            now=__import__("time").time(),
-        )
-        assert _post(port, sign_order(K_ACT, order)) == {"ok": True, "detail": "quarantined"}
+            now=__import__("time").time() + 1,
+            **act_parts(POD),
+        )  # the test label is no action of the deployed actuator
+        assert _post(port, sign_order(K_ACT, legacy)) == {"ok": False, "detail": "unknown_action"}
+        suspend = new_order(
+            kind=KIND_ACT,
+            session_id="hs-0123456789abcdef",
+            decision_id="dc-3",
+            action="suspend",
+            target=POD,
+            now=__import__("time").time() + 1,
+            ttl_s=50,
+            **act_parts(POD),
+        )  # rung 1 is served too: here the label never shows on the read back
+        answer = _post(port, sign_order(K_ACT, suspend))
+        assert (answer["ok"], answer["detail"]) == (False, "partial_isolation_not_in_place")
     finally:
         runtime.stop()
-    assert [call[0] for call in spy.calls] == ["PATCH"]
+    assert [call[0] for call in spy.calls] == ["POST", "PATCH", "POST", "PATCH"]
 
 
 def test_the_granter_process_serves_orders_signed_with_k_grant(tmp_path: Path) -> None:
@@ -269,10 +321,40 @@ def test_the_granter_process_serves_orders_signed_with_k_grant(tmp_path: Path) -
             decision_id=None,
             action="revoke",
             target=POD,
-            now=__import__("time").time(),
+            now=__import__("time").time() + 1,  # never before the granter started
         )
         assert _post(port, sign_order(K_GRANT, order)) == {"ok": True, "detail": "revoked"}
         assert _post(port, sign_order(K_ACT, order)) == {"ok": False, "detail": "bad_mac"}
+    finally:
+        runtime.stop()
+
+
+@pytest.mark.parametrize(
+    ("env", "answer"),
+    [({}, "cchia_off"), ({"BLADERUNNER_CCHIA": "on"}, "no_cchia_binding")],
+)
+def test_the_granter_process_issues_cchias_token_only_when_told_that_cchia_is_on(
+    tmp_path: Path, env: dict[str, str], answer: str
+) -> None:
+    port = _free_port()
+    fields = {"k_grant_file": "/keys/k_grant", "namespaces": ["agents"]}
+    fields = {**fields, "listen_host": "127.0.0.1", "listen_port": port}
+    settings = GranterSettings.load(_write(tmp_path, "granter.json", fields))
+    spy = SpyClient(
+        {"/apis/rbac.authorization.k8s.io/v1/namespaces/agents/rolebindings": {"items": []}}
+    )
+    runtime = build_granter(settings, env=env, load_key=_keys, client_factory=lambda env: spy)
+    runtime.start()
+    try:
+        order = new_order(
+            kind=KIND_GRANT,
+            session_id="hs-0123456789abcdef",
+            decision_id=None,
+            action="cchia_token",
+            target=POD,
+            now=__import__("time").time() + 1,
+        )
+        assert _post(port, sign_order(K_GRANT, order))["detail"] == answer
     finally:
         runtime.stop()
 
@@ -395,7 +477,14 @@ def test_the_engine_and_controller_serve_their_unix_sockets(tmp_path: Path) -> N
             assert call(conn, "status") == {
                 "process": "controller",
                 "cluster": "kind-bladerunner",
-                "engine": {"sessions": [], "pending_revokes": []},
+                "engine": {
+                    "sessions": [],
+                    "pending_revokes": [],
+                    "orphans": [],
+                    "orphans_total": 0,
+                    "cchia": "off",
+                    "log_lines_dropped": LINES.dropped,
+                },
             }
         assert (os.stat(tmp_path / "control.sock").st_mode & 0o777) == 0o600
         assert (os.stat(tmp_path / "engine.sock").st_mode & 0o777) == 0o660
@@ -489,12 +578,17 @@ def test_a_main_that_starts_runs_until_its_signal(
     from bladerunner.controller import actuator_process
 
     monkeypatch.setattr(actuator_process, "load_order_key", _keys)
-    monkeypatch.setattr(actuator_process, "in_cluster_client", lambda env: SpyClient())
+    monkeypatch.setattr(actuator_process, "in_cluster_client", lambda env, **_: SpyClient())
     monkeypatch.setattr(processes, "_wait_for_signal", lambda: None)
     config = _write(
         tmp_path,
         "actuator.json",
-        {"k_act_file": "/keys/k_act", "listen_host": "127.0.0.1", "listen_port": _free_port()},
+        {
+            "k_act_file": "/keys/k_act",
+            "listen_host": "127.0.0.1",
+            "listen_port": _free_port(),
+            **SUSPEND,
+        },
     )
     assert actuator_main(["--config", str(config)]) == 0
 
@@ -515,10 +609,15 @@ def test_the_engine_builds_each_session_engine_from_the_policy_and_its_sender(
     policy_engine = engine.sessions.engine(session.info.session_id)
     assert policy_engine is not None
     assert policy_engine._cancel_sender is engine.cancel_sender
-    assert type(policy_engine._checker) is NoContainmentChecker
+    checker = policy_engine._checker
+    assert type(checker) is GranterChecker and checker._reader is engine.grant_sender
     assert engine.handlers["status"]({}) == {
         "sessions": [{"session_id": session.info.session_id, "state": session.state.value}],
         "pending_revokes": [],
+        "orphans": [],
+        "orphans_total": 0,
+        "cchia": "off",
+        "log_lines_dropped": LINES.dropped,
     }
 
 
@@ -571,3 +670,39 @@ def test_the_controller_talks_only_to_an_engine_socket_served_by_engine_uid(
     finally:
         for far in far_ends:
             far.close()
+
+
+def test_only_the_actuators_client_has_the_short_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.k8s.client import DEFAULT_TIMEOUT_S, ApiConfig
+    from bladerunner.policy.capability import ACTUATOR_CLIENT_TIMEOUT_S
+
+    made: list[float] = []
+
+    def client(config: ApiConfig) -> SpyClient:
+        made.append(config.timeout_s)
+        return SpyClient()
+
+    monkeypatch.setattr(processes, "KubeClient", client)
+    env = {"KUBERNETES_SERVICE_HOST": "10.0.0.1", "KUBERNETES_SERVICE_PORT": "443"}
+    listen = {"listen_host": "127.0.0.1", "listen_port": _free_port()}
+    actuator = {"k_act_file": "/keys/k_act", **listen, **SUSPEND}
+    granter = {"k_grant_file": "/keys/k_grant", "namespaces": ["agents"], **listen}
+    runtimes: list[Callable[[], Any]] = [
+        lambda: build_actuator(
+            ActuatorSettings.load(_write(tmp_path, "actuator.json", actuator)),
+            env=env,
+            load_key=_keys,
+        ),
+        lambda: build_granter(
+            GranterSettings.load(_write(tmp_path, "granter.json", granter)),
+            env=env,
+            load_key=_keys,
+        ),
+    ]
+    for build in runtimes:
+        runtime = build()
+        runtime.start()  # a server that never started cannot be stopped
+        runtime.stop()
+    assert made == [ACTUATOR_CLIENT_TIMEOUT_S, DEFAULT_TIMEOUT_S]

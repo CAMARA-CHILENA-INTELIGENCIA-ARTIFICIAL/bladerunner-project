@@ -13,6 +13,7 @@ psutil>=5.9
 python-dotenv>=1.0
 typer>=0.12
 rich>=13.7
+cryptography>=51.0
 
 # Gate tools (pre-commit is a developer convenience and is not part of the gate)
 pytest>=8.0

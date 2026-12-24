@@ -125,6 +125,21 @@ def contained(cluster: Cluster) -> Iterator[Contained]:
         cluster.kubectl("delete", "deployment", name, "-n", AGENTS, "--ignore-not-found")
 
 
+def _grant_again(cluster: Cluster, contained: Contained) -> None:
+    """The contain Role made again from the granter's reads of now."""
+    uid = cluster.get("pod", contained.pod, "-n", AGENTS)["metadata"]["uid"]
+    granter = cluster.client("bladerunner-granter", SYSTEM)
+    scope = resolve_scope(granter, AGENTS, contained.pod, uid)
+    name = f"br-{contained.session_id}-contain"
+    cluster.kubectl("delete", "role", name, "-n", AGENTS)
+    expires = int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp())
+    role = contain_role(
+        session_id=contained.session_id, namespace=AGENTS, scope=scope, expires_at=expires
+    )
+    done = cluster.create(role, as_user=GRANTER)
+    assert done.returncode == 0, done.stderr
+
+
 def _as_actuator(cluster: Cluster, *args: str) -> tuple[bool, str]:
     """A server dry-run of ``args`` as the actuator: (admitted, stderr)."""
     done = cluster.kubectl(
@@ -176,8 +191,14 @@ def test_the_actuator_pins_the_hpa_by_its_behaviour_only(
     pin = {"spec": {"behavior": {"scaleUp": disabled, "scaleDown": disabled}}}
     admitted, error = _patch_hpa(cluster, contained, pin)
     assert admitted, error
+    # One direction only: bladerunner-hpa-pin refuses it too, and the API names the first of the two,
+    # whose order changes each time it rebuilds its list of policies.
+    admitted, error = _patch_hpa(
+        cluster, contained, {"spec": {"behavior": {"scaleDown": disabled}}}
+    )
+    assert not admitted
+    assert POLICY in error or "bladerunner-hpa-pin" in error, error
     for behavior in (
-        {"scaleDown": disabled},  # one direction only
         {"scaleUp": {**disabled, "tolerance": "0"}, "scaleDown": disabled},
         {"scaleUp": disabled, "scaleDown": {**disabled, "stabilizationWindowSeconds": 0}},
         {"scaleUp": {**disabled, "policies": [{"type": "Pods", "value": 100, "periodSeconds": 1}]},
@@ -198,13 +219,17 @@ def test_the_actuator_still_sets_the_quarantine_label(
 def test_the_pin_keeps_the_behaviour_an_hpa_already_had(
     cluster: Cluster, contained: Contained
 ) -> None:
-    """On an HPA whose owner set a behaviour, the pin changes only the two selectPolicy fields."""
+    """On an HPA whose owner set a behaviour, the pin changes only the two selectPolicy fields. One
+    set after the grant is not what the granter read (ADR-016 item 9): the Role is made again."""
     owner = {"spec": {"behavior": {"scaleDown": {"stabilizationWindowSeconds": 60}}}}
     cluster.kubectl(
         "patch", "hpa", contained.hpa, "-n", AGENTS, "--type=merge", "-p", json.dumps(owner)
     )
     disabled = {"selectPolicy": "Disabled"}
     pin = {"spec": {"behavior": {"scaleUp": disabled, "scaleDown": disabled}}}
+    admitted, error = _patch_hpa(cluster, contained, pin)
+    assert not admitted and "bladerunner-hpa-pin" in error, error
+    _grant_again(cluster, contained)
     admitted, error = _patch_hpa(cluster, contained, pin)
     assert admitted, error
     moved = {"scaleUp": disabled, "scaleDown": {**disabled, "stabilizationWindowSeconds": 0}}

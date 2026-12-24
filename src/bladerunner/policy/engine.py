@@ -10,7 +10,8 @@ give the same decision. It runs these steps, in this order:
 1. the proposal is valid;
 2. the session is in ``proposal`` and has not expired on either clock;
 3. the target is the session's scope object, and its namespace is huntable;
-4. every evidence reference, the proposal's and its corroborations', exists in the session;
+4. every evidence reference, the proposal's and its corroborations', exists in the session, and a
+   corroboration that cites a detector's verdict says what that verdict says (ADR-012);
 5. the action belongs to the rung in the policy, and the rung is not below the action's own
    (``ACTION_RUNGS``), even in a ``Policy`` built by hand;
 6. ``observe`` mode only proposes, at every rung;
@@ -21,7 +22,8 @@ give the same decision. It runs these steps, in this order:
 9. corroboration for rungs 3 and 4, a matching approval (one that also signs the proposal's
    verdicts, ``corroborations_sha256``) wherever a signature is required, and two distinct
    people for the rungs the policy names and always for rung 4;
-10. rungs 1 and 2 execute with a notice.
+10. rungs 1 and 2 execute with a notice, unless a signed release was accepted in the session:
+    from then on they need a signature in it too (``SIGNATURE_AFTER_RELEASE``), one for each containment.
 
 A failure in steps 1 to 5, or a signed skip with an empty or unstored justification, rejects the
 proposal. Anything else that falls short only proposes. ``execute`` needs every step to pass at
@@ -36,12 +38,36 @@ goes through the session's gated methods, which check its MAC'd decisions:
   ``policy_decision`` with outcome ``reject`` and raises ``ProposalRejected``;
 * ``decide`` checks each approval without spending it, runs ``evaluate`` on what the session
   recorded and records the decision (a ``reject`` also closes the proposal);
-* ``execute`` checks the decision again, settles its approvals and authorizes in one step under
-  the session's lock, then calls the one actuator of the action, outside the lock, with a one-use
+* ``execute`` checks the decision again, settles its approvals, writes ``pre_action_evidence``
+  (the pod sensor's last inventory, or ``no_evidence``: ADR-016 item 10) and authorizes in one step
+  under the session's lock, then calls the one actuator of the action, outside the lock, with a one-use
   capability (and, when the engine holds ``K_act``, the order signed for the actuator process,
   ADR-014), and records ``action_finished`` whatever the actuator did;
-* ``verify`` asks the ``ContainmentChecker`` whether the containment held and records it;
-* ``conclude`` closes with the containment in place, ``continue_hunt`` keeps hunting.
+* before an action that isolates (``ISOLATING_ACTIONS``), ``execute`` settles the form of the
+  isolation (ADR-016 items 2 to 4): the one fixed by an earlier action of the session that may have
+  created the policy; else the one the granter answered at the promotion, asked again right before
+  the action if it is wide (``check_isolation``: it may turn wide into narrow, never the reverse;
+  without an answer it is narrow). Each check narrows the form granted, never one checked before:
+  an action that created nothing fixes nothing, so the next one asks again and may get wide,
+  which is still the granted form. An engine with no grant sender declares the narrow form
+  (``no_granter``). If another action of the session fixed another form while this one asked,
+  this one is refused (``isolation_changed``) with nothing spent. The order carries it;
+  ``isolation_form`` is written after
+  ``authorize`` and before the actuator, with ``replacement_not_covered`` for the narrow form,
+  which ``action_finished`` repeats in its ``notes``. A regrant of contain never runs at the same
+  time as an action of the session: ``execute`` takes the session's turn first, and is refused
+  (``regrant_in_progress``) with nothing authorized if a regrant does not end within
+  ``TURN_WAIT_S``;
+* ``verify`` asks the ``ContainmentChecker`` whether the containment held, with two answers
+  (``policy.checker``: the isolation and, for ``suspend``, the suspension), and records it; the
+  isolation alone is rung 2 at most, and an isolation nobody could read is
+  ``containment_unverified``;
+* ``recheck``, again and again while the session lives, writes what was lost since
+  (``containment_lost``, once per cause) and what can no longer, or can again, be said
+  (``containment_rechecked``): ``policy.watch``;
+* ``conclude`` closes with the containment in place, ``continue_hunt`` keeps hunting;
+* ``release`` undoes what is in place, only with a person's signed ``release_containment``
+  (``policy.release_turn``).
 
 Nothing calls an actuator's ``revert``: a containment stays in place until a person undoes it.
 """
@@ -57,10 +83,10 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, NoReturn, Protocol
+from typing import Any, NoReturn, cast
 
 from bladerunner.approval.payload import ApprovalPayload
 from bladerunner.approval.verifier import (
@@ -73,13 +99,14 @@ from bladerunner.approval.verifier import (
     VerifiedApproval,
 )
 from bladerunner.hunt.clock import Clock
-from bladerunner.hunt.corroborations import corroborations_sha256
+from bladerunner.hunt.corroborations import corroborates, corroborations_sha256, declared_by
 from bladerunner.hunt.gate import (
     CANCELED_AFTER_START,
     CancelToken,
     EngineBinding,
     EngineView,
     decision_bytes,
+    possibly_applied,
 )
 from bladerunner.hunt.lifecycle import State
 from bladerunner.hunt.proposals import (
@@ -108,8 +135,36 @@ from bladerunner.policy.actuators import (
     GuardedActuator,
     _issue_capability,
 )
-from bladerunner.policy.capability import KIND_ACT, OrderKey, OrderTarget, new_order, sign_order
-from bladerunner.policy.grants import GrantSender
+from bladerunner.policy.capability import (
+    CANCEL_ACTION,
+    KIND_ACT,
+    NARROW,
+    OrderIsolation,
+    OrderKey,
+    OrderObject,
+    OrderRelease,
+    OrderScope,
+    OrderTarget,
+    new_order,
+    order_ttl_s,
+    read_scope,
+    sign_order,
+)
+from bladerunner.policy.checker import (
+    APPLIED_NOTHING,
+    CHECKER_ERROR,
+    ESTABLISHED,
+    NOT_CHECKED,
+    Answer,
+    ContainmentCheck,
+    ContainmentChecker,
+    ContainmentQuestion,
+)
+from bladerunner.policy.checker import HELD as ANSWER_HELD
+from bladerunner.policy.checker import NOT_HELD as ANSWER_NOT_HELD
+from bladerunner.policy.checker import UNVERIFIED as ANSWER_UNVERIFIED
+from bladerunner.policy.grants import GRANTED, REFUSED, UNKNOWN, GrantSender
+from bladerunner.policy.isolation import NO_GRANTER, WIDE, IsolationChoice, settle
 from bladerunner.policy.loader import (
     MAX_DECLARED_CORROBORATIONS,
     MIN_CORROBORATIONS_FLOOR,
@@ -126,7 +181,27 @@ from bladerunner.policy.models import (
     Proposal,
     Rung,
 )
-from bladerunner.policy.remote import parse_url, post_envelope
+from bladerunner.policy.notices import _Notices
+from bladerunner.policy.release_turn import Releaser, _ReleaseTurn
+from bladerunner.policy.remote import (
+    CANCEL_TIMEOUT_S,
+    FLUX_HELD,
+    REMOTE_UNANSWERED,
+    parse_url,
+    post_envelope,
+)
+from bladerunner.policy.suspension import (
+    SCALE_NOT_PINNED,
+    STOPPED,
+    UNVERIFIED,
+    VERIFIED,
+    classify,
+    next_step,
+    reached_rung_1,
+    signal_may_have_been_sent,
+    suspension_code,
+)
+from bladerunner.policy.watch import RELEASED, SUSPENSION, Cited, Loss, Watch
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +212,7 @@ SESSION_EXPIRED = "session_expired"
 TARGET_OUT_OF_SCOPE = "target_out_of_scope"
 NAMESPACE_NOT_HUNTABLE = "namespace_not_huntable"
 EVIDENCE_MISSING = "evidence_missing"
+DETECTOR_VERDICT_MISMATCH = "detector_verdict_mismatch"
 TARGET_NOT_FOUND = "target_not_found"
 TARGET_UID_MISMATCH = "target_uid_mismatch"
 # The resolver failed (not a 404, which is ``target_not_found``): nothing is opened or authorized.
@@ -152,6 +228,10 @@ SIGNATURE_MISSING = "signature_missing"
 SECOND_SIGNER_MISSING = "second_signer_missing"
 # The notice that comes with an unsigned execution at rungs 1 and 2.
 EXECUTE_NOTICE = "execute_notice"
+# A person released a containment of this session: rungs 1 and 2 need a signature in it from then on
+# (ADR-016, amendment of 2026-12-20).
+SIGNATURE_AFTER_RELEASE = "signature_required_after_release"
+SIGNATURE_AFTER_FAILURE = "signature_required_after_failure"
 
 REJECT_REASONS = frozenset(
     {
@@ -161,6 +241,7 @@ REJECT_REASONS = frozenset(
         TARGET_OUT_OF_SCOPE,
         NAMESPACE_NOT_HUNTABLE,
         EVIDENCE_MISSING,
+        DETECTOR_VERDICT_MISMATCH,
         TARGET_NOT_FOUND,
         TARGET_UID_MISMATCH,
         TARGET_UNRESOLVED,
@@ -254,6 +335,9 @@ class SessionView:
     transitions: int
     evidence_ids: frozenset[str]
     justifications: frozenset[str]
+    detector_verdicts: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+    automatic_stopped: bool = False  # a signed release was accepted in the session
+    automatic_over: bool = False  # the engine is done trying the proposal by itself
 
     def __post_init__(self) -> None:
         checks: tuple[tuple[bool, str], ...] = (
@@ -275,6 +359,9 @@ class SessionView:
                 and all(_matches(_SHA256, item) for item in self.justifications),
                 "justifications",
             ),
+            (_verdict_events(self.detector_verdicts), "detector_verdicts"),
+            (type(self.automatic_stopped) is bool, "automatic_stopped"),
+            (type(self.automatic_over) is bool, "automatic_over"),
         )
         for ok, name in checks:
             _require(ok, f"session view: {name} is malformed")
@@ -282,6 +369,16 @@ class SessionView:
 
 def _matches(pattern: str, value: object) -> bool:
     return type(value) is str and re.fullmatch(pattern, value) is not None
+
+
+def _verdict_events(value: object) -> bool:
+    return isinstance(value, Mapping) and all(
+        type(ref) is str
+        and type(said) is tuple
+        and len(said) == 2
+        and all(type(text) is str for text in said)
+        for ref, said in value.items()
+    )
 
 
 def _strings(value: object) -> bool:
@@ -332,10 +429,20 @@ def _hard_failure(
         refs.update(verdict.evidence_refs)
     if not refs <= session.evidence_ids:
         return EVIDENCE_MISSING
+    if _contradicts(proposal, session.detector_verdicts):
+        return DETECTOR_VERDICT_MISMATCH
     rung, action = Rung(proposal.rung), ActionName(proposal.action)
     if action not in policy.rung_actions.get(rung, ()) or rung < ACTION_RUNGS[action]:
         return ACTION_NOT_IN_RUNG
     return None
+
+
+def _contradicts(proposal: Proposal, written: Mapping[str, tuple[str, str]]) -> bool:
+    """Whether a corroboration cites the event of a detector that says something else."""
+    return any(
+        declared_by(verdict.detector, verdict.verdict, verdict.evidence_refs, written) is None
+        for verdict in proposal.corroborations
+    )
 
 
 # What ``evaluate`` reads of an approval: its payload and who signed it. ``decide`` passes
@@ -446,13 +553,22 @@ def evaluate(
     next_rung = ladder.next_rung
     # The module's floors hold even for a Policy built by hand, which load_policy did not check.
     signed_rungs = policy.signature_required_rungs | MUST_BE_SIGNED
-    requires_signature = int(requested) in signed_rungs or not ladder.reachable(requested)
+    # After a signed release the engine does not undo by itself what a person signed: another
+    # signature does. And a proposal it already ran, or could not run, is tried again by nobody
+    # but a person: one that it would not try and nobody could sign would have no way out.
+    by_policy = requested <= Rung.ISOLATE
+    stopped = session.automatic_stopped and by_policy
+    over = session.automatic_over and by_policy
+    requires_signature = (
+        stopped or over or int(requested) in signed_rungs or not ladder.reachable(requested)
+    )
     reasons: list[str] = []
     # Step 6.
     if session.mode is Mode.OBSERVE:
         reasons.append(OBSERVE_MODE)
-    # Step 7: distinct detectors, every reference already checked in step 4.
-    detectors = len({verdict.detector for verdict in valid.corroborations})
+    # Step 7: distinct detectors, every reference already checked in step 4. What a detector did
+    # not detect supports nothing, whoever says it.
+    detectors = len({v.detector for v in valid.corroborations if corroborates(v.verdict)})
     eligible = int(requested)
     while eligible > Rung.OBSERVE and _threshold(policy, Rung(eligible)) > detectors:
         eligible -= 1
@@ -467,9 +583,13 @@ def evaluate(
         eligible = next_rung
         reasons.append(SKIP_NOT_SIGNED)
     # Step 9.
-    if requested >= Rung.REVOKE and not valid.corroborations:
+    if requested >= Rung.REVOKE and not detectors:
         reasons.append(CORROBORATION_MISSING)
     if requires_signature and not matching:
+        if stopped:
+            reasons.append(SIGNATURE_AFTER_RELEASE)
+        elif over:
+            reasons.append(SIGNATURE_AFTER_FAILURE)
         reasons.append(SIGNATURE_MISSING)
     if int(requested) in policy.two_person_rungs | MUST_BE_TWO_PERSON:
         principals = {principal for a in matching for principal in a.principals}
@@ -495,10 +615,28 @@ ACTUATOR_TAMPERED = "actuator_tampered"
 SESSION_CLOSED = "session_closed"
 # ``execute`` could not sign the order for the actuator process: nothing was authorized.
 ORDER_UNSIGNABLE = "order_unsignable"
-# The granter did not grant the session's contain binding in time: the actuator is not called.
+# The session holds no contain binding (refused, never asked, or expired): the actuator is not
+# called.
 CONTAIN_NOT_GRANTED = "contain_not_granted"
+# A contain order left and no usable answer came in time, so the binding may exist until the expiry
+# it asked for: the actuator is not called either, and the evidence does not say "not granted".
+CONTAIN_GRANT_UNKNOWN = "contain_grant_unknown"
+CONTAIN_SCOPE_MISSING = "contain_scope_missing"
 # How long the promotion waits for the granter's answer to ``grant_contain``.
 GRANT_WAIT_S = 5.0
+# The actions that create the isolation policy (ADR-016 item 5: ``suspend`` isolates first).
+ISOLATING_ACTIONS = frozenset({ActionName.SUSPEND, ActionName.ISOLATE_NETWORK})
+# How long ``execute`` waits for the granter's answer to ``check_isolation``, and for a contain
+# regrant of the session to end before it takes the session's turn.
+CHECK_WAIT_S = 5.0
+TURN_WAIT_S = 5.0
+# A contain regrant of the session did not end in time: nothing was authorized.
+REGRANT_IN_PROGRESS = "regrant_in_progress"
+# The form of the isolation could not be written: the actuator is not called.
+ISOLATION_NOT_RECORDED = "isolation_not_recorded"
+# Another action of the session fixed another form while this one asked the granter.
+ISOLATION_CHANGED = "isolation_changed"
+REPLACEMENT_NOT_COVERED = "replacement_not_covered"
 # Approvals that one ``decide`` or ``execute`` takes: as many as one request may carry signatures,
 # which covers the two people of a two-person rung.
 MAX_APPROVALS = MAX_SIGNATURES
@@ -525,24 +663,26 @@ class EngineError(RuntimeError):
     """The engine is not bound, or is bound already."""
 
 
-class ContainmentChecker(Protocol):
-    """Says whether the containment of ``order`` holds. Its answer is the only one that counts."""
-
-    def check(self, order: ActionOrder) -> bool: ...
-
-
 class NoContainmentChecker:
-    """There is no containment checker (until TASK-016 brings it). ``verify`` never calls it: it
+    """There is no containment checker. ``verify`` never calls it: it
     records the containment as unverified, never as held or failed (c4a3 review M2, rule 5)."""
 
-    def check(self, order: ActionOrder) -> bool:
+    def check(self, question: ContainmentQuestion) -> ContainmentCheck:
         raise NotImplementedError("there is no containment checker")
 
 
 @dataclass(frozen=True)
 class VerificationResult:
     """What ``verify`` found and recorded (``containment_verified``, or
-    ``containment_unverified`` when there is no checker: ``checked`` is then False)."""
+    ``containment_unverified`` when nobody could say whether it holds: ``checked`` is then
+    False). ``code`` is the isolation's (``policy.checker``).
+
+    ``rung`` is the rung reached, or the one that failed: for ``suspend``, rung 1 only when its
+    suspension held, rung 2 when only its isolation did (ADR-016 item 5). ``suspension`` is what
+    the suspension counted for (``policy.suspension``; None for any other action), and
+    ``next_step`` what D10 proposes next: the idempotent rung 2 after a rung 1 that held, with no
+    new signature. The engine does not propose it itself: its caller does (``continue_hunt``,
+    then a proposal of that rung)."""
 
     decision_id: str
     rung: Rung
@@ -551,6 +691,9 @@ class VerificationResult:
     held: bool
     state: State
     checked: bool = True
+    suspension: str | None = None
+    next_step: tuple[Rung, ActionName] | None = None
+    code: str | None = None
 
 
 # What identifies an approval between ``decide`` and ``execute``.
@@ -569,8 +712,11 @@ class _Entry:
     approvals: frozenset[_Identity]
     used: bool = False
     order: ActionOrder | None = None  # what the checker is shown, once the action finished
+    result: ActionResult | None = None  # what the actuator answered, once recorded
     verifying: bool = False  # a verify is in progress
     verified: bool = False  # set once ``containment_verified`` is recorded
+    isolation: OrderIsolation | None = None  # the form its order carried
+    check: ContainmentCheck | None = None  # what the checker last answered to a verify
 
 
 def _scope_failure(proposal: Proposal, view: EngineView, policy: Policy) -> str | None:
@@ -590,6 +736,8 @@ def _scope_failure(proposal: Proposal, view: EngineView, policy: Policy) -> str 
         refs.update(verdict.evidence_refs)
     if not refs <= view.evidence_ids:
         return EVIDENCE_MISSING
+    if _contradicts(proposal, view.detector_verdicts):
+        return DETECTOR_VERDICT_MISMATCH
     return None
 
 
@@ -613,7 +761,7 @@ def _check_verifier(verifier: ApprovalVerifier, policy: Policy) -> None:
 
 
 # The action of a cancel order, which every actuator process executes (``k8s.actuator``).
-CANCEL_ORDER = "cancel"
+CANCEL_ORDER = CANCEL_ACTION
 MAX_WATCHED = 4096
 MAX_CANCEL_OUTCOMES = 256
 SEND_FAILED = "send_failed"
@@ -624,6 +772,11 @@ class _Watch:
     session_id: str
     decision_id: str
     target: OrderTarget
+    until: int | None = None  # of an unanswered order: when it expires, on the sender's clock
+    stopped: Callable[[], bool] | None = None  # of the same: whether its session was stopped
+
+    def due(self, token: CancelToken) -> bool:
+        return token.canceled or (self.stopped is not None and self.stopped())
 
 
 class CancelSender:
@@ -635,6 +788,9 @@ class CancelSender:
     when the call returns; a thread of this sender (``start``) polls the watched tokens every
     ``poll_s`` and, for each one canceled, signs a fresh cancel order and posts it, at most
     ``timeout_s`` per post, once per decision. An action that finished uncanceled is forgotten.
+    One whose answer never came may still be running, so it stays watched until its order expires
+    (``keep``): if its session is stopped by then, or is about to act again
+    (``cancel_unanswered``), its cancel is sent, once.
     The outcome of each send, the actuator's detail (``canceled_late``, ``canceled_clean``) or
     ``send_failed``, is logged and kept, the last ``MAX_CANCEL_OUTCOMES`` (``outcomes``): the
     session is closed by then and records nothing more. At most ``MAX_WATCHED`` orders are
@@ -647,10 +803,11 @@ class CancelSender:
         key: OrderKey,
         url: str,
         *,
-        timeout_s: float = 2.0,
+        timeout_s: float = CANCEL_TIMEOUT_S,
         poll_s: float = 0.05,
         clock: Callable[[], float] = time.time,
         post: Callable[[str, bytes, float], tuple[bool, str]] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if type(key) is not OrderKey:
             raise TypeError("key must be an OrderKey")
@@ -666,6 +823,7 @@ class CancelSender:
         self._timeout_s = timeout_s
         self._poll_s = poll_s
         self._clock = clock
+        self._monotonic = monotonic
         self._post = post if post is not None else post_http
         self._lock = threading.Lock()
         self._watched: dict[CancelToken, _Watch] = {}
@@ -696,6 +854,45 @@ class CancelSender:
             if not token.canceled:
                 self._watched.pop(token, None)
 
+    def keep(self, token: CancelToken, *, until: int, stopped: Callable[[], bool]) -> None:
+        """For the engine, instead of ``unwatch``, for an order that was sent and not answered:
+        watch it until ``until``, its expiry, past which the actuator makes no further call.
+        Its action is over for the session, which cancels its token no more, so ``stopped`` says
+        whether the session was: it is asked by this sender's thread and must take no lock."""
+        with self._lock:
+            watch = self._watched.get(token)
+            if watch is not None:  # else its cancel was sent already, or it was never watched
+                watch.until, watch.stopped = until, stopped
+
+    def cancel_unanswered(self, session_id: str) -> None:
+        """For the engine, before ``session_id`` acts again: send the cancel of each of its orders
+        that was never answered and has not expired, so the earlier action makes no further call.
+
+        In the caller's thread, so that the cancel leaves before the new order. No cancel is started
+        after ``timeout_s``, and one already started may take twice that (its connection and its
+        answer), so three times ``timeout_s`` at most (``remote.CANCEL_UNANSWERED_MAX_S``, 6 s by
+        default, which the floor of ``containing_s`` counts): the new order is signed already and
+        its life is running. A cancel
+        that gets no answer is recorded and the new action goes on; the cancels that did not fit
+        are left to this sender's thread. Each is sent once."""
+        now = self._clock()
+        with self._lock:
+            mine = [
+                (token, watch)
+                for token, watch in self._watched.items()
+                if watch.session_id == session_id and watch.until is not None
+            ]
+            for token, _ in mine:
+                del self._watched[token]
+        mine = [(t, w) for t, w in mine if w.until is not None and now < w.until]
+        started = self._monotonic()
+        while mine and self._monotonic() - started < self._timeout_s:
+            self._send(mine.pop(0)[1])
+        with self._lock:
+            for token, watch in mine:
+                watch.stopped = lambda: True
+                self._watched[token] = watch
+
     def watched(self) -> int:
         with self._lock:
             return len(self._watched)
@@ -706,9 +903,16 @@ class CancelSender:
             return list(self._outcomes)
 
     def poll_once(self) -> None:
-        """Send the cancel of every watched order whose token is canceled."""
+        """Send the cancel of every watched order that was stopped, and forget the unanswered
+        ones whose order has expired."""
+        now = self._clock()
         with self._lock:
-            due = [token for token in self._watched if token.canceled]
+            expired = [
+                t for t, w in self._watched.items() if w.until is not None and now >= w.until
+            ]
+            for token in expired:
+                del self._watched[token]
+            due = [token for token, watch in self._watched.items() if watch.due(token)]
             sends = [self._watched.pop(token) for token in due]
         for watch in sends:
             self._send(watch)
@@ -752,7 +956,7 @@ class CancelSender:
             thread.join(self._timeout_s + 1)
 
 
-class PolicyEngine:
+class PolicyEngine(_ReleaseTurn, _Notices):
     """The deterministic policy engine of one hunt session: the only caller of an actuator.
 
     ``actuators`` holds one actuator per action, each on the rung of its action; they are given
@@ -777,6 +981,8 @@ class PolicyEngine:
         order_key: OrderKey | None = None,
         cancel_sender: CancelSender | None = None,
         grant_sender: GrantSender | None = None,
+        on_lost: Callable[[Loss], None] | None = None,
+        releaser: Releaser | None = None,
     ) -> None:
         if not isinstance(policy, Policy):
             raise TypeError("policy must be a loaded Policy")
@@ -798,6 +1004,8 @@ class PolicyEngine:
                 raise ValueError("a cancel sender needs the engine to sign its orders (order_key)")
         if grant_sender is not None and type(grant_sender) is not GrantSender:
             raise TypeError("grant_sender must be a GrantSender")
+        if releaser is not None and not callable(getattr(releaser, "release", None)):
+            raise TypeError("releaser must have a release(signed) method")
         by_action: dict[ActionName, Actuator] = {}
         for actuator in actuators:
             kind = type(actuator)  # not __class__, which an object may fake
@@ -821,11 +1029,19 @@ class PolicyEngine:
         self._order_key = order_key
         self._cancel_sender = cancel_sender
         self._grant_sender = grant_sender
+        self._releaser = releaser
         self._lock = threading.Lock()
         self._session: HuntSession | None = None
         self._binding: EngineBinding | None = None
         self._proposals: dict[str, Proposal] = {}
         self._entries: dict[str, _Entry] = {}
+        # The form of the isolation once an action may have created the policy: fixed from then.
+        self._fixed: IsolationChoice | None = None
+        self._on_lost = on_lost  # told of each loss once it is in the evidence
+        self._watch: Watch | None = None  # what held, watched while the session lives
+        self._watched: tuple[TargetRef, OrderIsolation]  # set with it: what to ask about
+        self._acting = 0  # actuator calls running
+        self._recheck_lock = threading.Lock()
 
     @property
     def policy(self) -> Policy:
@@ -857,7 +1073,8 @@ class PolicyEngine:
         """Open ``proposal`` in the session, the only way to ``propose``.
 
         It checks the proposal (step 1), its target against the scope and the allow-list
-        (step 3), and that everything it cites is stored (step 4). If any fails, the session
+        (step 3), and that everything it cites is stored and no detector's verdict it cites says
+        something else (step 4). If any fails, the session
         records a ``policy_decision`` with outcome ``reject`` and the reason, nothing is opened,
         and ``ProposalRejected`` is raised. Otherwise ``proposal_opened`` holds the whole
         proposal: its corroborations and its skip justification as well as the draft.
@@ -972,6 +1189,9 @@ class PolicyEngine:
                 transitions=view.transitions,
                 evidence_ids=view.evidence_ids,
                 justifications=view.justifications,
+                detector_verdicts=view.detector_verdicts,
+                automatic_stopped=view.automatic_stopped,
+                automatic_over=view.automatic_over,
             )
             decision = evaluate(
                 proposal, ladder, seen, self._policy, checked, view.now_wall, view.now_mono
@@ -1000,8 +1220,36 @@ class PolicyEngine:
             raise DecisionRefused("unknown_decision")
         return entry
 
+    def not_started(self, decision: Decision, reason: str) -> None:
+        """Write that an execution of ``decision`` by policy was not started, or was refused with
+        nothing authorized, and why (``automatic_not_started``): nobody else is told."""
+        session, binding = self._bound()
+        self._checked(decision)
+        session.engine_not_started(binding, decision, actor=ENGINE_ACTOR, reason=reason)
+
+    def not_settled(self, decision: Decision, stage: str, reason: str) -> None:
+        """Write that an action did not go its whole way and that nothing else in the evidence
+        says so (``action_not_settled``): a signed one that did not ``start``, with nothing
+        authorized, or one authorized whose ``execute``, ``verify`` or ``continue`` broke."""
+        session, binding = self._bound()
+        self._checked(decision)
+        session.engine_not_started(
+            binding, decision, actor=ENGINE_ACTOR, reason=reason, stage=stage
+        )
+
+    def automatic_over(self, proposal_id: str, reason: str) -> None:
+        """The policy does not try ``proposal_id`` any more, for ``reason``: from now on a decision
+        on it needs a signature (``SIGNATURE_AFTER_FAILURE``). One that it authorized needs no
+        call: the session marks it then."""
+        session, binding = self._bound()
+        session.engine_automatic_over(binding, proposal_id, actor=ENGINE_ACTOR, reason=reason)
+
     def execute(
-        self, decision: Decision, approvals: Sequence[ApprovalRequest] = ()
+        self,
+        decision: Decision,
+        approvals: Sequence[ApprovalRequest] = (),
+        *,
+        on_authorized: Callable[[], None] | None = None,
     ) -> ActionResult:
         """Carry out ``decision``: the only call to an actuator.
 
@@ -1012,8 +1260,8 @@ class PolicyEngine:
         checks the decision again, the TTL, the deadlines, that no transition happened since,
         and that the approval is still valid on both clocks (until ``expires_at`` and
         ``issued_mono`` + the policy's validity for a signed decision; 60 s from both issue
-        times for an unsigned one); it settles each approval (nonce spent, ``approval_accepted``)
-        and takes ``authorize``. Any failure raises ``DecisionRefused`` with nothing executed; an
+        times for an unsigned one); it settles each approval (nonce spent, ``approval_accepted``),
+        writes ``pre_action_evidence`` (``hunt.pre_action``) and takes ``authorize``. Any failure raises ``DecisionRefused`` with nothing executed; an
         evidence failure, which closes the session, is ``session_closed``.
 
         Then the actuator of the action gets an order with a one-use capability, outside the
@@ -1034,6 +1282,10 @@ class PolicyEngine:
         the action, so the actuator must apply its change with the UID as a precondition: the
         Kubernetes actuator of M1-C has to send it (``metadata.uid``) and let the cluster refuse a
         change to another object.
+
+        ``on_authorized`` is called once, when the action is authorized and before its actuator is
+        called, outside the session's lock. The actuator waits for it, so it must answer at once;
+        if it raises, that is logged and the action goes on.
         """
         session, binding = self._bound()
         entry = self._checked(decision)
@@ -1062,10 +1314,43 @@ class PolicyEngine:
             raise DecisionRefused(TARGET_NOT_FOUND)
         if current != entry.proposal.target.uid:
             raise DecisionRefused(TARGET_UID_MISMATCH)
-        signed = self._signed(binding, decision.decision_id, action, entry.proposal.target)
+        grants = self._grant_sender
+        if grants is not None and not grants.begin_action(binding.session_id, wait_s=TURN_WAIT_S):
+            raise DecisionRefused(REGRANT_IN_PROGRESS)  # nothing authorized, nothing spent
+        held: list[float] = []  # an unanswered action keeps the turn until its order expires
+        try:
+            return self._execute_in_turn(
+                session, binding, decision, entry, action, actuator, prepared, held, on_authorized
+            )
+        finally:
+            if grants is not None:
+                grants.end_action(binding.session_id, until=held[0] if held else None)
+
+    def _execute_in_turn(
+        self,
+        session: HuntSession,
+        binding: EngineBinding,
+        decision: Decision,
+        entry: _Entry,
+        action: ActionName,
+        actuator: Actuator,
+        prepared: tuple[PreparedApproval, ...],
+        held: list[float],
+        on_authorized: Callable[[], None] | None,
+    ) -> ActionResult:
+        """``execute`` from the signing of the order on, with the session's turn taken."""
+        isolation = self._isolation(binding.session_id, action)
+        choice = None if isolation is None else isolation[0]
+        entry.isolation = None if choice is None else choice.order()
+        made = self._order(
+            binding, decision.decision_id, action.value, entry.proposal.target, choice
+        )
+        signed, expires = made if made is not None else (None, 0)
         with self._lock:  # the look that counts, taken with the mark
             if entry.used:
                 raise DecisionRefused("decision_used")
+            if choice is not None and self._fixed is not None and self._fixed != choice:
+                raise DecisionRefused(ISOLATION_CHANGED)  # not spent: it may be run again
             entry.used = True
         token = CancelToken()  # the session cancels it if it stops the action
         try:
@@ -1081,6 +1366,11 @@ class PolicyEngine:
             raise DecisionRefused("not_authorized") from exc
         except EvidenceError as exc:  # the session closed: no actuator is called
             raise DecisionRefused(SESSION_CLOSED) from exc
+        if on_authorized is not None:
+            try:
+                on_authorized()
+            except Exception as exc:  # noqa: BLE001 - whoever is told never stops an action
+                logger.error("an authorized action was not told: %s", type(exc).__name__)
         target = entry.proposal.target
         shown = ActionOrder(decision.decision_id, target, None)  # what the checker will see
         try:
@@ -1090,22 +1380,65 @@ class PolicyEngine:
         if closed:
             entry.order = shown  # nothing ran; verify is refused by the closed session
             return ActionResult(decision.decision_id, action, False, SESSION_CLOSED)
-        if self._contain_granted(session, binding.session_id):
+        try:
+            refusal = self._contain_refusal(session, binding.session_id)
+        except Exception as exc:  # noqa: BLE001 - authorized: it must end in the evidence
+            logger.error("%s: no action: %s", decision.decision_id, type(exc).__name__)
+            refusal = ACTUATOR_ERROR
+        if refusal is None and self._order_key is not None and signed is None:
+            # Granted, but its scope was not known when the order was to be signed.
+            logger.error("%s: no action without the contain scope", decision.decision_id)
+            refusal = CONTAIN_SCOPE_MISSING
+        if refusal is None and isolation is not None:
+            refusal = self._declare(session, binding, decision, *isolation)
+        if refusal is None:
             capability = _issue_capability(decision.decision_id, action, target)
             order = ActionOrder(decision.decision_id, target, capability, token, signed)
             sender = self._cancel_sender
             if sender is not None and signed is not None:
+                sender.cancel_unanswered(binding.session_id)  # an earlier action may still run
                 sender.watch(token, binding.session_id, decision.decision_id, target)
+            unanswered = False
+            with self._lock:
+                self._acting += 1
+                self._after = None  # what a release left is this action's now
             try:
                 result = self._apply(actuator, order)
+                unanswered = result.detail == REMOTE_UNANSWERED
             finally:
+                with self._lock:
+                    self._acting -= 1
+                if unanswered and signed is not None:
+                    held.append(float(expires))
                 if sender is not None and signed is not None:
-                    sender.unwatch(token)
+                    if unanswered:  # the actuator may still be working
+                        sender.keep(token, until=expires, stopped=session.engine_stopped)
+                    else:
+                        sender.unwatch(token)
+            if choice is not None and _may_have_applied(result):
+                with self._lock:  # the policy may exist: its form is fixed from now on
+                    self._fixed = choice
         else:
-            result = ActionResult(decision.decision_id, action, False, CONTAIN_NOT_GRANTED)
+            result = ActionResult(decision.decision_id, action, False, refusal)
+        notes: tuple[str, ...] = ()
+        if refusal is None and choice is not None and choice.form != WIDE:
+            notes = (REPLACEMENT_NOT_COVERED,)
+        notes += tuple(note for note in result.notes if note not in notes)  # the actuator's
+        signal: bool | None = None
+        if action is ActionName.SUSPEND:  # for the release (ADR-016 item 9)
+            unknown = refusal is None and _may_have_applied(result)
+            signal = signal_may_have_been_sent(
+                result.ok, result.detail, result.notes, unknown=unknown
+            )
         try:
             session.engine_finish(
-                binding, decision, actor=ENGINE_ACTOR, ok=result.ok, detail=result.detail
+                binding,
+                decision,
+                actor=ENGINE_ACTOR,
+                ok=result.ok,
+                detail=result.detail,
+                notes=notes,
+                signal_sent=signal,
             )
         except (TransitionRejected, EvidenceError) as exc:
             logger.error(
@@ -1114,20 +1447,65 @@ class PolicyEngine:
                 type(exc).__name__,
             )
             return result
+        entry.result = result
         entry.order = shown  # only now can the containment be verified
         return result
 
-    def _contain_granted(self, session: HuntSession, session_id: str) -> bool:
-        """With a grant sender, whether the granter granted the contain binding when the session
-        was promoted (ADR-015 item 4: asked once, then, never here); without one, True: nothing
-        to grant in this deployment."""
+    def _isolation(self, session_id: str, action: ActionName) -> tuple[IsolationChoice, str] | None:
+        """The form of the isolation for an action that isolates, and where it came from
+        (``fixed``, ``granted``, ``checked``, or ``engine`` without a grant sender); None for any
+        other action. See the module."""
+        grants = self._grant_sender
+        if action not in ISOLATING_ACTIONS:
+            return None
+        if grants is None:  # nothing decided a form: narrow, and declared as any narrow one
+            return IsolationChoice.narrow(NO_GRANTER), "engine"
+        with self._lock:
+            fixed = self._fixed
+        if fixed is not None:
+            return fixed, "fixed"
+        granted = grants.contain_isolation(session_id)
+        if granted is None or granted.form != WIDE:
+            return settle(granted, None), "granted"  # narrow never turns wide: not asked again
+        checked = grants.check_isolation(session_id, wait_s=CHECK_WAIT_S)
+        return settle(granted, checked), "checked"
+
+    @staticmethod
+    def _declare(
+        session: HuntSession,
+        binding: EngineBinding,
+        decision: Decision,
+        choice: IsolationChoice,
+        source: str,
+    ) -> str | None:
+        """Write the form before the actuator is called (``isolation_form`` and, if narrow,
+        ``replacement_not_covered``); ``isolation_not_recorded`` if it could not be written."""
+        try:
+            session.engine_isolation(
+                binding, decision, actor=ENGINE_ACTOR, isolation=choice.answer(), source=source
+            )
+        except (TransitionRejected, EvidenceError) as exc:
+            logger.error(
+                "%s: the isolation form was not recorded: %s",
+                decision.decision_id,
+                type(exc).__name__,
+            )
+            return ISOLATION_NOT_RECORDED
+        return None
+
+    def _contain_refusal(self, session: HuntSession, session_id: str) -> str | None:
+        """Why no actuator may be called, or None. With a grant sender, what the granter answered
+        when the session was promoted (ADR-015 item 4: asked once, then, never here):
+        ``contain_grant_unknown`` if the binding may exist, ``contain_not_granted`` if it was not
+        granted. Without one, None: nothing to grant in this deployment."""
         grants = self._grant_sender
         if grants is None:
-            return True
-        granted = session.mode is Mode.ENFORCE and grants.contain_granted(session_id)
-        if not granted:
-            logger.error("%s: the contain binding was not granted", session_id)
-        return granted
+            return None
+        answer = grants.contain_answer(session_id) if session.mode is Mode.ENFORCE else REFUSED
+        if answer == GRANTED:
+            return None
+        logger.error("%s: no action without the contain binding: %s", session_id, answer)
+        return CONTAIN_GRANT_UNKNOWN if answer == UNKNOWN else CONTAIN_NOT_GRANTED
 
     def _match_approvals(
         self, decision: Decision, entry: _Entry, prepared: tuple[PreparedApproval, ...]
@@ -1175,22 +1553,48 @@ class PolicyEngine:
 
         return gate
 
-    def _signed(
-        self, binding: EngineBinding, decision_id: str, action: ActionName, target: TargetRef
-    ) -> bytes | None:
-        """The order signed with ``K_act`` for the actuator process, if the engine holds it.
+    def _order(
+        self,
+        binding: EngineBinding,
+        decision_id: str,
+        action: str,
+        target: TargetRef,
+        choice: IsolationChoice | None = None,
+        release: OrderRelease | None = None,
+    ) -> tuple[bytes, int] | None:
+        """The order signed with ``K_act`` for the actuator process, if the engine holds it, and
+        its expiry.
 
         Made before ``authorize``: an order that cannot be signed refuses the decision with
-        nothing authorized (``order_unsignable``). It expires ``DEFAULT_ORDER_TTL_S`` later.
+        nothing authorized (``order_unsignable``). It expires ``order_ttl_s(action)`` later
+        (``DEFAULT_ORDER_TTL_S``, or ``SUSPEND_ORDER_TTL_S`` for ``suspend`` and a release).
+
+        It carries the scope the granter answered to the session's contain grant (ADR-015 item
+        5), and no order is made while there is none: ``execute`` then calls no actuator. Without
+        a grant sender nobody resolved the owners and the scope is the target pod alone. The
+        isolation form is ``choice``, as ``_isolation`` settled it, or ``narrow`` without one: it
+        covers the pod and never its replacement (ADR-016 item 2).
         """
         if self._order_key is None:
             return None
+        grants = self._grant_sender
+        granted = None if grants is None else grants.contain_scope(binding.session_id)
+        if grants is not None and granted is None:
+            return None
         try:
+            if granted is None:
+                scope = OrderScope(pod=OrderObject(target.name, target.uid))
+            else:
+                # The policy's name is for the evidence, no part of the order.
+                parts = {k: v for k, v in granted.items() if k != "isolation_policy"}
+                flux = cast("dict[str, object]", parts.get("gitops", {}))
+                declared = [name for name in ("deployment", "hpa") if flux.get(name) == FLUX_HELD]
+                scope = read_scope({**parts, "gitops": declared})
             order = new_order(
                 kind=KIND_ACT,
                 session_id=binding.session_id,
                 decision_id=decision_id,
-                action=action.value,
+                action=action,
                 target=OrderTarget(
                     kind=target.kind,
                     namespace=target.namespace,
@@ -1198,10 +1602,14 @@ class PolicyEngine:
                     uid=target.uid,
                 ),
                 now=self._clock.now().timestamp(),
+                ttl_s=order_ttl_s(action),
+                scope=scope,
+                isolation=OrderIsolation(NARROW) if choice is None else choice.order(),
+                release=release,
             )
         except ValueError as exc:
             raise DecisionRefused(ORDER_UNSIGNABLE) from exc
-        return sign_order(self._order_key, order)
+        return sign_order(self._order_key, order), order.exp
 
     @staticmethod
     def _apply(actuator: Actuator, order: ActionOrder) -> ActionResult:
@@ -1240,14 +1648,20 @@ class PolicyEngine:
 
         Only once ``action_finished`` is recorded, and once: a verify while the actuator runs, or
         while another verify is in progress, is refused and spends nothing; a verify the session
-        refused can be asked again. The checker runs outside the session's lock; its bool decides,
-        and one that raises is a failure. ``containment_verified`` is written; a failure takes ``containment_failed`` back
-        to ``proposal``, a containment that held stays in ``verifying`` for ``conclude`` or
-        ``continue_hunt``.
+        refused can be asked again. The checker runs outside the session's lock, and may take its
+        time (``policy.checker``). Its isolation decides whether the containment held:
+        ``containment_verified`` is written, and one that does not hold takes ``containment_failed``
+        back to ``proposal``, while one that held stays in ``verifying`` for ``conclude`` or
+        ``continue_hunt`` and is watched from then on (``recheck``). Its suspension decides whether a
+        ``suspend`` that held is rung 1; with any other answer it is rung 2, with the code, and one
+        that says something ran is also written as ``containment_lost``.
 
-        With a ``NoContainmentChecker`` nothing is asked: ``containment_unverified`` is written,
-        the session stays in ``verifying`` (no rung is reached or failed, and it cannot be
-        concluded), and its verifying deadline closes it with ``unverified_action``.
+        An isolation nobody could say anything of, a checker that raised or answered something else
+        and a ``NoContainmentChecker``, which is not asked, are ``containment_unverified``: the
+        session stays in ``verifying`` (no rung is reached or failed, and it cannot be
+        concluded), and its verifying deadline closes it with ``unverified_action``. Until then it
+        may be verified again, unless there is no checker at all. An action that
+        applied nothing did not contain anything: it is not held, with no question.
         """
         session, binding = self._bound()
         entry = self._checked(decision)
@@ -1257,44 +1671,260 @@ class PolicyEngine:
                 raise DecisionRefused("not_verifiable")
             entry.verifying = True
         if type(self._checker) is NoContainmentChecker:
-            return self._unverified(session, binding, entry, decision)
+            return self._unverified(session, binding, entry, decision, None)
         try:
+            question = self._question(session, binding, entry, decision.decision_id)
+            check = entry.check = self._ask(question, entry)
+            if check.isolation.state == ANSWER_UNVERIFIED:
+                return self._unverified(session, binding, entry, decision, check)
+            held = check.isolation.state == ANSWER_HELD
+            proposal = entry.proposal
+            rung, suspension, reason = _reached(proposal, entry.result, held, check.suspension)
+            fields: dict[str, Any] = {"found": _found(check)}
+            if suspension is not None:
+                fields |= {"rung": int(rung), "suspension": suspension, "reason": reason}
             try:
-                held = self._checker.check(order) is True
-            except Exception as exc:  # noqa: BLE001 - a checker that fails says nothing held
-                logger.error("%s: the checker failed: %s", decision.decision_id, type(exc).__name__)
-                held = False
-            try:
-                state = session.engine_verified(binding, decision, actor=ENGINE_ACTOR, held=held)
+                state = session.engine_verified(
+                    binding, decision, actor=ENGINE_ACTOR, held=held, **fields
+                )
             except TransitionRejected as exc:
                 raise DecisionRefused("not_verifiable") from exc
             except EvidenceError as exc:  # the session closed before the result was recorded
                 raise DecisionRefused(SESSION_CLOSED) from exc
             entry.verified = True  # recorded: this decision is verified once
+            if held and question.isolation is not None:
+                self._start_watch(session, binding, entry, check, rung, decision.decision_id)
         finally:
             with self._lock:
                 entry.verifying = False
-        proposal = entry.proposal
+        after = next_step(int(rung), held)
         return VerificationResult(
             decision.decision_id,
-            Rung(proposal.rung),
+            rung,
             ActionName(proposal.action),
             proposal.target.uid,
             held,
             state,
+            suspension=suspension,
+            next_step=None if after is None else (Rung(after[0]), ActionName(after[1])),
+            code=check.isolation.code,
         )
 
+    def _question(
+        self, session: HuntSession, binding: EngineBinding, entry: _Entry, decision_id: str
+    ) -> ContainmentQuestion:
+        """What to ask of an action: its suspension too, only if its answer may be a rung 1."""
+        result = entry.result
+        suspended = (
+            ActionName(entry.proposal.action) is ActionName.SUSPEND
+            and result is not None
+            and reached_rung_1(result.ok, result.detail, result.notes)
+        )
+        return ContainmentQuestion(
+            session_id=binding.session_id,
+            decision_id=decision_id,
+            target=entry.proposal.target,
+            isolation=entry.isolation,
+            suspension=suspended,
+            beats=lambda: session.engine_beats(binding),
+            stopped=session.engine_stopped,
+        )
+
+    def _ask(self, question: ContainmentQuestion, entry: _Entry) -> ContainmentCheck:
+        result = entry.result
+        if result is None or not (_may_have_applied(result) or result.notes):
+            return ContainmentCheck(Answer(ANSWER_NOT_HELD, APPLIED_NOTHING))
+        try:
+            found = self._checker.check(question)
+        except Exception as exc:  # noqa: BLE001 - a checker that fails says nothing
+            logger.error("%s: the checker failed: %s", question.decision_id, type(exc).__name__)
+            return ContainmentCheck(Answer(ANSWER_UNVERIFIED, CHECKER_ERROR))
+        return _checked_answer(found)
+
+    # --- recheck ---
+
+    def _start_watch(
+        self,
+        session: HuntSession,
+        binding: EngineBinding,
+        entry: _Entry,
+        check: ContainmentCheck,
+        rung: Rung,
+        decision_id: str,
+    ) -> None:
+        """Watch from now on what ``verify`` found held; what its suspension lost meanwhile is
+        written at once."""
+        proposal, result = entry.proposal, entry.result
+        cited = Cited(
+            decision_id, int(rung), ActionName(proposal.action).value, proposal.target.uid
+        )
+        notes = () if result is None else result.notes
+        now = self._clock.monotonic()
+        watch = Watch(cited, check, notes, suspended=rung is Rung.SUSPEND, now=now)
+        with self._lock:
+            if self._watch is not None:
+                watch.follow(self._watch)
+            self._watch = watch
+            self._watched = (proposal.target, cast(OrderIsolation, entry.isolation))
+        suspension = check.suspension
+        if suspension is not None and suspension.state == ANSWER_NOT_HELD:
+            loss = Loss(SUSPENSION, suspension.code, cited)
+            try:
+                self._tell(session, binding, watch, loss, check)
+            except (TransitionRejected, EvidenceError) as exc:  # the session closed meanwhile
+                logger.error("%s: a loss was not written: %s", decision_id, type(exc).__name__)
+
+    @property
+    def watching(self) -> bool:
+        """Whether ``recheck`` has something to ask: a containment of the session held, or one was
+        released a moment ago."""
+        return self._watch is not None or self._after is not None
+
+    def recheck(self) -> None:
+        """Look again at what held, once, and write what changed (``policy.watch``). Nothing while
+        an action or a ``verify`` runs, once the session is closing, or while another ``recheck``
+        runs. The reading has no lock: an abort, the TTL and any other step go on meanwhile, and a
+        look that another action overtook is dropped. Never raises."""
+        if not self._recheck_lock.acquire(blocking=False):
+            return
+        try:
+            self._recheck()
+            self._follow_release()
+        except (TransitionRejected, EvidenceError) as exc:  # closed meanwhile, or on the record
+            logger.warning("a containment was not looked at again: %s", type(exc).__name__)
+        except Exception as exc:  # noqa: BLE001 - the watch must go on
+            logger.error("the containment could not be looked at: %s", type(exc).__name__)
+        finally:
+            self._recheck_lock.release()
+
+    def _undisturbed(self, watch: Watch) -> bool:
+        with self._lock:
+            verifying = any(entry.verifying for entry in self._entries.values())
+            return self._watch is watch and not self._acting and not verifying
+
+    def _recheck(self) -> None:
+        session, binding = self._bound()
+        watch = self._watch
+        look = getattr(self._checker, "look", None)
+        if watch is None or look is None or session.engine_stopped():
+            return
+        if not self._undisturbed(watch):
+            return
+        target, isolation = self._watched
+        question = ContainmentQuestion(
+            session_id=binding.session_id,
+            decision_id=watch.isolation.decision_id,
+            target=target,
+            isolation=isolation,
+            suspension=watch.suspension is not None,
+            beats=lambda: session.engine_beats(binding),
+            stopped=session.engine_stopped,
+        )
+        try:
+            check = _checked_answer(look(question, watch.baseline))
+        except Exception as exc:  # noqa: BLE001 - a checker that fails says nothing
+            logger.error("%s: the checker failed: %s", binding.session_id, type(exc).__name__)
+            check = ContainmentCheck(Answer(ANSWER_UNVERIFIED, CHECKER_ERROR))
+        if question.suspension and check.suspension is None:
+            check = replace(check, suspension=Answer(ANSWER_UNVERIFIED, NOT_CHECKED))
+        doubts = watch.doubts(check)
+        if session.engine_stopped() or not self._undisturbed(watch):
+            return
+        losses = watch.losses(check)
+        if watch.silent_anew:  # an earlier containment used all the room
+            watch.silent_anew = False
+            self._notify_silence(watch.isolation.decision_id, doubts)
+        for loss in losses:
+            self._tell(session, binding, watch, loss, check)
+        says: dict[str, object] | None = None
+        changed = watch.changed(check, losses)
+        silent = changed and watch.last_change
+        flux = watch.flux(check, self._clock.monotonic(), self._policy.gitops_reverify)
+        if changed or flux is not None:
+            suspension = check.suspension
+            says = {
+                "isolation": check.isolation.state if watch.isolated else RELEASED,
+                "suspension": None if suspension is None else suspension.state,
+                "suspension_reason": None if suspension is None else suspension.code,
+                "lost": watch.lost,
+                **_found(check),
+            }
+            if silent:
+                says["last_change"] = True
+            if flux is not None:
+                says["gitops"] = flux
+        if says is not None or doubts != watch.doubted:
+            session.engine_rechecked(
+                binding,
+                watch.isolation.decision_id,
+                actor=ENGINE_ACTOR,
+                doubts=doubts,
+                says=says,
+                suspension_of=None if watch.suspension is None else watch.suspension.decision_id,
+            )
+            watch.doubted = doubts
+            if changed:
+                codes, told = watch.doubt_codes(check), watch.doubts_told
+                came = {part: code for part, code in codes.items() if told.get(part) != code}
+                watch.doubts_told = codes
+                if came:
+                    self._notify_doubt(watch.isolation.decision_id, came, check)
+            if silent:
+                self._notify_silence(watch.isolation.decision_id, doubts)
+        if flux is not None:
+            watch.flux_said()
+        if losses or changed:
+            watch.said(check, counted=changed)
+
+    def _tell(
+        self,
+        session: HuntSession,
+        binding: EngineBinding,
+        watch: Watch,
+        loss: Loss,
+        check: ContainmentCheck,
+    ) -> None:
+        """Write ``loss``, and only then tell whoever is to be told. One that could not be written
+        is found again by the next look."""
+        session.engine_lost(
+            binding,
+            loss.cited.decision_id,
+            actor=ENGINE_ACTOR,
+            part=loss.part,
+            code=loss.code,
+            object=loss.object,
+            found=_found(check),
+        )
+        watch.wrote(loss)
+        self._notify_loss(loss, check)
+        if self._on_lost is None:
+            return
+        try:
+            self._on_lost(loss)
+        except Exception as exc:  # noqa: BLE001 - the loss is in the evidence already
+            logger.error("nobody was told of a lost containment: %s", type(exc).__name__)
+
     def _unverified(
-        self, session: HuntSession, binding: EngineBinding, entry: _Entry, decision: Decision
+        self,
+        session: HuntSession,
+        binding: EngineBinding,
+        entry: _Entry,
+        decision: Decision,
+        check: ContainmentCheck | None,
     ) -> VerificationResult:
+        said: dict[str, Any] = {}
+        if check is not None:
+            said = {"reason": check.isolation.code, "found": _found(check)}
+            if check.suspension is not None:
+                said["suspension"] = (check.suspension.state, check.suspension.code)
         try:
             try:
-                state = session.engine_unverified(binding, decision, actor=ENGINE_ACTOR)
+                state = session.engine_unverified(binding, decision, actor=ENGINE_ACTOR, **said)
             except TransitionRejected as exc:
                 raise DecisionRefused("not_verifiable") from exc
             except EvidenceError as exc:
                 raise DecisionRefused(SESSION_CLOSED) from exc
-            entry.verified = True  # recorded: never asked again
+            entry.verified = check is None  # with no checker there is nothing to ask again
         finally:
             with self._lock:
                 entry.verifying = False
@@ -1307,6 +1937,7 @@ class PolicyEngine:
             False,
             state,
             checked=False,
+            code=None if check is None else check.isolation.code,
         )
 
     def conclude(self, decision: Decision) -> State:
@@ -1347,3 +1978,74 @@ def _requests(approvals: Sequence[ApprovalRequest]) -> tuple[ApprovalRequest, ..
     if any(type(request) is not ApprovalRequest for request in requests):
         raise TypeError("approvals must be ApprovalRequest: the signed bytes, not a result")
     return requests
+
+
+def _checked_answer(found: object) -> ContainmentCheck:
+    """What a checker answered, if it is an answer: anything else says nothing."""
+    if (
+        type(found) is ContainmentCheck
+        and type(found.isolation) is Answer
+        and (found.suspension is None or type(found.suspension) is Answer)
+    ):
+        return found
+    return ContainmentCheck(Answer(ANSWER_UNVERIFIED, NOT_CHECKED))
+
+
+def _found(check: ContainmentCheck) -> dict[str, object]:
+    """What a check found, as the evidence holds it (``hunt.engine_gate.FOUND``)."""
+    held = check.isolation.state == ANSWER_HELD
+    found: dict[str, object] = {
+        "isolation_code": check.isolation.code,
+        "notes": [ESTABLISHED] if held else [],
+    }
+    reading = check.reading
+    if reading is not None:
+        found |= {
+            "others": reading.others,
+            "others_open": reading.others_open,
+            "other_pods": list(reading.other_pods),
+            "others_known": reading.others_known,
+            "earlier": reading.earlier,
+            "earlier_policies": list(reading.earlier_policies),
+            "earlier_open": reading.earlier_open,
+            "earlier_known": reading.earlier_known,
+        }
+    return found
+
+
+def _reached(
+    proposal: Proposal, result: ActionResult | None, held: bool, stopped: Answer | None
+) -> tuple[Rung, str | None, str | None]:
+    """The rung a verified action reached, what its suspension counted for and its code. Any
+    action but ``suspend`` reaches its own rung and has no suspension. ``suspend`` isolates
+    before it suspends (ADR-016 item 5, D10): it reaches rung 1 only when it held, its answer
+    was a stop (``suspended_and_isolated``) with its HPA pinned, and the checker's second answer
+    (``stopped``) is that the suspension holds too; when it held otherwise it reached
+    rung 2, the isolation, with the reason (``scale_not_pinned`` for a stop whose HPA was not
+    pinned); when it failed it is rung 1 that failed. An unverified, refused or unknown
+    suspension is never rung 1 (rule 5)."""
+    rung = Rung(proposal.rung)
+    if ActionName(proposal.action) is not ActionName.SUSPEND:
+        return rung, None, None
+    ok, detail, notes = (
+        (False, "", ()) if result is None else (result.ok, result.detail, result.notes)
+    )
+    code = suspension_code(notes)
+    kind = classify(code)
+    if kind == STOPPED:
+        still = stopped is not None and stopped.state == ANSWER_HELD
+        kind = VERIFIED if held and still and reached_rung_1(ok, detail, notes) else UNVERIFIED
+        if SCALE_NOT_PINNED in notes:  # a stop whose HPA could scale the workload: the reason
+            code = SCALE_NOT_PINNED
+        elif stopped is not None and not still:
+            code = stopped.code
+    if held and kind != VERIFIED:
+        rung = Rung(int(rung) + 1)
+    return rung, kind, code
+
+
+def _may_have_applied(result: ActionResult) -> bool:
+    """Whether the isolation policy may exist after ``result``: an ok, a call that may have
+    applied, or an actuator that raised or answered nonsense, which says nothing of its calls."""
+    detail = result.detail
+    return result.ok or possibly_applied(detail) or detail in (ACTUATOR_ERROR, ACTUATOR_BAD_RESULT)

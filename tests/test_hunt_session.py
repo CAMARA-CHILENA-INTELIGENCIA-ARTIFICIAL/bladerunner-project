@@ -41,6 +41,7 @@ from bladerunner.hunt.session import (
     TransitionRejected,
     Trigger,
 )
+from bladerunner.log_lines import LINES
 from tests.hunt_fakes import (
     TEST_POLICY,
     EngineDriver,
@@ -330,19 +331,34 @@ def gated_evidence(hunt: Hunt, state: State, event: Event) -> list[tuple[str, st
             "policy_version": TEST_POLICY.version, "policy_sha256": TEST_POLICY.sha256,
             "transitions": seen, "issued_wall": START.isoformat(), "issued_mono": "1000.0",
         }  # fmt: skip
+        held = {  # no inventory of the pod sensor: said, and the action goes on (D17)
+            "decision_id": "dc-1", "evidence": "no_evidence", "reason": "no_inventory",
+            "inventory": None, "age_s": None, "sensor": None, "pod_uid": None,
+            "origin": "controller",
+            "processes_total": None, "connections_total": None, "truncated": None,
+        }  # fmt: skip
         return [
             (
                 "session",
                 "policy_decision",
                 {"actor": "alice", "decision": decision, "approvals": []},
             ),
+            ("session", "pre_action_evidence", held),
             ("session", "transition", {**step, "decision_transitions": seen, "approval_seqs": []}),
         ]
     if event is Event.ACTION_FINISHED:
-        return [("session", "transition", {**step, "ok": True, "result": "done"})]
+        finished = {**step, "ok": True, "result": "done", "signal_sent": True}  # a suspend's
+        return [("session", "transition", finished)]
     held = event is not Event.CONTAINMENT_FAILED
     rung = {"decision_id": "dc-1", "rung": 1, "action": "suspend", "target_uid": target.uid}
-    verified = ("session", "containment_verified", {"actor": "alice", **rung, "held": held})
+    suspension = {  # what the action of rung 1 reached (ADR-016 item 5)
+        "isolation": "verified" if held else "not_held",
+        "suspension": "verified" if held else "unverified",
+        "suspension_reason": "suspend_stopped",
+        "next": {"rung": 2, "action": "isolate_network"} if held else None,
+    }
+    payload = {"actor": "alice", **rung, "held": held, **suspension}
+    verified = ("session", "containment_verified", payload)
     listed: list[tuple[str, str, Any]] = []
     if event is Event.CONTAINMENT_HELD:
         active = {"rungs": [{**rung, "status": "verified"}]}
@@ -351,7 +367,10 @@ def gated_evidence(hunt: Hunt, state: State, event: Event) -> list[tuple[str, st
 
 
 # The promotion is gated too, but goes through a signed promotion, not the engine: its own tests.
-@pytest.mark.parametrize("event", sorted(GATED_EVENTS - {Event.PROMOTE}, key=lambda e: e.value))
+# ``promote`` and ``release`` need a signature: tests/test_approval_promotion.py and _release.py.
+@pytest.mark.parametrize(
+    "event", sorted(GATED_EVENTS - {Event.PROMOTE, Event.RELEASE}, key=lambda e: e.value)
+)
 @pytest.mark.parametrize("state", list(State))
 def test_every_state_and_gated_event_through_the_engine(state: State, event: Event) -> None:
     hunt = Hunt(state)
@@ -919,6 +938,7 @@ def test_ordinary_source_names_are_accepted(source: str) -> None:
         "containment_verified",
         "containment_active",
         "limit_exceeded",
+        "engine_restarted",
         "Transition",
         "transition ",
         "transition\u200b",
@@ -945,6 +965,15 @@ def test_every_type_that_the_session_writes_is_reserved() -> None:
     for type in written:
         with pytest.raises(ValueError, match="type"):
             hunt.session.record("falco", type, {})
+
+
+def test_a_sensor_cannot_say_that_cchia_is_off() -> None:
+    hunt = Hunt(State.OBSERVING)
+    hunt.session.record_cchia_off()
+    ((source, written, _),) = [e for e in hunt.recorder.events if e[1].startswith("cchia")]
+    assert (source, written) == ("session", "cchia_off")
+    with pytest.raises(ValueError, match="type"):
+        hunt.session.record("falco", written, {})
 
 
 def test_reading_state_at_expiry_reports_an_evidence_failure_once() -> None:
@@ -1198,6 +1227,9 @@ def run_interrupted(operation: Callable[[], object], at: int, action: Callable[[
                 action()
         return trace
 
+    # Python 3.12 can crash tracing opcodes while another thread runs: the log's writer is one,
+    # left by any earlier test that wrote a line through it.
+    assert LINES.stop(10)
     previous = sys.gettrace()
     sys._getframe().f_trace_opcodes = True  # Python 3.12 ignores requests made after settrace
     sys.settrace(trace)

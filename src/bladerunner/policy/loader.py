@@ -7,9 +7,12 @@ A policy is a directory of plain files, all of them read here and nowhere else:
 * ``policy.json``: rung to action table, who may sign what, validity and deadlines;
 * ``namespaces.json``: the namespaces a hunt may be opened in;
 * ``thresholds.json``: how many distinct corroborating detectors each rung needs (verdicts from
-  one detector count once). There is no confidence field: a ``Verdict`` carries none until the
-  deterministic detectors (TASK-026) exist. Until then a verdict is the proposer's claim
-  (ADR-012), so rungs 1 and 2, which run without a signature, must ask for none;
+  one detector count once). There is no confidence field: a ``Verdict`` carries none. Rungs 1 and
+  2, which run without a signature, must ask for none: a verdict can be the proposer's claim, and
+  the detectors that propose rung 1 would corroborate themselves (ADR-012);
+* ``detectors.json``: the pattern the deterministic detectors compare evidence with (TASK-026,
+  ADR-012 amendment): honeytokens by path and endpoint, credential paths, expected behaviour per
+  workload, destructive commands. ``parse_profile`` checks in code what the schema cannot say;
 * ``allowed_signers``: the public keys of the people who may approve;
 * ``schema/*.schema.json``: the schema each JSON file must match.
 
@@ -28,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import stat
 import struct
@@ -40,6 +44,7 @@ from typing import Any
 
 from bladerunner.approval.signers import AllowedSigners, SignersError, load_allowed_signers
 from bladerunner.approval.verifier import MAX_VALIDITY, MUST_BE_TWO_PERSON, SESSION_RIGHTS
+from bladerunner.hunt.detectors.profile import DetectorProfile, ProfileError, parse_profile
 from bladerunner.hunt.events.schema import SchemaError, validate
 from bladerunner.hunt.proposals import (
     MAX_DEADLINE_S,
@@ -47,23 +52,51 @@ from bladerunner.hunt.proposals import (
     PolicyRef,
 )
 from bladerunner.hunt.session import LABEL, MAX_EXTENSIONS
+from bladerunner.policy.checker import POLL_S, READ_TIMEOUT_S, SUSPENSION_WAIT_S
 from bladerunner.policy.models import ACTION_RUNGS, ActionName, Rung
+from bladerunner.policy.remote import (
+    CANCEL_UNANSWERED_MAX_S,
+    CONNECT_TIMEOUT_S,
+    SUSPEND_WAIT_S,
+)
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_REPORTED_ERRORS = 3
 MIN_CORROBORATIONS_FLOOR: Mapping[Rung, int] = MappingProxyType({Rung.REVOKE: 1, Rung.TERMINATE: 1})
-# Until TASK-026 a verdict is declared by the proposer (ADR-012): no rung that runs without a
-# signature may count one, so a threshold there would promise a protection it does not give.
+# A proposer can declare a verdict that no detector wrote (ADR-012): no rung that runs without a
+# signature may count one, so a threshold there would promise a protection it does not give. The
+# verdicts bound to a detector's event (TASK-026) are not counted apart in M1.
 MAX_DECLARED_CORROBORATIONS: Mapping[Rung, int] = MappingProxyType(
     {Rung.SUSPEND: 0, Rung.ISOLATE: 0}
 )
 MUST_BE_SIGNED = frozenset({int(Rung.REVOKE), int(Rung.TERMINATE)})
+# Rung 1's action isolates before it suspends and counts for rung 2 when it does not suspend
+# (ADR-016 item 5): the two rungs need the same authority, signed or not, one person or two.
+SAME_AUTHORITY = frozenset({int(Rung.SUSPEND), int(Rung.ISOLATE)})
+# The containing deadline runs from the authorization and must outlast what the engine does in
+# ``containing`` before ``action_finished``: the cancels of earlier orders left unanswered
+# (``CANCEL_UNANSWERED_MAX_S``), the connection of the order to the actuator
+# (``CONNECT_TIMEOUT_S``, spent before the answer's wait starts), the wait for the answer of the
+# longest action, ``suspend`` (``SUSPEND_WAIT_S``), and a margin for the evidence written around
+# them. A shorter one would abort the session while its actuator still works, and lose
+# ``signal_sent`` and the pins' prior values (Lb8 review R1, Lb9 review I2 and re-review R1).
+# The policy schema says the same number (a test).
+CONTAINING_MARGIN_S = 3.0
+MIN_CONTAINING_S = math.ceil(
+    CANCEL_UNANSWERED_MAX_S + CONNECT_TIMEOUT_S + SUSPEND_WAIT_S + CONTAINING_MARGIN_S
+)
+# The verifying deadline must outlast one ``verify``: the checker's whole wait, the turn it may be in
+# when that ends and its last reading, and a margin for the evidence. A shorter one would close a
+# session whose containment holds (Lb11 review M-3). The policy schema says the same number.
+VERIFYING_MARGIN_S = 3.0
+MIN_VERIFYING_S = math.ceil(SUSPENSION_WAIT_S + POLL_S + READ_TIMEOUT_S + VERIFYING_MARGIN_S)
 ROLES = ("operator", "security")
 SIGNERS_FILE = "allowed_signers"
 JSON_FILES = {
     "policy.json": "schema/policy.schema.json",
     "namespaces.json": "schema/namespaces.schema.json",
     "thresholds.json": "schema/thresholds.schema.json",
+    "detectors.json": "schema/detectors.schema.json",
 }
 _BOM = b"\xef\xbb\xbf"
 _LABEL = re.compile(LABEL)
@@ -88,10 +121,12 @@ class Policy:
     approval_validity: timedelta
     deadlines: Mapping[str, timedelta]
     max_ttl_extensions: int
+    gitops_reverify: timedelta  # ADR-016 item 8: when the pins Flux could undo are looked at again
     huntable: frozenset[str]
     thresholds: Mapping[Rung, int]
     signers: AllowedSigners
     signers_path: Path
+    detectors: DetectorProfile
 
     def ref(self) -> PolicyRef:
         """What a session records about this policy."""
@@ -238,6 +273,10 @@ def _signer_roles(document: Any, name: str) -> dict[str, frozenset[int | str]]:
             grant if grant in SESSION_RIGHTS else _whole(grant, 1, 4, "a grant", name)
             for grant in grants
         )
+        if len(roles[role] & SAME_AUTHORITY) == 1:  # Lb9 review I3
+            raise PolicyError(
+                f"{name}: signer_roles[{role}] must list rungs 1 and 2 both or neither"
+            )
     return roles
 
 
@@ -245,8 +284,9 @@ def _deadlines(document: Any, name: str) -> dict[str, timedelta]:
     table = _table(document, "deadlines", name, dict)
     if set(table) != {"containing_s", "verifying_s"}:
         raise PolicyError(f"{name}: deadlines must be containing_s and verifying_s")
+    floors = {"containing_s": MIN_CONTAINING_S, "verifying_s": MIN_VERIFYING_S}
     return {
-        key: timedelta(seconds=_whole(table[key], 1, MAX_DEADLINE_S, key, name))
+        key: timedelta(seconds=_whole(table[key], floors[key], MAX_DEADLINE_S, key, name))
         for key in ("containing_s", "verifying_s")
     }
 
@@ -265,8 +305,8 @@ def _thresholds(document: Any, name: str) -> dict[Rung, int]:
         ceiling = MAX_DECLARED_CORROBORATIONS.get(rung)
         if ceiling is not None and count > ceiling:
             raise PolicyError(
-                f"{name}: rung {int(rung)} takes min_corroborations of at most {ceiling}: until"
-                " the deterministic detectors exist, a verdict is the proposer's claim (ADR-012)"
+                f"{name}: rung {int(rung)} takes min_corroborations of at most {ceiling}: no"
+                " verdict stands in for a signature on a rung that runs without one (ADR-012)"
             )
         result[rung] = count
     return result
@@ -328,7 +368,7 @@ def load_policy(directory: Path) -> Policy:
         _check_schema(name, document, _parse(schema_name, files[schema_name]), schema_name)
         documents[name] = document
 
-    policy_json, namespaces, thresholds = (documents[name] for name in JSON_FILES)
+    policy_json, namespaces, thresholds, detectors_json = (documents[name] for name in JSON_FILES)
     name = "policy.json"
     version = _table(policy_json, "version", name, str)
     if _VERSION.fullmatch(version) is None:
@@ -341,6 +381,9 @@ def load_policy(directory: Path) -> Policy:
     two_person = _rungs(_get(policy_json, "two_person_rungs", name), "two_person_rungs", name)
     if not MUST_BE_TWO_PERSON <= two_person:
         raise PolicyError(f"{name}: two_person_rungs must include rung 4")
+    for key, rungs in (("signature_required_rungs", required), ("two_person_rungs", two_person)):
+        if len(rungs & SAME_AUTHORITY) == 1:
+            raise PolicyError(f"{name}: {key} must list rungs 1 and 2 both or neither")
     validity = timedelta(
         seconds=_whole(
             _get(policy_json, "approval_validity_s", name),
@@ -351,6 +394,10 @@ def load_policy(directory: Path) -> Policy:
         )
     )
     roles = _signer_roles(policy_json, name)
+    try:
+        detectors = parse_profile(detectors_json)
+    except ProfileError as error:
+        raise PolicyError(f"detectors.json: {error}") from None
     return Policy(
         version=version,
         sha256=_digest(files),
@@ -367,8 +414,14 @@ def load_policy(directory: Path) -> Policy:
             "max_ttl_extensions",
             name,
         ),
+        gitops_reverify=timedelta(
+            seconds=_whole(
+                _get(policy_json, "gitops_reverify_s", name), 30, 3600, "gitops_reverify_s", name
+            )
+        ),
         huntable=_huntable(namespaces, "namespaces.json"),
         thresholds=MappingProxyType(_thresholds(thresholds, "thresholds.json")),
         signers=_signers(directory, files[SIGNERS_FILE], roles),
         signers_path=directory / SIGNERS_FILE,
+        detectors=detectors,
     )

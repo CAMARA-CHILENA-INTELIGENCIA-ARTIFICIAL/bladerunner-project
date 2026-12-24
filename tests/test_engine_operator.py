@@ -7,14 +7,21 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
 from bladerunner.controller.wire import RequestRefused
 from bladerunner.engine.operator import CLOSE_DETAIL
 from bladerunner.hunt.lifecycle import State
-from tests.operator_rig import FakeContainmentChecker, OperatorRig, actions_accepted
+from bladerunner.log_lines import LINES
+from tests.operator_rig import (
+    CONTAINED,
+    UID,
+    FakeContainmentChecker,
+    OperatorRig,
+    actions_accepted,
+)
 
 
 @pytest.fixture
@@ -35,6 +42,20 @@ def refused(rig: OperatorRig, op: str, /, **args: object) -> str:
     with pytest.raises(RequestRefused) as caught:
         rig.call(op, **args)
     return caught.value.code
+
+
+EMPTY_STATUS = {
+    "sessions": [],
+    "pending_revokes": [],
+    "orphans": [],
+    "orphans_total": 0,
+    "cchia": "off",
+}
+
+
+def _empty() -> dict[str, object]:
+    """The lines dropped are the process's, whoever wrote them."""
+    return {**EMPTY_STATUS, "log_lines_dropped": LINES.dropped}
 
 
 OPEN = {
@@ -70,7 +91,7 @@ def test_an_enforce_open_is_refused_with_a_fixed_code(
     named = rig.policy.version if policy == "loaded" else policy
     args = {**OPEN, **changes, "mode": "enforce", "policy": named}
     assert refused(rig, "session.open", **args) == "open_is_observe_only"
-    assert rig.call("status") == {"sessions": [], "pending_revokes": []}
+    assert rig.call("status") == _empty()
     assert not rig.root.exists() or not list(rig.root.iterdir())
     assert rig.grants.outcomes() == []  # no grant_observe either
 
@@ -143,6 +164,22 @@ def test_opening_grants_observe_on_the_target(rig: OperatorRig) -> None:
 # --- hunt status, abort and close ---------------------------------------------------------
 
 
+def test_close_before_observing_is_still_an_abort(rig: OperatorRig) -> None:
+    opened = rig.call("session.open", **OPEN, mode="observe", policy=None)
+    session_id = opened["session_id"]
+    assert rig.call("session.close", session_id=session_id, actor="alice") == {
+        "state": "closed",
+        "closed_by": "close",
+        "containment": [],
+    }
+    (closed,) = [t for t in rig.events(session_id, "transition") if t["event"] == "abort"]
+    assert (closed["from"], closed["actor"], closed["detail"]) == (
+        "preparing",
+        "alice",
+        CLOSE_DETAIL,
+    )
+
+
 @pytest.mark.parametrize("kind", ["session.status", "proposals.list", "session.sensors_ready"])
 def test_an_unknown_or_malformed_session_is_refused(rig: OperatorRig, kind: str) -> None:
     assert refused(rig, kind, session_id="hs-0000000000000000") == "no_session"
@@ -150,15 +187,19 @@ def test_an_unknown_or_malformed_session_is_refused(rig: OperatorRig, kind: str)
     assert refused(rig, kind, session_id=1) == "bad_request"
 
 
-def test_close_closes_an_idle_session_and_revokes(rig: OperatorRig) -> None:
+def test_close_of_an_observing_session_is_a_close_not_an_abort(rig: OperatorRig) -> None:
+    # ADR-017 item 3: the lifecycle's close, so the after-pass runs; the answer is unchanged.
     session_id = rig.start("observe")
     assert rig.call("session.close", session_id=session_id, actor="alice") == {
         "state": "closed",
         "closed_by": "close",
+        "containment": [],
     }
     assert rig.sessions.session(session_id) is None
-    (closed,) = [t for t in rig.events(session_id, "transition") if t["event"] == "abort"]
-    assert (closed["actor"], closed["detail"]) == ("alice", CLOSE_DETAIL)
+    transitions = rig.events(session_id, "transition")
+    assert not [t for t in transitions if t["event"] == "abort"]
+    closed = transitions[-1]
+    assert (closed["from"], closed["event"], closed["actor"]) == ("observing", "close", "alice")
     assert session_id in rig.grants.pending_revokes() or rig.grants.pending_revokes() == []
     assert refused(rig, "session.close", session_id=session_id, actor="alice") == "no_session"
 
@@ -191,9 +232,17 @@ def test_close_refuses_a_containment_not_verified_and_abort_still_stops_it(
         rig.close()
 
 
+def _stays_in_verifying(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The session cannot go on hunting after its containment held (D43): it is concluded."""
+    from bladerunner.policy.engine import DecisionRefused, PolicyEngine
+
+    monkeypatch.setattr(PolicyEngine, "continue_hunt", _boom(DecisionRefused("not_held")))
+
+
 def test_close_concludes_a_containment_that_held(
-    tmp_path: Path, approval_keys: dict[str, Path]
+    tmp_path: Path, approval_keys: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _stays_in_verifying(monkeypatch)
     rig = OperatorRig(tmp_path, approval_keys, checker=FakeContainmentChecker())
     try:
         session_id = rig.start()
@@ -211,6 +260,7 @@ def test_close_concludes_a_containment_that_held(
         assert rig.call("session.close", session_id=session_id, actor="alice") == {
             "state": "closed",
             "closed_by": "conclude",
+            "containment": [CONTAINED],
         }
         held = [t for t in rig.events(session_id, "transition") if t["event"] == "containment_held"]
         assert len(held) == 1
@@ -239,6 +289,28 @@ def test_list_and_show_the_open_proposal_with_the_bytes_to_sign(signed: Operator
         refused(signed, "proposals.show", session_id=session_id, proposal_id="pr-9", actor="carol")
         == "no_proposal"
     )
+
+
+def test_whoever_signs_the_next_rung_is_shown_what_the_containment_lost(
+    signed: OperatorRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lb11 round 1: a loss does not lower the ladder, so the person who signs must see it."""
+    session_id = signed.start()
+    proposal_id = signed.propose(session_id)
+    ask = {"session_id": session_id, "proposal_id": proposal_id, "actor": "alice"}
+    assert signed.call("proposals.show", **ask)["containment"] == []
+    entry = {
+        "decision_id": "dc-1",
+        "rung": 2,
+        "action": "isolate_network",
+        "target_uid": "u",
+        "status": "lost",
+        "lost": ["isolation_policy_missing"],
+    }
+    session = signed.sessions.session(session_id)
+    monkeypatch.setattr(session, "_containment", [entry])
+    assert signed.call("proposals.show", **ask)["containment"] == [entry]
+    assert signed.call("session.status", session_id=session_id)["containment"] == [entry]
 
 
 def test_submit_with_two_rung_four_signatures_executes_with_two_person_satisfied(
@@ -523,9 +595,11 @@ def test_a_session_that_vanishes_mid_command_is_no_session(
     rig: OperatorRig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session_id = rig.start("observe")
+    # A close in preparing is still an abort (ADR-017 item 3), the call that can find it gone.
+    preparing = rig.call("session.open", **OPEN, mode="observe", policy=None)["session_id"]
     monkeypatch.setattr(rig.sessions, "abort", _boom(KeyError(session_id)))
     monkeypatch.setattr(rig.sessions, "extend", _boom(KeyError(session_id)))
-    assert refused(rig, "session.close", session_id=session_id, actor="alice") == "no_session"
+    assert refused(rig, "session.close", session_id=preparing, actor="alice") == "no_session"
     assert (
         refused(
             rig,
@@ -580,6 +654,7 @@ def test_a_conclude_refused_mid_close_is_not_closable(
 ) -> None:
     from bladerunner.policy.engine import DecisionRefused
 
+    _stays_in_verifying(monkeypatch)
     rig = OperatorRig(tmp_path, approval_keys, checker=FakeContainmentChecker())
     try:
         session_id = rig.start()
@@ -608,7 +683,7 @@ def test_a_conclude_refused_mid_close_is_not_closable(
     [
         ("decide", "refused", None),
         ("execute", "refused", {"status": "refused", "detail": "bad_mac"}),
-        ("execute", "error", {"status": "error"}),
+        ("execute", "error", {"status": "refused", "detail": "action_error"}),
         ("verify", "refused", "bad_mac"),
         ("verify", "error", "error"),
     ],
@@ -698,7 +773,7 @@ def test_what_the_controller_relays_unsigned_only_ever_grants_observe(signed: Op
 def test_an_open_on_anything_but_a_pod_is_refused(rig: OperatorRig, kind: str) -> None:
     args = {**OPEN, "kind": kind, "mode": "observe", "policy": None}
     assert refused(rig, "session.open", **args) == "not_a_pod"
-    assert rig.call("status") == {"sessions": [], "pending_revokes": []}
+    assert rig.call("status") == _empty()
     assert _grant_actions(rig) == set()
 
 
@@ -726,7 +801,7 @@ def test_every_open_is_recorded_with_its_actor_and_channel(rig: OperatorRig) -> 
 # --- the sensor and its target container are in the evidence ----------------------
 
 
-def test_sensors_ready_records_the_sensor_and_the_container_it_shares(rig: OperatorRig) -> None:
+def test_sensors_ready_records_the_pod_uid_of_the_attach(rig: OperatorRig) -> None:
     opened = rig.call("session.open", **OPEN, mode="observe", policy=None)
     session_id = opened["session_id"]
     rig.call(
@@ -734,25 +809,37 @@ def test_sensors_ready_records_the_sensor_and_the_container_it_shares(rig: Opera
         session_id=session_id,
         sensor=f"br-sensor-{session_id}",
         target_container="agent",
+        pod_uid=UID,
     )
     ready = [e for e in rig.events(session_id, "transition") if e["event"] == "sensors_ready"]
     assert [(e["actor"], e["detail"]) for e in ready] == [
-        ("controller", f"sensor=br-sensor-{session_id} target_container=agent")
+        ("controller", f"sensor=br-sensor-{session_id} target_container=agent pod_uid={UID}")
     ]
+
+
+READY = {"sensor": "{own}", "target_container": "agent", "pod_uid": UID}
 
 
 @pytest.mark.parametrize(
     "extra",
     [
-        {"sensor": "br-sensor-hs-ffffffffffffffff", "target_container": "agent"},  # another's
-        {"sensor": "{own}-1", "target_container": "agent"},  # the open's sensor has no number
-        {"sensor": "{own}", "target_container": "Agent!"},
-        {"sensor": "{own}", "target_container": 7},
+        {**READY, "sensor": "br-sensor-hs-ffffffffffffffff"},  # another's
+        {**READY, "sensor": "{own}-1"},  # the open's sensor has no number
+        {**READY, "target_container": "Agent!"},
+        {**READY, "target_container": 7},
+        {**READY, "pod_uid": ""},
+        {**READY, "pod_uid": f"{UID} target_container=other"},
+        {**READY, "pod_uid": UID + "\n"},
+        {**READY, "pod_uid": UID.upper()},
+        {**READY, "pod_uid": "a" * 65},
+        {**READY, "pod_uid": None},
+        {"sensor": "{own}", "target_container": "agent"},  # whose pod: unknown, never assumed
         {"sensor": "{own}"},
         {"target_container": "agent"},
+        {"pod_uid": UID},
     ],
 )
-def test_sensors_ready_refuses_any_other_sensor_or_container(
+def test_sensors_ready_refuses_any_other_sensor_container_or_uid(
     rig: OperatorRig, extra: dict[str, object]
 ) -> None:
     opened = rig.call("session.open", **OPEN, mode="observe", policy=None)
@@ -774,6 +861,216 @@ def test_the_promote_reply_carries_the_contain_answer(
     monkeypatch.setattr(
         rig.grants, "ask_contain", lambda *args, **kwargs: ("refused", "target_recreated")
     )
+    # The first session holds contain in the same namespace, which refuses a second promotion
+    # there (ADR-016 item 3, tests/test_policy_isolation_engine.py): set aside for this answer.
+    monkeypatch.setattr(rig.grants, "contain_live_in", lambda *args, **kwargs: False)
     promoted = rig.promote(rig.start("observe"))
     assert promoted["mode"] == "enforce"
     assert promoted["contain"] == {"answer": "refused", "outcome": "target_recreated"}
+
+
+@pytest.mark.parametrize(
+    ("regrant", "reply"),
+    [
+        (None, {}),
+        (("granted", "granted"), {"contain_regrant": {"answer": "granted", "outcome": "granted"}}),
+        # Held behind an action of the session: answered later, recorded as contain_regrant.
+        (
+            ("queued", "regrant_queued"),
+            {"contain_regrant": {"answer": "queued", "outcome": "regrant_queued"}},
+        ),
+    ],
+)
+def test_the_extend_reply_says_what_the_contain_regrant_answered(
+    rig: OperatorRig,
+    monkeypatch: pytest.MonkeyPatch,
+    regrant: tuple[str, str] | None,
+    reply: dict[str, object],
+) -> None:
+    session_id = rig.start("observe")
+    monkeypatch.setattr(rig.sessions, "extend", lambda *args, **kwargs: regrant)
+    answer = rig.call(
+        "session.extend",
+        session_id=session_id,
+        actor="carol",
+        extra_s=600,
+        request="{}",
+        signatures=["-----BEGIN SSH SIGNATURE-----\nx\n-----END SSH SIGNATURE-----\n"],
+    )
+    assert {k: v for k, v in answer.items() if k != "expires_at"} == reply
+
+
+# --- Fix round (Le-A reviews I1/I-1, M8): session_busy, and the read-state/close race ---
+
+
+def test_calls_on_a_session_being_assessed_answer_session_busy_at_once(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    from tests.test_cchia_session import BlockingAssessor
+
+    assessor = BlockingAssessor()
+    rig = OperatorRig(tmp_path, assessor=assessor)
+    try:
+        session_id = rig.start("observe")
+        closing = threading.Thread(
+            target=lambda: rig.call("session.close", session_id=session_id, actor="alice"),
+            daemon=True,
+        )
+        closing.start()
+        assert assessor.started.wait(5)
+        calls: dict[str, dict[str, object]] = {
+            "session.record": {
+                "session_id": session_id,
+                "source": "process",
+                "type": "log",
+                "event": {"n": 1},
+            },
+            "session.sensor_status": {
+                "session_id": session_id,
+                "sensor": f"br-sensor-{session_id}",
+                "status": "DEGRADED",
+                "reason": "sequence_gap",
+            },
+            "session.close": {"session_id": session_id, "actor": "bob"},
+            "session.extension_request": {"session_id": session_id, "actor": "bob", "extra_s": 60},
+            "session.promotion_request": {"session_id": session_id, "actor": "bob"},
+        }
+        for op, args in calls.items():
+            began = time.monotonic()
+            assert refused(rig, op, **args) == "session_busy", op
+            assert time.monotonic() - began < 0.5, op
+        rig.call("session.abort", session_id=session_id, actor="bob")
+        closing.join(5)
+        assert not closing.is_alive()
+    finally:
+        rig.close()
+
+
+def test_a_close_that_loses_the_race_with_a_proposal_falls_back_to_the_abort(
+    rig: OperatorRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.hunt.session import TransitionRejected
+
+    session_id = rig.start("observe")
+    session = rig.sessions.session(session_id)
+    assert session is not None
+
+    def moved_on(**_: object) -> NoReturn:
+        raise TransitionRejected("close is not allowed in proposal")
+
+    monkeypatch.setattr(session, "close", moved_on)
+    assert rig.call("session.close", session_id=session_id, actor="alice") == {
+        "state": "closed",
+        "closed_by": "close",
+        "containment": [],
+    }
+    last = rig.events(session_id, "transition")[-1]
+    assert (last["event"], last["actor"]) == ("abort", "alice")
+
+
+# --- Fix round 2 (Le-A re-review R-I1): a close past its wait answers close_deadline ---
+
+
+def test_a_close_past_its_wait_answers_close_deadline(
+    rig: OperatorRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bladerunner.hunt.session import CloseDeadline
+
+    session_id = rig.start("observe")
+    session = rig.sessions.session(session_id)
+    assert session is not None
+
+    def late(**_: object) -> NoReturn:
+        raise CloseDeadline("the observations in progress did not end in time")
+
+    monkeypatch.setattr(session, "close", late)
+    assert refused(rig, "session.close", session_id=session_id, actor="alice") == "close_deadline"
+
+
+# --- Fix round 3 (Le-A re-review 3: R3-m1, R3-m4) ---
+
+
+def test_a_conclude_past_its_wait_answers_close_deadline(
+    tmp_path: Path, approval_keys: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-m4: the conclude branch of ``hunt close`` maps ``CloseDeadline`` too."""
+    from bladerunner.hunt.session import CloseDeadline
+
+    _stays_in_verifying(monkeypatch)
+    rig = OperatorRig(tmp_path, approval_keys, checker=FakeContainmentChecker())
+    try:
+        session_id = rig.start()
+        proposal_id = rig.propose(session_id)
+        request = rig.call(
+            "proposals.show", session_id=session_id, proposal_id=proposal_id, actor="carol"
+        )["request"]
+        rig.call(
+            "proposals.submit_approval",
+            session_id=session_id,
+            proposal_id=proposal_id,
+            request=request,
+            signatures=rig.sign(request, "carol@security", "dave@security"),
+        )
+        engine = rig.sessions.engine(session_id)
+        monkeypatch.setattr(engine, "conclude", _boom(CloseDeadline("observations in progress")))
+        assert refused(rig, "session.close", session_id=session_id, actor="alice") == (
+            "close_deadline"
+        )
+    finally:
+        rig.close()
+
+
+def test_a_second_close_while_the_first_waits_is_busy_and_never_cancels_its_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-m1: a close queued behind an observation keeps its after-pass; a second ``hunt close``
+    meanwhile answers ``session_busy``, as it does during a direct close's pass, and is never
+    turned into an abort that cancels that pass."""
+    import threading
+    import time
+
+    from tests.test_cchia_session import SpyAssessor
+
+    assessor = SpyAssessor()
+    rig = OperatorRig(tmp_path, assessor=assessor)
+    try:
+        session_id = rig.start("observe")
+        session = rig.sessions.session(session_id)
+        assert session is not None
+        gate, reached = threading.Event(), threading.Event()
+        real = session._recorder.redact_observation
+
+        def held(payload: object, stop: Any = None) -> object:
+            reached.set()
+            gate.wait(10)
+            return real(payload, stop=stop)
+
+        monkeypatch.setattr(session._recorder, "redact_observation", held)
+        observer = threading.Thread(
+            target=lambda: session.record("process", "log", {}), daemon=True
+        )
+        observer.start()
+        assert reached.wait(5)
+        first: list[object] = []
+        closing = threading.Thread(
+            target=lambda: first.append(
+                rig.call("session.close", session_id=session_id, actor="alice")
+            ),
+            daemon=True,
+        )
+        closing.start()
+        deadline = time.monotonic() + 5
+        while not session.after_pass_pending and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert session.after_pass_pending
+        assert refused(rig, "session.close", session_id=session_id, actor="bob") == "session_busy"
+        assert not session._assess_cancel.is_set()
+        gate.set()
+        closing.join(10)
+        observer.join(5)
+        assert first == [{"state": "closed", "closed_by": "close", "containment": []}]
+        assert assessor.phases == ["before", "after"]
+        assert assessor.limits[-1]["cancel"].is_set() is False
+    finally:
+        rig.close()

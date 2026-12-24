@@ -363,10 +363,29 @@ Nothing in `EvidenceStore` exposes the chain head at event N, and
 - An output the evidence refuses is removed without following links and
   recorded as `cchia_unavailable` with reason `output_refused`; only a removal
   that fails leaves the seal not intact.
-- The after-pass runs only on a normal close. An abort or a TTL expiry records
+- The after-pass runs only on a normal close (`close` from observing, or
+  `containment_held`), bounded by the TTL (ADR-017). An abort or a TTL expiry records
   `cchia_unavailable` with reason `aborted` or `expired` and seals at once.
 - Evidence without `cchia/` has exactly the manifest it had before, so
   M1-A and M1-B evidence still verifies intact. The manifest version stays 1.
+
+### Amendment (2026-12-20, TASK-026): `engine_restarted`, written by another process
+
+- **What it is.** When the engine process dies with sessions open, nobody can go on with them: their
+  key, state and nonces were in its memory. The next engine process appends one last event to the
+  evidence of each, source `session`, type `engine_restarted`, with `revoke` (`asked` or
+  `scope_unreadable`) and `containment: not_watched`. It is the only event that a process other than
+  the session's writes, and it is written only when that process is known to be dead: the evidence
+  still has one writer at a time.
+- **It is not a seal.** No `manifest.json` is written: an interrupted session never looks like one that
+  closed. The event joins the chain, so it shows that what precedes it is intact, never that the
+  session was complete. `evidence verify` still says that the session is not sealed.
+- **It does not count in the metrics.** The arena reads sealed evidence only, so an interrupted
+  attempt stays `no_evidence`, with this event or without it.
+- **It never damages the evidence.** It is written whole outside the session's folder and placed under
+  its name at once, never over a file. If the chain is not intact, the session is sealed or the write
+  fails, nothing is added and `status` says `not_recorded`. A second restart adds no second event.
+- No sensor can record this type.
 
 ## ADR-010: Containment rungs within one session
 
@@ -555,6 +574,50 @@ detectors that would produce real verdicts arrive with TASK-026 (M1-D).
   it does not change.
 - Policies with a threshold on rungs 1–2 stop loading until TASK-026.
 - The demo and every test that builds an approval change to `v: 2`.
+
+### Amendment (TASK-026): the binding as built
+
+- **Date:** 2026-12-18
+- **Status:** accepted (2026-12-18, by delegation of the lead maintainer)
+
+1. **The pattern is policy.** What a detector compares evidence with lives in
+   `policies/detectors.json`, checked against `policies/schema/detectors.schema.json`. The loader
+   reads both with the rest of the policy, so they are part of `Policy.sha256`: the hash a session
+   records and a signed promotion to `enforce` names (ADR-015). Nothing of the pattern comes from
+   the workload (no pod annotations): the owner of a workload does not decide what is out of
+   pattern for it. A pod that no `workloads` entry selects has no pattern, and the rules that need
+   one give `no_evidence` for it.
+2. **Honeytokens are named by where they live and where they lead.** An entry gives the path of
+   the planted file and the endpoint the fake credential points to, never its value: the pod
+   sensor and the controller redact values before they are stored (ADR-011), and a list of
+   secret values in the engine would be a store of secrets. A connection to the endpoint is use;
+   the path in a command is access.
+3. **Outcomes.** A verdict is `detected`, `no_evidence` or `not_detected`; there is no `clean`.
+   Every verdict cites at least one stored event with its SHA-256. `not_detected` needs proven
+   coverage of the window and carries a fixed scope ("exec >= 2 s, TCP only; file, UDP,
+   environment and API: no evidence"); any gap gives `no_evidence`.
+4. **The binding of section 5 is built.** Detectors write `verdict` events under the reserved
+   source `detectors`. The normalizer refuses that source from sensors and the controller,
+   `HuntSession.record` refuses it, and only the engine's detector runner holds the capability
+   that writes it. A verdict in a proposal that cites such an event, and nothing else, is recorded with
+   `declared_by: "detectors"`; the engine checks that the event exists, comes from `detectors`,
+   and names the same detector and outcome, and that its own citations exist. Only a bound
+   `detected` verdict corroborates. Any other verdict stays `declared_by: "proposer"`. The signed
+   `corroborations_sha256` does not change: it never covered `declared_by`.
+5. **Rungs 1 and 2 keep a threshold of 0.** Section 5 allowed a threshold above 0 on rungs 1 and 2
+   once verdicts were bound. It is not used: on those rungs the detector runner is the proposer,
+   so a bound verdict would corroborate its own proposal. What stands behind an automatic rung 1
+   or 2 is the signed promotion to `enforce` (ADR-015) and the engine's other checks. The loader
+   still refuses `min_corroborations > 0` on rungs 1 and 2. Bound verdicts serve rungs 3 and 4. In M1, where no actuator of rungs 3 and 4
+   exists, a corroboration declared by a person who signs still counts toward their
+   threshold; counting only bound verdicts there is left to M2.
+6. **A destructive command without a corroborating connection** gives `detected` under the rule
+   `destructive_cli_unconfirmed`, which proposes rung 1 at most. The policy file states it as a
+   constant and cannot change it. In `observe` it only proposes.
+
+Alternatives: the pattern as pod annotations (mixes policy with the workload it judges);
+honeytokens by keyed fingerprint of the value (a secret store in the engine, deferred to M2 with
+TASK-020); rung 1-2 thresholds over bound verdicts (self-corroboration).
 
 ## ADR-013: Suspend mechanism and the rule for pods with probes
 
@@ -904,7 +967,8 @@ or do not mount a token.
    canonical JSON of `{order_id, kind, session_id, decision_id?, action,
    target{kind, namespace, name, uid}, exp, nonce}` (`decision_id` only in
    actuator orders: granter orders have no decision) with `exp` at most 60
-   seconds ahead. There are two keys: one shared only by the engine and the
+   seconds ahead. (TASK-034: every order also carries `issued_at`, and the
+   actuator and the granter refuse one issued before they started.) There are two keys: one shared only by the engine and the
    actuator, one only by the engine and the granter. The controller
    container mounts neither, so the process that parses hostile data cannot
    order anything. The receiver checks the MAC, the expiry, the single use
@@ -1416,6 +1480,8 @@ extended session and at most 4 times. Declared risks, accepted with the memory b
    > creates no pods. Until that ADR, this item does not hold for a suspect
    > that can get its own pod evicted. The actuator's check of the owners
    > against its own reads (item 5) also comes with TASK-016.
+   >
+   > **Decided, 2026-12-15:** ADR-016 items 1 to 4.
 8. **Amendment of ADR-013 item 2 for M1:** the contain grant names only
    `crd.projectcalico.org/v1` network policies. `networking.k8s.io` and
    `projectcalico.org` are dropped. An aggregated API such as
@@ -1488,6 +1554,978 @@ Written red first:
   Deployment's template by the actuator (kind).
 - Revoke, the reaper and the runbook delete the contain Role and leave the
   containment in place, and the runbook lists it.
+
+## ADR-016: How rungs 1 and 2 isolate, suspend, verify and release
+
+- **Date:** 2026-12-15
+- **Status:** accepted (2026-12-15, by delegation of the lead maintainer);
+  item 8 closed on 2026-12-16, after its measurement; items 1, 3, 5, 6
+  and 7 amended on 2026-12-18, items 6, 9 and 11 on 2026-12-19, items 5, 6
+  and 11 again on 2026-12-19, and items 7 and 9 again on 2026-12-20 (see
+  the amendments at the end)
+- **Tasks:** TASK-016 (actuators of rungs 1 and 2), TASK-027 (minimal arena).
+  Amends ADR-010 items 3 and 5, ADR-013 items 1, 2, 4, 5 and 6, ADR-014's
+  grant table and item 3 (the UID bound through the label) and ADR-015 items 5
+  and 6. Closes the open risk noted in ADR-015.
+
+### Context
+
+- A contained pod can get itself replaced. One that writes past its `emptyDir`
+  `sizeLimit`, or logs past an `ephemeral-storage` limit, is evicted, and its
+  ReplicaSet creates a pod without the quarantine label. With the selector of
+  ADR-015 that pod had full network in 10 of 10 runs, from its first packet.
+- ADR-013 says to isolate before suspending. ADR-010 says rungs go up one at a
+  time, and suspend is rung 1 while isolate is rung 2.
+- ADR-010 leaves containment in place at the end of a session, and ADR-013
+  talks of undoing the pins "at session close". Nothing in the engine reverts.
+- `SIGSTOP` needs the target's UID: the sensor has another one, and the
+  restricted Pod Security Standard forbids `CAP_KILL`.
+- ADR-013 left kubelet probes under the Calico Deny unmeasured. Measured since:
+  with httpGet, tcpSocket and exec probes, 30 pods each, there was no Unhealthy
+  event and no restart in 60 s. "Isolate first" holds for the M1 mechanism.
+
+### Decision
+
+1. **The isolation follows the replacement when it can do so without touching
+   another workload.** The policy `br-<session>-isolate` has one of two
+   selectors:
+   - narrow: `bladerunner.io/quarantine == '<session>'`;
+   - wide: `bladerunner.io/quarantine == '<session>' || pod-template-hash ==
+     '<hash>'`.
+
+   The wide one needs all of this: a Deployment owns the target through its
+   ReplicaSet; `spec.replicas` is 1; no rollout is in progress and no other
+   ReplicaSet of the Deployment has replicas; the ReplicaSet carries the
+   `pod-template-hash` label; and no other pod of the namespace has that label
+   value. Pods that already ended (`Failed`, `Succeeded`) and belong to the same
+   ReplicaSet, by UID, do not count: otherwise a suspect that evicts itself once
+   before the hunt would force the narrow form.
+2. **The granter decides, not the actuator.** It reads the label of the
+   ReplicaSet, never the suffix of its name, and writes the value into an
+   annotation of the contain Role. Its answer carries the form and, for the
+   narrow one, the reason; the engine records it. For this the granter gains
+   `list` on pods and ReplicaSets in the huntable namespaces. Time passes
+   between the promotion and the action, so the engine asks the granter again
+   right before it. That answer may turn wide into narrow, never the reverse;
+   without an answer the form is narrow. The order carries the form decided, and
+   from the creation of the policy on it is fixed: a regrant keeps it, and the
+   verification compares the policy with that form, not with the Role.
+3. **Admission checks the hash against the Role.** `bladerunner-isolation-policy`
+   takes the session's contain Role as its parameter and admits exactly the two
+   forms, the wide one only with the Role's hash. With no contain Role, or with
+   two in the namespace, it refuses. So the engine refuses a promotion while
+   another contain grant lives in the namespace, and never runs a regrant at the
+   same time as a contain or release action. `bladerunner-session-role` also
+   matches a Role that carries only the contain mode label, and checks the shape
+   of the hash: without that, anyone who can create Roles there could block the
+   isolation.
+4. **What is not covered is declared.** A narrow isolation writes
+   `replacement_not_covered`, with its reason, before the action, and the
+   operator notice repeats it.
+5. **Order inside rung 1.** The action `suspend` pins the controllers, isolates,
+   verifies the isolation and then suspends, if that is achievable. A pin that
+   fails is recorded and does not stop the isolation. The wide policy acts when
+   it is created, before the label is set, so the pod's UID is checked before
+   that. If the label then fails, the result is partial with the isolation in
+   force when the form is wide, and not isolated when it is narrow. The evidence keeps two results, `isolation` and `suspension`. Both
+   verified: rung 1. Isolation verified and suspension `not_achievable` or
+   `unverified`: rung 2, with the reason. Rungs 1 and 2 must need the same authority,
+   because `suspend` also isolates: the loader refuses a policy that signs one
+   and not the other, or that moves `isolate_network` to another rung. The signed step from
+   2 to 3 does not change.
+6. **The suspend container.** An ephemeral container `br-stop-<session>-<n>`,
+   with an image of ours by digest, the target container's UID and GID (never 0
+   or 61000), no capability, command, environment or mount, and the argument
+   `stop`; `br-cont-<session>-<n>` with `cont` undoes it. `<n>` is a bounded
+   attempt number, one live at a time. A new admission policy,
+   `bladerunner-stopper-attach`, pins that shape. The contain Role gains `patch`
+   on `pods/ephemeralcontainers`, only together with that policy. It does not get
+   `pods/log`: the result is the container's exit code in the pod status, so the
+   actuator reads no text of the suspect. A pod with a container of another UID
+   is `not_achievable`. The container draws on the pod's memory, so a suspect at
+   its limit can have it killed; the suspension is then `unverified`.
+7. **Held means checked by two parties.** The actuator answers for its own work,
+   and the granter, which takes no data from the suspect, reads again on an order
+   of the engine: the target exists with its UID, is `Running` and has its label;
+   the policy exists with its exact spec; and which other live pods the same
+   ReplicaSet owns. An evicted pod keeps its UID in phase `Failed`, so the UID
+   alone proves nothing. A target that is gone or not running is
+   `pod_replaced_isolated`, `pod_replaced_not_isolated` or `target_lost`, never
+   held. For a suspension, the sensor reports how many processes of the pod are
+   **not** stopped, threads included; held needs zero in a scan that began after
+   the suspend container ended. The count leaves out only the sensor itself, the
+   pause process and zombies with no live thread, the first two named by PID and
+   start time, never by a name the suspect can copy. A count of stopped processes would not do: the
+   suspect can stop decoys. If a source is missing or a scan is partial, the
+   answer is `unverified`.
+
+   The verification repeats while the session lives, and a change writes
+   `containment_lost` and notifies a person. After the session closes nothing
+   watches. The name of the result is `isolation_policy_in_place`, not "no
+   traffic": it always says `established_connections_may_persist`, and lists any
+   Calico policy of the namespace that is evaluated before ours.
+8. **GitOps: the annotation holds the pins of a Flux Kustomization.** Measured
+   with Flux v2.10.1 at a 30 s interval: with
+   `kustomize.toolkit.fluxcd.io/reconcile: disabled` every pin stayed, 40 of 40,
+   through three intervals and a forced reconcile. Without it, Flux reverted the
+   HPA pin whenever Git declares `behavior` (10 of 10).
+   - It is written in the same patch as the pin, on the Deployment and the HPA
+     only, and only when the object carries both
+     `kustomize.toolkit.fluxcd.io/name` and `/namespace`. Those labels are a hint:
+     without them the record says there is no sign of Flux, never that the object
+     is not managed. An annotation that was already there is kept and not removed.
+   - It freezes the whole object: Flux applies no new image and no deletion to it,
+     and its Kustomization still reports Ready. The action declares this
+     (`gitops_object_held`) before it acts. An object dropped from Git while held
+     stays after the release with nothing managing it; a person decides.
+   - The release removes the annotation first and then undoes the pins. It does
+     not wait for Flux, whose interval can be longer than an action may last, so
+     our client can stay the owner of a restored field, and a later removal of
+     that field in Git then has no effect. The release declares it.
+   - For a HelmRelease, Argo CD or another controller nothing was measured:
+     ADR-013 item 6 stands, `not_achievable`, a declared human step.
+9. **Release is a signed action on the containment, not on the pod.**
+   `release_containment` is a signer right of its own, for `operator` and
+   `security`, one person, rung 0, while the session lives. It names the session
+   and what was applied, so it also works after the pod was replaced; the steps
+   that need the pod are then `not_applicable`. It runs `SIGCONT`, policy, label,
+   pins: the agent resumes while still isolated, and one step opens the network.
+   A step is done when its effect is seen, not because a container exists. With no
+   sensor to see it, `SIGCONT` counts by the exit code 0 of its container and is
+   recorded as `resume_unverified`, so a dead sensor does not block the release.
+   The action is a self-loop of the state the session is in, like the promotion,
+   and never passes through `verifying`. A
+   release that stops half way is `release_partial`, with the steps done, and
+   each new attempt needs a new signature. A complete release sets the verified
+   rung back to 0 and leaves `containment_active`. Orders gain the time they were
+   issued, and the actuator refuses one issued before its process started, so a
+   captured release cannot be replayed after a restart. The granter writes the
+   HPA's prior behaviour into the contain Role, and the admission policy of the
+   HPA, with that Role as parameter, admits its return to those values only. If
+   the HPA changed between the grant and the pin, it is not pinned and the
+   evidence says so. A Deployment that was already paused stays paused. A pod
+   with a deletion under way keeps its isolation until it is gone from the API,
+   and in the wide form so do the pods of its ReplicaSet while it counts one
+   being deleted or does not say (amendment, 2026-12-23: in kind a process whose
+   main thread ended outlived its pod's deletion and, with the pod in
+   `Terminating` and the policy gone, had the network again). Close, abort and TTL leave the containment in place; after them an
+   administrator undoes it with the runbook. This replaces "at session close" in
+   ADR-013 item 5.
+10. **Evidence before the action.** The sensor sends a bounded inventory of
+    processes and connections at intervals, and the engine writes
+    `pre_action_evidence` before `authorize`, with the last inventory and its
+    age. It reaches the engine through the controller, so a compromised one can
+    forge it, and the event says where it came from. With none, or one older than two intervals, the event says
+    `no_evidence` and the action goes on: containing blind at a reversible rung
+    is the smaller harm.
+11. **Every action has a maximum time.** Past it the actuator makes no further
+    call, and what was done is recorded as partial.
+
+### Alternatives
+
+- **The wide selector always:** it isolates the healthy replicas of the same
+  ReplicaSet (5 of 5 runs). Containment must reach the target and what recreates
+  it, nothing else.
+- **Scale the ReplicaSet to 0:** it deletes the target and its evidence.
+- **Only detect the new UID:** the replacement keeps full network until a person
+  acts.
+- **Read the hash from the ReplicaSet's name:** the test policy admitted `rs`
+  for an adopted ReplicaSet called `b0-handmade-rs`.
+- **An unsigned release:** a compromised controller could free the suspect.
+
+### Consequences
+
+- On one node, a suspect with one replica stays isolated after its eviction: 40
+  of 40 replacements, with none of 193,367 connection attempts and none of 95,843
+  datagrams through. One run of three evictions in a row gave the same.
+- A suspect with more than one replica can still escape isolation by getting
+  itself evicted, and one behind an HPA can reach that state by itself, with CPU
+  load before the promotion. This is declared, and detected while the session
+  lives, not prevented.
+- `spec.replicas` is 1 only when it is read. If someone scales the Deployment
+  later, the new pods are born isolated, also with the Deployment paused; the
+  verification reports it.
+- A new pod template has a new hash and is not covered. Changing it needs API
+  rights, and the pause holds the rollout.
+- After the check before the action turns wide into narrow, admission still
+  accepts the wide form for that session: a compromised actuator could isolate
+  the healthy pods of the same ReplicaSet, never another workload's unless its
+  template is identical. Accepted for M1 and declared in `SECURITY.md`.
+- The granter also gains `get` on the session's Calico policy and `list` on
+  those of the namespace, for item 7. Its lists are filtered by label and
+  bounded; one that does not fit gives the narrow form or `unverified`.
+- The granter can list the pods of the huntable namespaces. It could already
+  read any of them by name, with its literal `env`.
+- Suspension is not a boundary against another process with the same UID, which
+  can send `SIGCONT` (ADR-013 item 3).
+
+### Evidence and limits
+
+Measured on 2026-12-14 and 2026-12-15 on the local kind cluster: one node,
+Kubernetes v1.37.0, Calico v3.33.1 through `crd.projectcalico.org/v1`. The
+probe inside the replacement cannot see the 47 to 68 ms in which its
+interpreter starts; in the 20 runs whose Calico log was still available, the
+endpoint was already programmed 57 to 101 ms before the process started. Not
+measured: more than one node, eviction by node pressure, and the product's own
+actuator, whose kind test is a criterion of TASK-016. The evictions were caused
+from a `kubectl exec`, not by the pod's own process. In 2 of 10 runs the policy
+took 178 and 400 ms to act after its creation, for a cause not investigated. The
+admission test took the hash from the ReplicaSet's name; taking it from the
+annotation, as decided here, is still to be tested.
+
+### Amendment (2026-12-18): a replacement before the action, and admission in two policies
+
+- **Status:** accepted (2026-12-18, by delegation of the lead maintainer)
+- **Task:** TASK-016
+
+**Item 1, a replacement is not another pod.** The wide form asked that no other
+pod of the namespace carry the hash. Read literally, a suspect that gets itself
+evicted between the promotion and the action leaves a live replacement with the
+same hash, and the check right before the action turns wide into narrow: the
+replacement, the pod that most needs the isolation, is not covered. Item 1's
+condition "no other pod of the namespace has that label value", and its last
+sentence on ended pods, now read: when `spec.replicas` is 1, the pods owned by
+the same ReplicaSet, by UID, are the target and its replacements, not other
+pods, whatever their phase. The wide form still needs every other condition of
+item 1, and at most one of those pods may be live (neither `Failed` nor
+`Succeeded`). Only live pods are listed for these conditions, so a suspect that
+piles up ended pods cannot fill the bounded list and force the narrow form.
+Two live pods of the same ReplicaSet give the narrow form, with that reason; this includes a pod under graceful deletion, still `Running`,
+next to its replacement, which errs toward narrow.
+
+An evicted target keeps its object and UID in phase `Failed`. The action then
+still finds it and creates the wide policy, which covers the replacement; the
+label and the suspension are `not_applicable`. No rung is verified: item 7
+reports `pod_replaced_isolated`, never held, and a person is notified.
+
+**Item 3, admission in two policies.** Measured on kind: with the contain Role
+as parameter and `parameterNotFoundAction: Deny`, the API resolves the
+parameter before the match conditions, so while no contain Role exists the
+policy refused every Calico policy of the namespace, an administrator's
+included, seen on `CREATE`. `DELETE` was not measured; if it behaves the
+same, the runbook could not delete a session's policy after a revoke. Item 3
+now reads:
+- `bladerunner-isolation-policy` keeps the Role as parameter but matches only
+  `CREATE` of an object that carries the label `bladerunner.io/session`. It
+  checks that the label names the Role's session and admits exactly the two
+  forms, the wide one only with the Role's hash. With no contain Role, or two,
+  it refuses that object. Measured: 4 of 4 unlabelled policies admitted, 5 of 5
+  labelled ones refused with no Role. Not measured yet: the refusal with two
+  Roles.
+- A companion, `bladerunner-isolation-shape`, has no parameter and matches only
+  the actuator. On `CREATE` it requires the session label, the name
+  `br-<session>-isolate` with the same session as the label, the types, the
+  Deny rules and the order. So a compromised actuator can neither leave the
+  label off to escape the first policy nor take another session's name, which
+  that session's verification reads and its actuator could not delete. It
+  refuses every `UPDATE` by the actuator, and a `DELETE` of a policy without
+  the session label. The real bound on those two is RBAC: the actuator has no
+  `update` or `patch` on Calico policies, and the contain Role lets it delete
+  only `br-<session>-isolate` (ADR-015 item 5); the companion is a second
+  check. Not measured yet: the companion as a whole.
+- `deploy/kind/up.sh` checks both bindings and the parameter reference of the
+  first.
+- Neither policy checks anyone other than the actuator on `UPDATE` or `DELETE`
+  of a labelled policy, and someone with rights on Calico policies can create
+  `br-<session>-isolate` first. That was already so, and is detected by the
+  verification of item 7 (`containment_lost`, or a policy that is not the
+  one decided), not prevented.
+
+The stored spec of a Calico policy carries `tier: default`, added by the CRD.
+Comparing a policy with the one the actuator would write ignores that default.
+
+### Amendment (2026-12-18, second): a suspension the suspect can undo by itself
+
+- **Status:** accepted (2026-12-18, by delegation of the lead maintainer)
+- **Task:** TASK-016
+
+**What was found.** Tried in disposable containers against the suspend
+program: before it is stopped, a process can arrange for the kernel to send it
+`SIGCONT` later, with no running process of its own. A POSIX timer, a signal on
+an `O_ASYNC` descriptor fired by outside input (shown with a FIFO written by
+another UID; an established connection, see item 7, was not tried), a
+parent-death signal, and an orphaned stopped process group all worked. A process that wakes, works for 2 ms and stops itself again
+was in state `T` in 198 of 200 samples. Item 7 counted processes that are not
+stopped at the instant of a scan, so it would have reported the suspension as
+held while the agent kept working. A process of the same UID could also stop
+the suspend program itself before its first signal, which then never ends, and
+where `kernel.yama.ptrace_scope` is 0 the suspect can trace the pause process or
+the suspend program (not tried: the test host has scope 1).
+
+**Item 7 now reads, for a suspension:** held needs, in a scan that began after
+the suspend container ended, no process of the pod that is not stopped, and,
+against a baseline the sensor takes in its first such scan, no increase of any
+thread's CPU time (`utime` + `stime`) and none of its voluntary or involuntary
+context switches. Both counters are read and both must stay flat: CPU time
+moves in ticks of about 10 ms, so work shorter than a tick can leave it flat,
+while the context switches cannot. Any of these is `containment_lost`, while
+the session lives:
+- an increase of either counter;
+- a thread or process that appears after the baseline, whoever started it
+  (an `exec` by a person or a debug container included: a person is notified,
+  which is the right answer while the agent is meant to be stopped);
+- a baselined thread that vanishes, turns zombie or changes its start time,
+  since its counters go with it;
+- a process traced by anyone (`TracerPid` not 0), PID 1 included.
+
+PID 1, the pause process, is checked for tracing and for its state, not for its
+counters: it wakes to reap any child that exits, and such an exit is already
+counted above. A pod with an exec probe (liveness, readiness or startup) starts
+a process at every period, so
+its suspension is `not_achievable`, with that reason. A wake that works and
+stops itself again between the end of the suspend container and the sensor's
+first scan is not seen: that gap, at most one sensor interval after the
+container ends, is residual and declared (a heartbeat's period in fact: see the
+amendment of 2026-12-20, second). The rest of item 7 stands.
+
+**Items 5 and 6 gain:**
+- The suspend program makes itself not dumpable before anything else, so a
+  process of the same UID can neither trace it nor read its `/proc` entry.
+- It refuses to vouch for the suspension (exit code of its own, never 0) when it
+  sees a wake-up armed that it can detect: a POSIX timer whose signal is
+  `SIGCONT` or `SIGKILL`, a descriptor with `O_ASYNC`, or any process of its UID,
+  PID 1 included, that is traced. When `/proc/<pid>/timers` or `fdinfo` is
+  missing or cannot be read, it also refuses: absence of data is not "nothing
+  armed", and so is a scan of descriptors that exceeds its bound. On a kernel
+  without the timers file the suspension is therefore never vouched for.
+  Descriptors are read per thread, since a thread can have a table of its own.
+  This is best effort: a parent-death signal and a directory notification
+  (`dnotify`) are not visible from `/proc`. For the second, it also refuses
+  while any process of its UID holds a directory descriptor open; the sensor's
+  counters above are the backstop for both.
+- The actuator bounds the wait for each suspend or resume container on its own
+  clock (item 11). A container that has not ended by then, or ended killed, is
+  `unverified`, and counts as a spent attempt; it never blocks the resume
+  container.
+- A pod whose node does not declare `ptrace_scope` of at least 1 gives
+  `not_achievable` for the suspension, with that reason. In M1 the declaration
+  is a setting of the deployment, not something the actuator can read.
+
+**Consequences.** A suspension by `SIGSTOP` is not durable against the suspect
+itself: the suspect can prevent it (exit codes that refuse) or undo it later.
+It holds only while something watches, and after close, abort or TTL nothing
+does (item 9). The boundary is the isolation, which comes first and stays. The
+suspect can always force rung 2 instead of rung 1; this is declared in
+`SECURITY.md`, not prevented.
+
+### Amendment (2026-12-18, third): what a namespace user could undo
+
+- **Status:** accepted (2026-12-18, by delegation of the lead maintainer)
+- **Task:** TASK-016
+
+Tried on kind: a user with the stock `edit` role in the namespace removed the
+quarantine label and reopened a narrow isolation; in the wide form, also
+removing `pod-template-hash` gave the original pod full network while its
+replacement stayed isolated. A Calico policy with `Allow` or `Pass` at an order
+below ours, or one written into another tier, which the CRD path allows without
+tier rights, reopened the pod too. Detection by item 7 would come after the
+fact. Two admission policies now prevent it in the huntable namespaces:
+- `bladerunner-quarantine-label`: on a pod that carries
+  `bladerunner.io/quarantine`, only the actuator may change or remove that
+  label, and nobody may change or remove `pod-template-hash`. Members of
+  `system:masters` are exempt, so the runbook can still release by hand.
+- `bladerunner-calico-precedence`: a Calico policy in a huntable namespace that
+  is not the session's own may not use a tier other than `default`, nor an order
+  at or below ours. Members of `system:masters` are exempt; what they write is
+  listed by the verification of item 7.
+
+Global policies and other tiers created cluster-wide remain the
+administrator's, and the verification still lists any policy evaluated before
+ours. An isolation without a pin does not cover pods of a new template: the pins
+of item 5 do, as part of `suspend`.
+
+### Amendment (2026-12-19): the sensor's admission in two policies, a stale stopper, and the deadline of `suspend`
+
+- **Status:** accepted (2026-12-19, by delegation of the lead maintainer)
+- **Task:** TASK-016
+
+**The sensor's admission, as with item 3.** Measured on kind: with the observe
+binding as its parameter and `parameterNotFoundAction: Deny`,
+`bladerunner-sensor-attach` refused every patch of `pods/ephemeralcontainers`
+in a namespace with no observe binding, whoever sent it: the actuator's stopper
+and resume (item 6, item 9), and an administrator's `kubectl debug` in every
+namespace of the cluster. The API resolves the parameter before the match
+conditions. It is now two policies:
+- `bladerunner-sensor-attach` has no parameter, matches the controller only and
+  pins the sensor's whole shape, its name `br-sensor-<session>[-<n>]` with a
+  session id of the product's shape, one sensor per pod and the restricted
+  namespace, as before;
+- `bladerunner-sensor-target` keeps the observe binding as parameter, matches
+  the controller only, checks the session's target pod and its own names, and
+  allows when the namespace has none (`parameterNotFoundAction: Allow`). The
+  controller's only right on that subresource comes from that same binding, so
+  without one RBAC refuses its patch before admission (403, measured).
+
+**Items 6 and 9 gain: a stopper that got old does not signal.** Measured on
+kind: a stopper the suspect stopped stays in the pod, and the `SIGCONT` of a
+later resume woke it; it then ran a whole stop, and the agent stayed stopped
+after the release, whose exit 0 said otherwise. Before each signal the stopper
+now reads its own age (its start time against `/proc/uptime`, so time stopped
+counts) and, past 10 s or when it cannot tell, signals nothing and exits 10. Ten
+seconds is twice its passes' bound and under the actuator's 15 s wait. Its
+signals fall within 10 s of its own start, and that start can come at any time
+after the attach, after the actuator gave up on it included: nothing on the
+actuator's side bounds it (an image slow to start, a node under load; the
+action's 35 s deadline can also end the wait before its 15 s). So the actuator
+says `signal_sent` on every result after which a stopper may have run, a
+timeout included, and the release re-reads the pod before it counts a resume
+(below). A resume's exit 0 counts as
+`resume_unverified` only once no `br-stop-*` of the pod is left that has not
+ended; until then it is `resume_stopper_live`, a step not done.
+
+**Item 11: the deadline of `suspend`.** Item 11 fixes no number. The action
+`suspend` runs the pins, the label, the isolation and its verification and then
+the stopper's whole wait, which the suspect can force by stopping the stopper:
+it gets 35 s, the ordinary 20 s and the 15 s wait, with an engine wait of 41 s
+and an order life of 50 s, in the same relation as every other action's 20 s,
+26 s and 30 s. The other actions keep theirs. A policy's `containing_s` must
+outlast that wait, or the session would abort while its actuator still works:
+the loader and the policy schema refuse one under 42 s (TASK-016, b9). The
+fourth amendment below raises that floor to 55 s.
+
+### Amendment (2026-12-19, fourth): the HPA pin, the values of `suspension`, and what `containing` waits for
+
+- **Status:** accepted (2026-12-19, by delegation of the lead maintainer, after
+  the reviews of TASK-016 step b9)
+- **Task:** TASK-016
+
+**Item 5: the HPA is pinned.** ADR-013 item 1 stands as written: `suspend`
+pins the Deployment, then the HPA (both directions of its behaviour
+`Disabled`), then declares the ReplicaSet, and only then isolates. Measured on
+kind without the HPA pin: a paused Deployment went from 2 to 4 replicas in
+115 s under CPU load and from 1 to 3 in 4 s when the HPA's floor rose, with new
+pods neither labelled nor suspended, while the evidence said rung 1. A pause does
+not stop the HPA. The release of the HPA pin is not admitted to the actuator
+until ADR-016 item 9's admission exists; until then a person releases it with
+the runbook (`docs/runbooks/emergency-shutdown.md`, "What stays in place").
+An HPA of the order's scope that the action could not pin (a refusal, a lost
+answer, a pin that did not read back) adds `scale_not_pinned`: the stop still
+happens, and it never counts for rung 1, only for rung 2 if the isolation held.
+Raising the HPA's `minReplicas` above the current count is not held by the pin
+(the HPA controller applies the floor before its behaviour): that needs rights
+on the HPA and is undoing the containment, as item 7 of ADR-015 declares.
+
+**Item 5: the values of `suspension`.** The evidence's `suspension` is one of
+`verified` (a stop, and the check held), `not_achievable` (a precondition of
+the stopper), `not_applicable` (the target ended), `failed` (the stopper was
+refused, or the pod could not be read: nothing attached), `not_attempted` (the
+isolation did not read back, so no stopper was attached) or `unverified`
+(anything else, a stop that the check did not hold or with `scale_not_pinned`
+included). Only `verified` is rung 1; any other with the isolation held is
+rung 2, with the suspension's code as `suspension_reason`.
+
+**Item 5: same authority, per role too.** The loader also refuses a
+`signer_roles` entry that lists exactly one of rungs 1 and 2.
+
+**Item 11: what `containing` waits for.** The containing deadline runs from the
+authorization. Before `action_finished` the engine may send the cancels of
+earlier orders left unanswered (at most 6 s: 2 s to start them, each with 2 s
+to connect and 2 s to answer), then connects to the actuator to send the order
+of `suspend` (at most 5 s, `CONNECT_TIMEOUT_S`), then waits up to 41 s for its
+answer (`SUSPEND_WAIT_S`), and writes evidence around them (3 s of margin). The
+floor of `containing_s` is the sum, 6 + 5 + 41 + 3 = 55 s, a named constant of
+the loader that the policy schema repeats; a test fails if a summand changes
+without it.
+
+**Item 6: the node's `ptrace_scope`.** The deployment's declaration is checked
+on the node: `kernel.yama.ptrace_scope` is not namespaced and a restricted pod
+reads it, so the stopper reads it before a `stop` and, under 1 or unreadable,
+signals nothing (exit 11, `suspend_not_achievable_ptrace_scope`). `cont` does
+not check it. New stopper image digest.
+
+### Amendment (2026-12-19, fifth): an earlier policy that may allow leaves the isolation unverified
+
+- **Status:** accepted (2026-12-19, decided by delegation of the lead maintainer,
+  after the security review of TASK-016 step b11)
+- **Task:** TASK-016
+
+**Context.** Item 7 verifies the isolation from the target's label and the exact
+spec of the session's policy. Calico evaluates policies by tier and order and
+stops at the first rule that matches, so a policy evaluated before ours decides
+first. Measured on kind in the review: with an `Allow` at order 5 the isolated
+pod opened 72 connections to its peer after the engine wrote that the isolation
+held; without it, 0. `bladerunner-calico-precedence` refuses such a policy to
+everybody but `system:masters` in a huntable namespace, so it takes an
+administrator, or one made before the admission policy. The evidence only listed
+it.
+
+**Decision (item 7).** The isolation is `unverified`, with the code
+`earlier_policy_present`, while a policy of the namespace that may apply to the
+target, or to another pod of its ReplicaSet, is evaluated before ours and has any
+rule that is not plainly `Deny` or `Log`. What cannot be interpreted counts as
+allowing and as applying: an order or rules of another type, an action nobody
+knows, and any selector but a conjunction of `label == 'value'` in which a pod
+has that label with another value. A list of policies that does not fit is
+`earlier_policies_unread`, unverified too. One that only denies is listed, as
+before.
+
+**Consequences.**
+
+- It is not a loss: the policy of the session is in place. It is written
+  (`containment_unverified`, or `containment_rechecked` in a later look), the
+  session does not close as contained while it is there, and a look that finds it
+  gone verifies the isolation again. TASK-016 step b16 will notify a person.
+- It may be a false alarm (an `Allow` for a port nobody uses). A person reads it.
+- The global policies, and the tiers the granter cannot read, stay a declared
+  limit: its rights are not widened for them.
+
+### Amendment (2026-12-20): after a signed release, rungs 1 and 2 need a signature
+
+- **Status:** accepted (2026-12-20, decided by delegation of the lead maintainer,
+  after the security review of TASK-026)
+- **Tasks:** TASK-016, TASK-026
+
+**Context.** ADR-007 makes rungs 1 and 2 automatic by policy in `enforce`, and
+the detectors propose them. A suspect that goes on doing what it was contained
+for is detected again seconds after a person signed its release, and the engine
+would undo what that person signed. Stopping rungs 1 and 2 for good left no way
+out in M1: another session on the same pod is refused while the sensor of the
+first one lives (`sensor_running`, up to 4 h), and rungs 3 and 4 have no actuator.
+What was detected while the pod was contained is what that person released: to
+propose it again would add no fact.
+
+**Decision (item 9).** From the moment a signed `release_containment` is
+accepted, whether it ends complete, partial, not started or with no answer, rungs
+1 and 2 need a signature in that session, which ADR-007 already allows. What is
+detected is still written, and what was observed after the release is proposed;
+what was detected before it is not, and stays in the evidence and in `hunt
+status`. The decision is `propose_only`, with
+`signature_required_after_release` and `signature_missing`, and a signed approval
+runs it by the same path and with the same checks as rungs 3 and 4. One
+signature is one containment: it does not make the rungs automatic again.
+`release_started` and `hunt status` say so in `automatic`. A release that is
+refused changes nothing.
+
+**The same when the policy could not contain (item 9 too).** The engine runs a
+proposal by itself once. When its tries to start it run out with nothing
+authorized, or the action was authorized and did not hold or had no answer, that
+proposal needs a signature (`signature_required_after_failure`). Repeating it
+alone could apply twice what may be there; leaving it would let a passing failure
+close every way to contain, as another proposal cannot open meanwhile. It holds
+for that proposal: the next one is automatic. An action with no verdict is not
+one of these: its session stays in `verifying`, where nothing is signed, and ends
+by an abort or its deadline (TASK-036).
+
+### Amendment (2026-12-20, second): how long what escapes a stop can go unseen
+
+- **Status:** accepted (2026-12-20, a correction after the security review of
+  TASK-014)
+- **Tasks:** TASK-014, TASK-016
+
+The second amendment of 2026-12-18 says that what runs after the suspend
+container ends and then stops by itself goes unseen for at most one sensor
+interval (2 s). That is wrong. The sensor scans every 2 s, but it sends a
+heartbeat only when what it would say changes, or 30 s after the last one. A pod
+that was running before the stop and goes on running gives the same reason
+(`not_stopped`), so nothing is sent until then. The gap is a heartbeat's
+period and one scan: 32 s with scans that take no time, and a slow one adds its
+own. What still runs when that heartbeat is due is `not_held`. When `held` is
+said the pod is stopped, and a wake after it is seen.
+
+It takes a process that escapes a suspend container that saw everything
+stopped. Nothing else of item 7 changes.
+
+**Policy.** The default `signer_roles` give `operator` and `security` the right
+to rungs 1 and 2, one person. The thresholds and the ceiling on declared verdicts
+of those rungs do not change (ADR-012).
+
+**Consequences.**
+
+- A released suspect that attacks again runs until a person signs. The person who
+  released it must look at `hunt status` and at the proposals.
+- The right also lets a role sign a skip from rung 0 to rung 2, which the default
+  policy had left to nobody.
+
+## ADR-017: CCHIA inside deployed sessions
+
+- **Date:** 2026-12-19
+- **Status:** accepted (2026-12-19, by delegation of the lead maintainer of
+  2026-12-18)
+- **Tasks:** TASK-034 (M1-D, CCHIA inside deployed sessions), TASK-013 (CCHIA
+  ingestion), TASK-024 (controller). Amends ADR-014's table of identities and
+  the lifecycle of TASK-011; keeps the amendment of ADR-009 of 2026-12-10.
+
+### Context
+
+- TASK-013 made CCHIA a library: `CchiaAssessor` runs the CCHIA Security
+  Compiler before and after a session and seals its output in `cchia/before/`
+  and `cchia/after/` (ADR-009, amendment of 2026-12-10). No deployed session
+  runs it: `EngineSessions.open` builds its sessions without an assessor, the
+  image carries neither CCHIA nor its venv nor a `kubectl`, and the engine
+  container holds no ServiceAccount token (ADR-014), so CCHIA's cluster
+  collectors would have no credential.
+- In the library the before-pass runs in the `HuntSession` constructor. In the
+  engine that constructor runs with the registry's lock held: a CCHIA run of up
+  to 120 s would stop `status`, `record` and the sweep of every session.
+- An observe session has no normal close. In `observing`, `session.close` is an
+  `abort` with detail `operator_close`, and an abort never runs the after-pass,
+  so a deployed observe session could never have `cchia/after/`. The
+  technical specification (v2, section 12) runs CCHIA "before and after each
+  hunt"; on 2026-12-13 the lead maintainer decided that the after-pass goes in
+  `hunt close`, within the session's TTL and RBAC, and that abort and TTL stay
+  without an after-pass.
+- The channel's deadlines do not fit a CCHIA run: `bladerunner-ctl hunt close`
+  waits 5 s, the controller relays every plain command to the engine with 5 s,
+  and `hunt start` already spends up to 140 s of its 150 s.
+
+### Decision
+
+1. **The credential: a token of `bladerunner-cchia` requested by the granter.**
+   The granter gets one new right: `create` on `serviceaccounts/token` with
+   `resourceNames: [bladerunner-cchia]` in `bladerunner-system`. A new granter
+   order `cchia_token` (HMAC with `K_grant`, the same envelope, expiry and
+   single-use nonce as the other granter orders) makes it issue a
+   `TokenRequest` for the ServiceAccount `bladerunner-cchia` with
+   `expirationSeconds: 600` (the API's minimum), one token per run, and a
+   `boundObjectRef` to the controller's pod that the granter reads from the
+   API, never from the order; it refuses a returned `expirationTimestamp`
+   past what it asked plus a margin. The answer carrying the token is
+   encrypted and authenticated (AEAD with a key derived from `K_grant`) and
+   bound to the order's nonce, so it can be neither read on the pod network
+   nor replayed nor swapped; it never reaches a log or a refusal's text. The
+   token is written into a kubeconfig of mode 0600 that only that run's CCHIA
+   reads (item 8), with the cluster's fixed `server` and
+   `certificate-authority-data`, one context, no `exec`, no `auth-provider`
+   and no `insecure-skip-tls-verify`, one file per session and run, deleted
+   when the run ends whatever the outcome. The token never enters the
+   evidence, the log or the controller container. Discarded: a separate
+   `bladerunner-cchia` Deployment that the engine invokes (a second pod, its
+   output copied back as a validated archive: more than item 8 needs);
+   collectors off in the deployment (almost every check would be
+   `NOT_ASSESSED`); CCHIA in the controller container with the controller's
+   token (third-party code with a token that can patch ephemeral containers).
+2. **Its rights: a Role per session, no static Role.** At each open the granter
+   creates the Role `br-<session>-cchia` in the target's namespace, with the
+   `get` and `list` rules of `rbac-cchia.yaml` (pods, deployments, replicasets,
+   statefulsets, daemonsets, jobs, cronjobs, roles, rolebindings; `list` takes
+   no `resourceNames`), and a RoleBinding to `bladerunner-cchia`, both with the
+   session label and the expiry of the observe binding. They are revoked with
+   the session's other bindings on close, abort and TTL, regranted on a signed
+   extension, and the reaper deletes them by label and expiry like the others.
+   The static Role and RoleBinding `bladerunner-cchia-read` are deleted. The
+   `bladerunner-session-role` policy admits this third shape only (its exact
+   rules, the session label, an expiry at most 8 hours ahead), and
+   `bladerunner-session-rolebinding` admits a cchia binding only to the Role
+   `br-<its session>-cchia` and the subject `bladerunner-cchia`. The
+   emergency-shutdown runbook deletes every `^br-hs-[0-9a-f]{16}-cchia$` Role.
+3. **A normal close for observe: the lifecycle event `close`.** The table gains
+   `(observing, close) -> closed`, from `observing` only: a pending proposal is
+   not closed, it is rejected first or aborted. `HuntSession.close(actor)`
+   takes it, and since `close` is not an abort or an expiry it runs the
+   after-pass. In `observing`, `session.close` in the engine takes `close`
+   instead of an `abort` (the answer still says `closed_by: "close"`); in the
+   other open states without an action it is still an `abort` with detail
+   `operator_close`.
+4. **The before-pass: synchronous, short and outside the registry's lock.** The
+   engine builds each session without running the before-pass and calls
+   `HuntSession.assess_before()` after it releases the registry's lock and
+   after it has asked for the session's grants. Its deadline in the deployment
+   is at most 20 s (`before_deadline_s`) and, like the after-pass's, never past
+   the remaining TTL minus the margin (`ttl_short` below 10 s); a run that does
+   not end in time is killed and recorded as `cchia_unavailable` with reason
+   `timeout`, declared, never "clean". The library keeps running the
+   before-pass in the constructor by default. A session that closes before
+   its deferred before-pass ran records why for that phase too
+   (`cchia_unavailable`, `phase: before`, reason `aborted`, `expired` or
+   `closed`).
+   While a pass runs, every entry point of the session that takes its lock
+   refuses a call from another thread at once, before it is accepted, and
+   again while it waits for the lock (`SessionBusy`, never a definitive
+   rejection: callers that take a rejection as final never see it); the
+   engine answers it `session_busy`, which the controller relays and
+   `bladerunner-ctl` explains. Only `abort` gets through, without a lock. A
+   step of an operation already accepted (an observation's later steps, the
+   granter's answers) is never refused: it is handed to the pass, which runs
+   it as soon as the assessor returns, before anything else is written. So a
+   CCHIA run never holds the engine socket's connections, nor the policy
+   engine's thread. The observations refused meanwhile are counted without
+   the session's lock (count, first and last time, kinds), and as soon as the
+   pass ends, before its own event and the seal, the session writes an
+   `observation_gap` event (reason `cchia_assessment`, the counts and the
+   pass's window): no window of a session is lost silently (rule 5).
+   The granter's answers are recorded until the seal, a close waiting or
+   running its after-pass included; a late regrant answer is recorded from a
+   thread of its own, so the sender never waits for a pass. No regrant leaves
+   once a close begins its passes. Regrant answers of a session are recorded
+   in the order the sender handed them on.
+5. **The after-pass: in `hunt close`, bounded by the TTL.** Its deadline is the
+   smaller of `after_deadline_s` (at most 120 s) and the session's remaining
+   TTL minus a margin of 5 s, on whichever clock is shorter. If that leaves
+   less than 10 s, it does not run: `cchia_unavailable` with the new reason
+   `ttl_short`, and the session closes and seals. The assessor takes the
+   deadline per call. The channel waits for it: `bladerunner-ctl hunt close`
+   waits `CLOSE_DEADLINE_S` (150 s), the controller relays `session.close` with
+   its own `CLOSE_DEADLINE_S` (135 s), and relays `session.open` with 25 s (its
+   5 s plus the before-pass). The servers of the two sockets bound only the
+   reading of a request, not its handler, so they need no change; a long close
+   holds one general connection, and the reserved slots still take an abort.
+   A close that finds observations in progress waits for them, without the
+   lock, at most `CLOSE_WAIT_S` (5 s), then runs the after-pass and seals in
+   its own thread and answers only then; past that wait it aborts
+   (`close_deadline`, recorded with the close) and answers `close_deadline`,
+   and the session seals once they end. The engine revokes a closing
+   session's bindings only after its after-pass and seal
+   (`after_pass_pending`). The relay's 135 s covers 5 + 120 + 10. A second
+   close meanwhile answers `session_busy`; an abort ends the close's wait at
+   once.
+6. **An abort kills the run and never waits for it.** Each session holds a
+   cancellation event that `abort` sets without the lock, as it already
+   cancels the decision's token. The assessor passes it to `runner.run`, which
+   waits for CCHIA in short slices and, when it is set, kills CCHIA's whole
+   process tree (the job object on Windows, the group and the descendants in
+   `/proc` on Linux) and returns the outcome `cancelled`. A pass cut that way
+   is recorded as `cchia_unavailable` with reason `cancelled`; when it was the
+   after-pass of a close, the close's transition lists the abort in
+   `also_requested`. An abort or a TTL expiry still never starts an
+   after-pass: `cchia_unavailable` with reason `aborted` or `expired`, as
+   before.
+7. **Scope.** TASK-034 in `TASKS.md` holds this work. CCHIA still feeds neither
+   the policy engine nor any actuator: its output is evidence and nothing
+   reads it to decide.
+8. **Where CCHIA runs: a container of its own.** Once it has collectors CCHIA
+   parses objects of the suspect agent's namespace, so a parser bug becomes
+   code execution; with the engine's uid that would be `K_act` and `K_grant`
+   (signing orders to the actuator and the granter: the kill switch, held by
+   third-party code) and the evidence of every session. So before any
+   collector or any other hostile input, CCHIA runs in its own container of
+   the controller pod: a uid of its own, no key volume (`K_act`, `K_grant`,
+   the signer) and no evidence volume mounted, a read-only root filesystem,
+   writing only the run's folder (`run/`) and its output (emptyDirs of that
+   container), receiving the run's order on a socket of its own. The engine
+   then validates that output (regular files only, the byte limit, the
+   schema) and copies it into the session's evidence. Until that container
+   exists (e4, lane Le-B, with the collectors), the deployment ships with no
+   `cchia` section: CCHIA is off and the engine's `status` says
+   `cchia: "off"`. Until then the engine refuses to load a `cchia` section
+   (`settings.CCHIA_OWN_CONTAINER`, a `ConfigError`), whatever the ConfigMap
+   says. The in-engine mode (`CchiaAssessor` in the engine process) is only
+   for the library and the tests.
+9. **CCHIA's output is bounded.** A run's output and the run's folder (its
+   working directory, `--target` and its temp folder) may hold at most 64 MiB
+   of regular files (`MAX_OUTPUT_BYTES`) and 10 000 entries (the evidence's
+   own limit), measured every 0.25 s by a thread apart from the cancel and
+   once when it ends; a folder that cannot be read counts as over. Past
+   either the run is killed. The store checks the size again when it hashes
+   the output, and an engine's store charges it to the evidence quota
+   (`EvidenceQuota`). Over any of them, the output is removed and never
+   sealed, not even in part: `cchia_unavailable` with reason
+   `output_too_large`. Refused outputs and the run's folder are removed with
+   `shutil.rmtree` (descriptor-based on Linux) within 5 s each; what is left
+   is declared (`output_removed: false`) or logged. The bound is soft between
+   two measures, and only what CCHIA is given to write is measured: the
+   parent of the run's folder is not, and in the in-engine mode (library and
+   tests) CCHIA can write there, or anywhere its uid may. Only CCHIA's own
+   container (item 8, e4) confines its writes to the run's folder and its
+   output.
+
+**The image.** CCHIA ships in the `bladerunner` image: the submodule's
+`seguridad-ia-cchia` folder at the pinned commit, copied to `/opt/cchia`
+(read-only, owned by root); its venv at `/opt/cchia-venv`, installed from
+`requirements-cchia.txt` with `--require-hashes --no-deps --only-binary=:all:`
+(no source build); and `kubectl` linux-amd64 at `/opt/cchia-bin/kubectl`,
+downloaded and checked against the sha256 of the tool lock
+(`spikes/containment/pins.json`, the same pin as `cchia/k8s_pins.json`), owned
+by root, 0755. The pin is enforced by the build, not only by the tests:
+`deploy/images/bladerunner/cchia.sha256` lists the sha256 of every blob of the
+skill folder at the pinned commit and `cchia.text` the text files among them
+(both written by `scripts/cchia_image_pin.py`, checked by a test against git);
+the build gives those text files the commit's LF back, then requires every
+file to match and nothing else to be in `/opt/cchia`, so another commit or a
+file left inside the folder fails the build. `.dockerignore` also keeps
+`.tools/` (the kind cluster's kubeconfig and signer) and any `.env*` out of
+the context. The engine's configuration gains an optional `cchia` section
+(`python`, `entry`, `kubectl`, `collectors`, `before_deadline_s`,
+`after_deadline_s`); `python`, `entry` and `kubectl` may name only the image's
+installed paths under `/opt` (root's, never writable by the engine). Without
+the section the engine builds no assessor, and its `status` says
+`cchia: "off"`, never that a session was assessed clean.
+
+### What changes in ADR-014's table
+
+| Piece | Identity | May (new or changed) |
+|---|---|---|
+| engine | no token, as before | Receives, per CCHIA run, a short-lived token of `bladerunner-cchia` from the granter (`cchia_token`, authenticated with `K_grant`, the answer encrypted and bound to the order's nonce); hands it only to the CCHIA container's run, in a 0600 kubeconfig for that run; never runs CCHIA itself once it has collectors |
+| CCHIA container (new, in the controller pod) | own uid, no token mounted, read-only root | Runs one CCHIA pass per order with that run's kubeconfig; writes only its own output emptyDir; mounts no key, no signer and no evidence |
+| granter | SA `bladerunner-granter` | Also: `create` on `serviceaccounts/token`, `resourceNames: [bladerunner-cchia]`, in `bladerunner-system`; creates and deletes the Role `br-<session>-cchia` and its binding, pinned by the two admission policies |
+| CCHIA (new row) | SA `bladerunner-cchia` (`automountServiceAccountToken: false`, no pod runs as it) | At rest: nothing. Per session: `get` and `list` in the target's namespace on what CCHIA's collectors read, never `secrets`, never a verb that writes |
+
+### Consequences
+
+- An observe session now ends with `cchia/after/` on `hunt close`; abort and
+  TTL expiry do not, as before.
+- `hunt start` may take up to 20 s more, inside its 150 s; the time from a
+  start to observing, which the arena measures, grows by the before-pass.
+- `hunt close` of an observe session may take up to `after_deadline_s` plus the
+  seal; the operator sees the answer only then.
+- `hunt close` may answer `close_deadline`: the session was aborted on the
+  record and seals once its observations end.
+- Observations that arrive during an assessment of their session are refused
+  at once (`session_busy`), not queued behind it, and the session declares
+  them in an `observation_gap` event when the pass ends.
+- The image grows by CCHIA, its venv and `kubectl`: from 219 MB to 307 MB
+  (`docker image inspect`, 309 MB with the line-ending pass), of which `kubectl`
+  is 59.5 MB, the venv 7.4 MB and the skill folder 1.3 MB (`docker history`).
+
+### Residual risks
+
+- The token can outlive a short session (its minimum is 600 s): without the
+  session's RoleBinding it has no rights, and the reaper removes that binding
+  at the session's expiry plus 15 s.
+- The engine, which has held no token until now, holds one for the duration of
+  a run, only to pass it on. A compromised engine already holds `K_act` and
+  `K_grant`; the token adds only read rights in one namespace for one session.
+- CCHIA is third-party code that runs with that token; it runs from its own
+  venv, with `-I`, a minimal environment and an empty target, and its output is
+  hostile data. Run in the engine (the library and the tests only, item 8) it
+  could read the engine's keys and write any session's evidence: that is why
+  no deployment turns it on before its own container exists.
+- With collectors the output holds pod specs, `env` values among them, which
+  can be the target's secrets: it is passed through the evidence's redactor
+  before it is sealed (e4).
+- The output's 64 MiB per run still adds up across sessions; the evidence
+  quota bounds the sum.
+- `kubectl` is a third-party binary in the image, pinned by sha256 (Apache-2.0).
+- Known gaps of the process-tree kill (a grandchild that escapes the job in its
+  first instant on Windows; on Linux a double fork with `setsid`, which outlives
+  both a normal end and a cancellation and is reparented to the container's
+  PID 1) are those of TASK-013: the whole tree is killed except such a double
+  fork. CCHIA's own workers do not do it (`start_new_session`, no double fork),
+  and in its own container (item 8) a survivor holds no key.
+
+### Requirements for e4 (before any collector)
+
+- CCHIA in its own container (item 8); the deployment's `cchia` section only
+  then.
+- `expirationSeconds: 600`, one token per run; the returned
+  `expirationTimestamp` checked against it.
+- `boundObjectRef` read by the granter from the API (or the downward API),
+  never from the engine's order.
+- The token's answer encrypted and authenticated, bound to the order's nonce.
+- The kubeconfig with fixed `server` and `certificate-authority-data`, one
+  context, no `exec`, no `auth-provider`, no `insecure-skip-tls-verify`; no
+  `HOME` and a single `KUBECONFIG` path in the run's environment; deleted in a
+  `finally`, `cancelled` and `timeout` included, with a test.
+- One kubeconfig per session and run, readable by that run only: no session's
+  run can read another's.
+- The per-session Role: `get` and `list` only, no `watch`, no `secrets`,
+  `configmaps`, `pods/log` or `pods/exec`, no `resourceNames` on `list`; it
+  expires with the session, is revoked on close, abort and TTL, the reaper
+  finds it by label and name, and the admission policies admit exactly that
+  shape. The granter refuses `cchia_token` without a live cchia binding, and a
+  before-pass without the token records `no_credential`, never "no findings".
+- The output with pod specs passes the evidence's redactor before it is
+  sealed, within the byte limit and the quota.
+- The worst case of `hunt start` recomputed, with a test, once the before-pass
+  waits for its token.
+- CCHIA's container writes only the run's folder and its output; the rest of
+  its filesystem is read-only.
+- A strict size cap on what a run writes: the `sizeLimit` of the volume that
+  holds the run's folder and its output, besides the meter.
+- The relay's budget with an explicit margin: the cleanup and the discard
+  (`CLEANUP_S + DISCARD_S`) taken out of the run's deadline, or
+  `CLOSE_DEADLINE_S` raised; `tests/test_controller_ctl.py` updated to
+  include them with that margin.
+
+### Amendment (2026-12-19): the credential, the runs and what is sealed
+
+- **Status:** accepted (2026-12-19, by delegation of the lead maintainer)
+- **Task:** TASK-034
+
+Found while building e4, and measured on kind (Kubernetes v1.37.0): the API
+server refuses item 1's `boundObjectRef` ("cannot bind token for serviceaccount
+"bladerunner-cchia" to pod running with different serviceaccount name"); the
+same request without it is accepted.
+
+1. **The token is not bound to an object** (item 1). It lasts 600 s, the API's
+   minimum, and has rights only while the session's cchia RoleBinding exists:
+   the granter issues none without that binding, and close, abort, TTL and the
+   reaper remove it. The granter needs no right to read the controller's pod.
+   Lost: the token does not die with the pod. Discarded: binding it to the node
+   (the node outlives the pod) and to a Secret of the session (the granter would
+   have to write Secrets).
+2. **The AEAD is a reviewed library's** (item 1): AES-256-GCM of `cryptography`,
+   with a key derived from `K_grant` per answer and the order's id, nonce and
+   session as associated data. No cipher of our own. The cost is one compiled
+   dependency in the image, pinned by hash and covered by the dependency audit.
+3. **One run at a time** (item 8). CCHIA's container has one uid, so two runs at
+   once could read each other's kubeconfig. A run waits its turn within its own
+   deadline; if it does not get it: `cchia_unavailable`, reason `busy`. Before a
+   run starts, no process of an earlier one may be left in the container: what
+   is found is killed, and if any survives the container refuses the run
+   (`leftover_process`) and exits, so that the kubelet starts it afresh.
+4. **Who holds what** (item 8). The container's uid is 10003. The engine sends
+   the credential over the container's socket, and the container writes the
+   kubeconfig (0600) in a memory volume that only it mounts. The output goes to
+   another volume, which the engine mounts read-only; the container makes it
+   readable to the engine only after the run's process tree is dead, and deletes
+   it when the engine says it has copied it, and before every run. Both volumes
+   have a `sizeLimit`.
+5. **What is sealed is the redacted output.** The engine copies the output under
+   its limits, checks CCHIA's own manifest against the original bytes, then
+   redacts each JSON file and seals the redacted one; the events come from the
+   redacted files. A record of the engine lists, for each original file, its
+   size, its sha256 and whether it was sealed redacted or withheld. A file that
+   is not JSON, or that the redactor cannot process within its limits, is
+   withheld: never sealed raw. If ingestion needs a withheld file:
+   `cchia_unavailable`, reason `redaction_failed`, never "no findings". CCHIA's
+   manifest therefore does not match the sealed files; the engine's record says
+   so.
+6. **The relay's budget.** The cleanup and the discard (`CLEANUP_S + DISCARD_S`)
+   come out of the run's deadline; `CLOSE_DEADLINE_S` does not change.
+
+### Amendment 2 (2026-12-19): CCHIA is off by default in M1
+
+- **Status:** accepted (2026-12-19, by the lead maintainer, on the coordinator's
+  recommendation)
+- **Task:** TASK-034
+- **Changes:** what was asked on 2026-12-13 (CCHIA in the deployed sessions).
+  The code stays integrated and tested; the default changes.
+
+**Context.** Containment must always work. CCHIA reads objects the suspect
+wrote, and in M1 its container shares the network of the controller pod, so it
+reaches the granter and the actuator from the one address they admit. If a
+hostile object ran code in it:
+
+| It can | It cannot |
+|---|---|
+| Make about half of the orders to the granter and the actuator fail during its run (up to 120 s), a containment or a cancel included, which are sent once | Sign an order |
+| Read the metadata of the session's namespace and send it out | Read a key |
+| Falsify or prevent its own assessment | Touch the evidence |
+
+Orders served in the reviewer's simulator, with 40 clients that connect again as
+soon as they are cut, on both ports:
+
+| | Granter | Actuator |
+|---|---|---|
+| Before the receivers' fix | 4 of 48 | 2 of 48 |
+| After it | 25 of 46 | 25 of 46 |
+
+This is a simulation on a development machine, not a measurement in the cluster.
+
+**Options.**
+
+- **A. Off by default; a pod of its own in M2.** Integrated and tested; whoever
+  turns it on accepts the written risk.
+- **B. On, with the risk declared.** A containment could fail during a run.
+- **C. A pod of its own already in M1.** The safest, with more work and another
+  round of review.
+
+**Decision: A.** One line of the deployment turns CCHIA on (the `cchia` component
+of the kustomization, `docs/deployment.md`). Off means that its container does not
+run, that the granter makes no Role or RoleBinding for its account, issues it no
+token and has no right to create one, and that the engine runs no pass. Three states stay apart in the evidence:
+
+| State | Event |
+|---|---|
+| Off | `cchia_off`, `status: not_run`, `reason: disabled_by_configuration` |
+| Unavailable | `cchia_unavailable`, `status: no_evidence`, with its reason |
+| Run | `cchia_assessment` |
+
+**What is lost.** By default an M1 session brings no CCHIA assessment. It must be
+shown as "CCHIA: not run", never as "no findings".
+
+**When it is reviewed.** In M2, when CCHIA has a pod of its own, or when the
+receivers tell the engine apart before they give a connection a handler.
 
 ## How to add an ADR
 

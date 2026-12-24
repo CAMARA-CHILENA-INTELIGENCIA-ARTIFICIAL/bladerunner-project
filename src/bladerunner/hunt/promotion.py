@@ -17,7 +17,13 @@ an abort), and the result is written under the lock again.
   of the session, like an extension's; the verifier writes ``approval_rejected`` with its code.
 * ``record_contain_grant`` writes the granter's answer to the contain grant the engine asks for
   once, at the promotion (``contain_grant``), with the expiry it asked for and the scope the granter resolved (the target
-  pod, its owners and the isolation policy, ADR-015 item 5): never for an ``observe`` session.
+  pod, its owners and the isolation policy, ADR-015 item 5) and the form of the isolation it
+  decided (ADR-016 item 2): never for an ``observe`` session.
+* ``refuse_promotion`` records a promotion the engine refuses before the signature is checked,
+  as ``promotion_rejected`` with the engine's code (``contain_grant_in_namespace``: another
+  session holds a contain grant in the namespace, ADR-016 item 3).
+* The engine writes ``isolation_form`` and ``replacement_not_covered`` before an action that
+  isolates (``hunt.engine_gate``); their types are reserved here with the contain grant's.
 * ``record_contain_regrant`` writes the granter's answer to each regrant of that contain grant
   (a signed extension, ``contain_regrant``), with the new expiry and, for a grant, the scope. A
   regrant never moves the scope; a refused one leaves contain to end at its old expiry.
@@ -29,7 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, NoReturn, TypeVar
 
 from bladerunner.hunt.lifecycle import Event, State
@@ -45,7 +51,16 @@ if TYPE_CHECKING:
 
 # What a promotion verifier returns: the principals that signed, or None if it was not accepted.
 PromotionVerifier = Callable[["SessionInfo", str, "ApprovalRequest"], "tuple[str, ...] | None"]
-PROMOTION_TYPES: Final = ("mode_promoted", "promotion_rejected", "contain_grant", "contain_regrant")
+# What the engine writes of the isolation form before an action that isolates (ADR-016 items 2
+# and 4): the form, and for the narrow one what the isolation does not cover.
+ISOLATION_TYPES: Final = ("isolation_form", "replacement_not_covered")
+PROMOTION_TYPES: Final = (
+    "mode_promoted",
+    "promotion_rejected",
+    "contain_grant",
+    "contain_regrant",
+    *ISOLATION_TYPES,
+)
 # The granter's answer to the contain grant asked for at the promotion.
 CONTAIN_ANSWERS: Final = frozenset({"granted", "refused", "unknown"})
 _OUTCOME_MAX: Final = 64
@@ -74,8 +89,11 @@ class _Promotion:
         _info: SessionInfo
         _expires_at: datetime
         _transitions: int
+        _position: State
 
-        def _run(self, operation: Callable[[], T], rejection: type[Exception]) -> T: ...
+        def _run(
+            self, operation: Callable[[], T], rejection: type[Exception], *, wait: bool = False
+        ) -> T: ...
         def _current(self) -> State: ...
         def _apply_ttl(self) -> None: ...
         def _advance(
@@ -140,23 +158,40 @@ class _Promotion:
             if self._current() is State.CLOSED:
                 raise PromotionRejected(SESSION_CLOSED)
 
+    def refuse_promotion(self, reason: str, actor: str) -> NoReturn:
+        """Record that the engine refused the promotion for ``reason`` (a fixed code), within the
+        caps of rejections, and raise ``PromotionRejected``. Nothing changes."""
+        _session._require_text("actor", actor)
+        if type(reason) is not str or not _session._is_name(reason):
+            raise ValueError("reason must be an identifier code")
+        recorded = _session._recordable(actor)
+        self._run(lambda: self._reject_promotion(reason, recorded), PromotionRejected)
+        raise PromotionRejected(reason)  # pragma: no cover - _reject_promotion raised it
+
     def record_contain_grant(
         self,
         answer: str,
         outcome: str,
         expires_at: int,
         scope: Mapping[str, object] | None = None,
+        isolation: Mapping[str, object] | None = None,
     ) -> str:
         """Write the granter's answer to the contain grant asked for at the promotion, once.
 
         ``answer`` is ``granted``, ``refused`` or ``unknown`` (the wait ran out); ``outcome`` is
         the sender's code; ``expires_at`` the expiry the grant asked for, when contain ends unless
         a regrant moves it; ``scope`` what a grant names, as the granter answered it (read by
-        ``policy.remote.read_grant_answer``), only with ``granted``. Only for a promoted session:
+        ``policy.remote.read_grant_answer``), only with ``granted``, and so is ``isolation``, the
+        form of the isolation the granter decided. Only for a promoted session:
         ``PromotionRejected`` otherwise.
         """
         payload = self._contain_payload(answer, outcome, expires_at, scope)
-        return self._run(lambda: self._contain_grant(payload), PromotionRejected)
+        if isolation is not None:
+            if answer != "granted" or not isinstance(isolation, Mapping):
+                raise ValueError("an isolation form comes with a grant only")
+            payload["isolation"] = json.loads(json.dumps(dict(isolation)))
+        # The answer to a promotion already accepted: it waits for a CCHIA pass (fix round 2).
+        return self._run(lambda: self._contain_grant(payload), PromotionRejected, wait=True)
 
     def record_contain_regrant(
         self,
@@ -168,7 +203,27 @@ class _Promotion:
         """Write the granter's answer to a regrant of the contain grant until ``expires_at``,
         as ``record_contain_grant`` does, for each signed extension of a promoted session."""
         payload = self._contain_payload(answer, outcome, expires_at, scope)
-        return self._run(lambda: self._contain_regrant(payload), PromotionRejected)
+        return self._run(lambda: self._contain_regrant(payload), PromotionRejected, wait=True)
+
+    def record_contain_regrants(
+        self, take: Callable[[], Sequence[tuple[str, str, int, Mapping[str, object] | None]]]
+    ) -> int:
+        """Write the regrant answers ``take`` gives (answer, outcome, expiry, scope), each as
+        ``record_contain_regrant`` does, in its order and from one step. ``take`` is called
+        inside the step, so the answers several threads queued are written in the order they were
+        queued, whichever thread's step runs first (N-8); a step that finds none writes nothing.
+        Returns how many it wrote. ``PromotionRejected`` if the session no longer takes them, and
+        ``ValueError`` for a malformed one: what ``take`` gave is then not written. An
+        ``EvidenceError`` while writing one leaves the answers written before it written, and
+        the rest not."""
+
+        def step() -> int:
+            payloads = [self._contain_payload(*answer) for answer in take()]
+            for payload in payloads:
+                self._contain_regrant(payload)
+            return len(payloads)
+
+        return self._run(step, PromotionRejected, wait=True)
 
     def _contain_payload(
         self, answer: str, outcome: str, expires_at: int, scope: Mapping[str, object] | None
@@ -248,7 +303,9 @@ class _Promotion:
             raise PromotionRejected("contain is only granted to a promoted session")
         if self._contain_recorded:
             raise PromotionRejected("the contain grant was recorded already")
-        if self._current() is State.CLOSED:
+        # Where the session really is, not ``_current()``: a close waiting for its observations or
+        # running its after-pass has not sealed, and the binding exists until the revoke (R3-I1).
+        if self._position is State.CLOSED:
             raise PromotionRejected("the session is closed")
         citation = self._write(_session._SESSION, "contain_grant", dict(payload))
         self._contain_recorded = True
@@ -257,7 +314,7 @@ class _Promotion:
     def _contain_regrant(self, payload: Mapping[str, object]) -> str:
         if not self._promoted:
             raise PromotionRejected("contain is only regranted to a promoted session")
-        if self._current() is State.CLOSED:
+        if self._position is State.CLOSED:  # as ``_contain_grant``
             raise PromotionRejected("the session is closed")
         return self._write(_session._SESSION, "contain_regrant", dict(payload))
 

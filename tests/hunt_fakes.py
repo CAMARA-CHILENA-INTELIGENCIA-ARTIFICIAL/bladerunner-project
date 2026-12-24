@@ -235,11 +235,15 @@ class EngineDriver:
         self.actor = actor
         self.decision: FakeDecision | None = None
         self.held = False
+        self.action = "suspend"  # of the last proposal: draft_for's by default
 
     def propose(self, draft: ProposalDraft | None = None, **options: Any) -> ProposalRecord:
-        return self.session.open_proposal(
-            draft or draft_for(self.session), actor=self.actor, binding=self.binding, **options
+        draft = draft or draft_for(self.session)
+        record = self.session.open_proposal(
+            draft, actor=self.actor, binding=self.binding, **options
         )
+        self.action = draft.action
+        return record
 
     def make(self, view: EngineView, **changes: Any) -> FakeDecision:
         """A decision for ``view``, MAC'd with the binding unless ``mac`` is given."""
@@ -296,16 +300,34 @@ class EngineDriver:
             settlements=settlements,
         )  # fmt: skip
 
+    def _action(self) -> str:
+        """The action of the session's current proposal, else of the last one proposed here."""
+        proposal = self.session.engine_view(self.binding).proposal
+        return self.action if proposal is None else str(proposal.action)
+
     def finish(
         self, decision: FakeDecision | None = None, *, ok: bool = True, detail: str = "done"
     ) -> State:
+        """``action_finished``; for ``suspend``, a stopper that may have signalled."""
+        signal = True if self._action() == "suspend" else None
         return self.session.engine_finish(
-            self.binding, self._current(decision), actor=self.actor, ok=ok, detail=detail
+            self.binding,
+            self._current(decision),
+            actor=self.actor,
+            ok=ok,
+            detail=detail,
+            signal_sent=signal,
         )
 
     def verified(self, decision: FakeDecision | None = None, *, held: bool = True) -> State:
+        """``containment_verified``; for ``suspend``, at rung 1 with a suspension that held, or
+        at rung 1 failed."""
+        reached: dict[str, Any] = {}
+        if self._action() == "suspend":
+            suspension = "verified" if held else "unverified"
+            reached = {"rung": 1, "suspension": suspension, "reason": "suspend_stopped"}
         state = self.session.engine_verified(
-            self.binding, self._current(decision), actor=self.actor, held=held
+            self.binding, self._current(decision), actor=self.actor, held=held, **reached
         )
         self.held = held
         return state

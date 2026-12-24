@@ -28,7 +28,7 @@ from bladerunner.hunt.session import (
     Scope,
     TransitionRejected,
 )
-from bladerunner.policy.doubles import make_spies
+from bladerunner.policy.doubles import SpyActuator, make_spies
 from bladerunner.policy.engine import (
     ENGINE_ACTOR,
     EngineError,
@@ -77,6 +77,11 @@ def signed_policy(
         lines.append(f'{principal} namespaces="{sshsig.NAMESPACE}" {public[0]} {public[1]}\n')
     (folder / "allowed_signers").write_text("".join(lines), encoding="utf-8")
     return load_policy(folder)
+
+
+def signed_rig(tmp_path: Path, keys: dict[str, Path], **options: Any) -> Rig:
+    """A rig whose policy knows the test signers."""
+    return Rig(policy=signed_policy(tmp_path, keys), keys=keys, **options)
 
 
 class Rig:
@@ -136,6 +141,15 @@ class Rig:
         self.session.apply(Event.PREPARE, actor="alice")
         self.session.apply(Event.SENSORS_READY, actor="alice")
         self.seen = self.session.record("netflow", "observation", {"bytes_out": 10_000_000})
+
+    def run_signed(self) -> Any:
+        """Execute the open proposal with a signature: after a failure it is the only way."""
+        record = self.session.current_proposal
+        assert record is not None
+        approval = self.approval(record, "carol@security")
+        decision = self.engine.decide(record.proposal_id, [approval])
+        assert self.engine.execute(decision, [approval]).decision_id == decision.decision_id
+        return decision
 
     def proposal(self, rung: int = 1, **changes: Any) -> Proposal:
         fields: dict[str, Any] = {
@@ -588,7 +602,7 @@ def test_execute_calls_the_one_actuator_with_a_capability_after_its_evidence() -
     decision = rig.engine.decide(record.proposal_id)
     result = rig.engine.execute(decision)
     assert (result.decision_id, result.action, result.ok, result.detail) == (
-        decision.decision_id, ActionName.SUSPEND, True, "spy_ok",
+        decision.decision_id, ActionName.SUSPEND, True, "suspended_and_isolated",
     )  # fmt: skip
     assert seen == [decision.decision_id]
     ((method, order),) = rig.spies[ActionName.SUSPEND].calls
@@ -598,7 +612,7 @@ def test_execute_calls_the_one_actuator_with_a_capability_after_its_evidence() -
     assert (finished["event"], finished["ok"], finished["result"]) == (
         "action_finished",
         True,
-        "spy_ok",
+        "suspended_and_isolated",
     )
     assert rig.session.state is State.VERIFYING
 
@@ -1037,6 +1051,12 @@ def test_verify_records_what_the_checker_says() -> None:
             "action": "suspend",
             "target_uid": UID,
             "held": True,
+            "isolation_code": "isolation_policy_in_place",
+            "notes": ["established_connections_may_persist"],
+            "isolation": "verified",
+            "suspension": "verified",
+            "suspension_reason": "suspend_stopped",
+            "next": {"rung": 2, "action": "isolate_network"},
         }
     ]
 
@@ -1047,11 +1067,10 @@ def test_the_caller_never_passes_the_result_of_verify() -> None:
     assert list(inspect.signature(PolicyEngine.verify).parameters) == ["self", "decision"]
 
 
-@pytest.mark.parametrize("answer", [False, 1, "yes", None])
-def test_only_a_true_answer_holds(answer: Any) -> None:
+def test_a_containment_that_does_not_hold_goes_back_to_the_proposal() -> None:
     rig = Rig()
     decision = executed(rig)
-    rig.checker.answers[decision.decision_id] = answer
+    rig.checker.answers[decision.decision_id] = False
     result = rig.engine.verify(decision)
     assert result.held is False
     assert result.state is State.PROPOSAL
@@ -1059,7 +1078,7 @@ def test_only_a_true_answer_holds(answer: Any) -> None:
 
 def test_a_checker_that_fails_says_nothing_held(caplog: pytest.LogCaptureFixture) -> None:
     class Failing:
-        def check(self, order: Any) -> bool:
+        def check(self, question: Any) -> Any:
             raise RuntimeError("probe down")
 
     rig = Rig(checker=Failing())
@@ -1095,17 +1114,19 @@ def test_verify_of_a_closed_session_is_refused() -> None:
         rig.engine.verify(decision)
 
 
-def test_a_failed_containment_retries_the_same_rung_unsigned() -> None:
-    rig = Rig()
+def test_a_failed_containment_is_tried_again_at_the_same_rung_with_a_signature(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
+    rig = signed_rig(tmp_path, approval_keys)
     decision = executed(rig)
     rig.checker.held = False
     rig.engine.verify(decision)
     assert rig.session.state is State.PROPOSAL
-    retry = rig.engine.decide(decision.proposal_id)
-    assert retry.outcome is Outcome.EXECUTE
+    alone = rig.engine.decide(decision.proposal_id)
+    assert alone.outcome is Outcome.PROPOSE_ONLY
+    assert alone.reasons == ("signature_required_after_failure", "signature_missing")
     rig.checker.held = True
-    rig.engine.execute(retry)
-    assert rig.engine.verify(retry).held
+    assert rig.engine.verify(rig.run_signed()).held
 
 
 def test_retrying_a_failed_signed_skip_needs_a_new_signature(
@@ -1118,7 +1139,13 @@ def test_retrying_a_failed_signed_skip_needs_a_new_signature(
     signed_policy(tmp_path, approval_keys)
     folder = tmp_path / "policies"
     document = json.loads((folder / "policy.json").read_text(encoding="utf-8"))
-    document["signer_roles"]["security"] = [2, 3, 4, "extend_ttl"]
+    document["signer_roles"]["security"] = [
+        1,
+        2,
+        3,
+        4,
+        "extend_ttl",
+    ]  # rungs 1 and 2 alike (Lb9 I3)
     (folder / "policy.json").write_text(json.dumps(document), encoding="utf-8")
     rig = Rig(policy=load_policy(folder), keys=approval_keys)
     record = skip_to(rig, 2)
@@ -1142,10 +1169,12 @@ def test_retrying_a_failed_signed_skip_needs_a_new_signature(
     assert len(rig.calls()) == 2
 
 
-def test_continue_hunt_only_after_a_containment_that_held() -> None:
+def test_continue_hunt_only_after_a_containment_that_held(
+    tmp_path: Path, approval_keys: dict[str, Path]
+) -> None:
     from bladerunner.policy.engine import DecisionRefused
 
-    rig = Rig()
+    rig = signed_rig(tmp_path, approval_keys)
     decision = executed(rig)
     with pytest.raises(DecisionRefused, match="not_held"):
         rig.engine.continue_hunt(decision)
@@ -1154,8 +1183,7 @@ def test_continue_hunt_only_after_a_containment_that_held() -> None:
     with pytest.raises(DecisionRefused, match="not_held"):
         rig.engine.continue_hunt(decision)
     rig.checker.held = True
-    retry = rig.engine.decide(decision.proposal_id)
-    rig.engine.execute(retry)
+    retry = rig.run_signed()
     rig.engine.verify(retry)
     assert rig.engine.continue_hunt(retry) is State.OBSERVING
     with pytest.raises(DecisionRefused, match="not_held"):
@@ -1656,18 +1684,19 @@ def test_a_verify_while_the_actuator_runs_is_refused_and_spends_nothing() -> Non
 
 
 def test_a_verify_inside_the_checker_is_refused() -> None:
+    from bladerunner.policy.doubles import FakeContainmentChecker
     from bladerunner.policy.engine import DecisionRefused
 
     refused: list[str] = []
     pending: list[Decision] = []
 
-    class Reentrant:
-        def check(self, order: Any) -> bool:
+    class Reentrant(FakeContainmentChecker):
+        def check(self, question: Any) -> Any:
             try:
                 rig.engine.verify(pending[0])
             except DecisionRefused as exc:
                 refused.append(exc.reason)
-            return True
+            return super().check(question)
 
     rig = Rig(checker=Reentrant())
     decision = executed(rig)
@@ -1792,3 +1821,191 @@ def test_verify_refuses_when_the_evidence_fails() -> None:
     with pytest.raises(DecisionRefused, match="session_closed"):
         rig.engine.verify(decision)
     assert rig.session.state is State.CLOSED
+
+
+# --- rung 1 as D10 says: what was reached, and what comes next ---------------------------------
+
+
+class Rung1(SpyActuator):
+    """The ``suspend`` action answering what the deployed actuator answers."""
+
+    def __init__(self, ok: bool, detail: str, notes: tuple[str, ...] = ()) -> None:
+        super().__init__(ActionName.SUSPEND, Rung.SUSPEND)
+        self.answer = (ok, detail, notes)
+
+    def _apply(self, order: Any) -> Any:
+        from bladerunner.policy.actuators import ActionResult
+
+        super()._apply(order)
+        ok, detail, notes = self.answer
+        return ActionResult(order.decision_id, ActionName.SUSPEND, ok, detail, notes)
+
+
+NOT_ACHIEVABLE = ("isolation_objects_in_place", "suspend_not_achievable_pid1")
+STOPPED = ("isolation_objects_in_place", "suspend_stopped_pid1_pause", "signal_sent")
+
+
+def rung1_rig(ok: bool, detail: str, notes: tuple[str, ...] = ()) -> Rig:
+    spies = make_spies()
+    spies[ActionName.SUSPEND] = Rung1(ok, detail, notes)
+    rig = Rig(actuators=list(spies.values()))
+    rig.spies = spies
+    return rig
+
+
+def finished(rig: Rig) -> dict[str, Any]:
+    return [t for t in rig.recorder.of_type("transition") if t["event"] == "action_finished"][-1]
+
+
+def test_a_verified_rung_can_be_2_after_a_rung_1_action() -> None:
+    """ADR-016 item 5, D10: the action of rung 1 isolates first; its suspension was not achievable,
+    so what held is rung 2, with the reason. The ladder goes on from 2: rung 3 needs a signature,
+    as it always did."""
+    rig = rung1_rig(True, "isolated_not_suspended", NOT_ACHIEVABLE)
+    decision = executed(rig, 1)
+    result = rig.engine.verify(decision)
+    assert (result.rung, result.action, result.held) == (Rung.ISOLATE, ActionName.SUSPEND, True)
+    assert result.next_step is None
+    assert rig.recorder.of_type("containment_verified") == [
+        {
+            "actor": ENGINE_ACTOR,
+            "decision_id": decision.decision_id,
+            "rung": 2,
+            "action": "suspend",
+            "target_uid": UID,
+            "held": True,
+            "isolation_code": "isolation_policy_in_place",
+            "notes": ["established_connections_may_persist"],
+            "isolation": "verified",
+            "suspension": "not_achievable",
+            "suspension_reason": "suspend_not_achievable_pid1",
+            "next": None,
+        }
+    ]
+    assert rig.session.engine_view(rig.engine._bound()[1]).highest_verified == 2
+    assert rig.engine.continue_hunt(decision) is State.OBSERVING
+    third = rig.engine.decide(rig.engine.propose(rig.proposal(3)).proposal_id)
+    assert third.outcome is Outcome.PROPOSE_ONLY and "signature_missing" in third.reasons
+    assert int(third.eligible) == 3  # no skip: one above the highest verified
+
+
+def test_a_stop_with_its_hpa_not_pinned_is_rung_2_with_the_reason() -> None:
+    """Lb9 security I1: the HPA could scale the Deployment during the session, so a stop with
+    ``scale_not_pinned`` that held is never rung 1: the isolation is what is verified."""
+    notes = ("hpa_pin_failed", "scale_not_pinned", *STOPPED)
+    rig = rung1_rig(True, "suspended_and_isolated", notes)
+    decision = executed(rig, 1)
+    result = rig.engine.verify(decision)
+    assert (result.rung, result.held, result.next_step) == (Rung.ISOLATE, True, None)
+    (verified,) = rig.recorder.of_type("containment_verified")
+    assert (verified["rung"], verified["suspension"], verified["suspension_reason"]) == (
+        2,
+        "unverified",
+        "scale_not_pinned",
+    )
+    assert finished(rig)["signal_sent"] is True
+
+
+def test_a_suspension_that_held_is_rung_1_and_the_next_is_the_idempotent_rung_2() -> None:
+    """D10: rung 1 is verified when the suspension held; then ``continue_hunt`` and rung 2, which
+    finds the isolation in place, is verified in its turn, with no new signature."""
+    rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
+    first = executed(rig, 1)
+    result = rig.engine.verify(first)
+    assert (result.rung, result.held) == (Rung.SUSPEND, True)
+    assert result.next_step == (Rung.ISOLATE, ActionName.ISOLATE_NETWORK)
+    (verified,) = rig.recorder.of_type("containment_verified")
+    assert (verified["rung"], verified["suspension"], verified["next"]) == (
+        1,
+        "verified",
+        {"rung": 2, "action": "isolate_network"},
+    )
+    rig.engine.continue_hunt(first)
+    second = executed(rig, 2)
+    assert not second.requires_signature
+    assert rig.engine.verify(second).rung == Rung.ISOLATE
+    assert rig.session.engine_view(rig.engine._bound()[1]).highest_verified == 2
+
+
+@pytest.mark.parametrize(
+    ("ok", "detail", "notes", "suspension"),
+    [
+        (
+            True,
+            "isolated_not_suspended",
+            ("suspend_not_held_fork_race", "signal_sent"),
+            "unverified",
+        ),
+        (True, "isolated_not_suspended", ("suspend_attach_refused",), "failed"),
+        (True, "isolated_not_suspended", ("suspend_stopper_timeout", "signal_sent"), "unverified"),
+        (True, "isolated_not_suspended", ("suspend_stopped",), "unverified"),
+        (True, "isolation_applied", ("target_ended", "suspend_not_applicable"), "not_applicable"),
+        (True, "spy_ok", (), "unverified"),
+        (False, "partial_isolation_not_in_place", ("suspend_not_attempted",), "not_attempted"),
+        (False, "partial_deadline_exceeded", (), "unverified"),
+        (False, "partial_remote_unanswered", (), "unverified"),
+    ],
+)
+def test_a_rung_1_action_that_did_not_suspend_is_never_verified_at_1(
+    ok: bool, detail: str, notes: tuple[str, ...], suspension: str
+) -> None:
+    """Rule 5 and ADR-016 item 5: only a suspension the actuator saw stop counts for rung 1. An
+    unverified, refused or unknown answer, or one cut half way, is rung 2 at most."""
+    rig = rung1_rig(ok, detail, notes)
+    record = rig.engine.propose(rig.proposal(1))
+    decision = rig.engine.decide(record.proposal_id)
+    rig.engine.execute(decision)
+    result = rig.engine.verify(decision)
+    assert result.rung == Rung.ISOLATE and result.next_step is None
+    (verified,) = rig.recorder.of_type("containment_verified")
+    assert (verified["rung"], verified["suspension"]) == (2, suspension)
+
+
+def test_a_rung_1_action_that_failed_its_check_marks_rung_1_failed() -> None:
+    rig = rung1_rig(True, "suspended_and_isolated", STOPPED)
+    rig.checker.held = False
+    decision = executed(rig, 1)
+    result = rig.engine.verify(decision)
+    assert (result.rung, result.held, result.next_step) == (Rung.SUSPEND, False, None)
+    (verified,) = rig.recorder.of_type("containment_verified")
+    assert (verified["rung"], verified["isolation"], verified["suspension"]) == (
+        1,
+        "not_held",
+        "unverified",
+    )
+    view = rig.session.engine_view(rig.engine._bound()[1])
+    assert (view.highest_verified, view.failed_rung) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    ("ok", "detail", "notes", "sent"),
+    [
+        (True, "suspended_and_isolated", STOPPED, True),
+        (True, "isolated_not_suspended", ("suspend_not_achievable_other_uid", "signal_sent"), True),
+        (True, "isolated_not_suspended", NOT_ACHIEVABLE, False),
+        (True, "isolated_not_suspended", ("suspend_attach_refused",), False),
+        (False, "partial_remote_unanswered", (), True),
+        (False, "canceled_partial", (), True),
+        (False, "contain_not_bound", (), False),
+        (True, "spy_ok", (), True),
+    ],
+)
+def test_the_end_of_a_rung_1_action_says_whether_a_signal_was_sent(
+    ok: bool, detail: str, notes: tuple[str, ...], sent: bool
+) -> None:
+    """For the release (b12): ``signal_sent`` in ``action_finished`` whenever a stopper may have
+    run, also when the rung is 2 (exit 8), and when the actuator's answer is unknown."""
+    rig = rung1_rig(ok, detail, notes)
+    record = rig.engine.propose(rig.proposal(1))
+    rig.engine.execute(rig.engine.decide(record.proposal_id))
+    assert finished(rig)["signal_sent"] is sent
+
+
+def test_only_the_rung_1_action_says_whether_a_signal_was_sent() -> None:
+    rig = Rig()
+    first = executed(rig, 1)
+    assert finished(rig)["signal_sent"] is True  # the spy answers as a suspension that held
+    rig.engine.verify(first)
+    rig.engine.continue_hunt(first)
+    executed(rig, 2)
+    assert "signal_sent" not in finished(rig)

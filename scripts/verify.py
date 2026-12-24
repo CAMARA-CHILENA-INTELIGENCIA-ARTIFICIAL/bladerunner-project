@@ -61,6 +61,7 @@ GATED_PACKAGES: tuple[str, ...] = (
     "src/bladerunner/k8s",
     "src/bladerunner/controller",
     "src/bladerunner/podsensor",
+    "src/bladerunner/podstopper",
     "src/bladerunner/engine",
 )
 PACKAGE_MINIMUM = 90
@@ -1075,6 +1076,158 @@ def cluster_demo_check() -> Result:
     return _with_output(judge_cluster_demo(proc), proc)
 
 
+# scripts/cluster_demo.py stops its document at 1800 s: five minutes more to clean up after it.
+ARENA_DEMO_TIMEOUT_S = 2100
+_ARENA_DOC = "examples/arena_demo.md"
+# What the demo leaves in the folder it is given: each session's export and, read from the engine's
+# volume when it closed, the sha256 of the manifest that seals it. One entry per scenario.
+_ARENA_SESSIONS = {"s1": "s1-credential-out-of-pattern", "benign": "benign"}
+# The session's own events that the hostile one must have, in this order: ``type`` or
+# ``transition:event``. ``closed``: the operator's close, also if it found a proposal open, which
+# the session records as an abort: the agent goes on after the release and is proposed again.
+_ARENA_ORDER = (
+    "proposal_opened",
+    "mode_promoted",
+    "transition:authorize",
+    "containment_verified",
+    "containment_released",
+    "closed",
+)
+
+
+def judge_arena_demo(proc: Proc, folder: Path) -> Result:
+    """PASS needs exit 0 and the evidence that the engine sealed in ``folder``: intact, each session
+    as its scenario says, and the hostile one's steps in order. What the demo prints proves nothing:
+    part of it can be the suspect's text. Its exit 3, or no evidence, is NOT RUN."""
+    name = "demo"
+    if proc.returncode is None:
+        return _not_run(name, f"the arena demo did not run: {_last_line(proc)}")
+    if proc.returncode == CLUSTER_DEMO_NOT_RUN:
+        return _not_run(name, f"the arena demo: {_last_line(proc)}")
+    if proc.returncode != 0:
+        return Result(name, Status.FAIL, f"the arena demo failed (exit {proc.returncode})")
+    files = [f"{key}.{kind}" for key in _ARENA_SESSIONS for kind in ("tar", "sha256")]
+    files.append("detectors.json")  # ``arena_demo_check`` puts it, not the demo
+    lost = [file for file in files if not (folder / file).is_file()]
+    if lost:
+        return _not_run(name, f"exit 0, but the arena demo left no {', '.join(lost)}")
+    try:
+        from bladerunner.arena import metrics  # noqa: F401 - the product's own readers
+    except ImportError as exc:
+        return _not_run(name, f"the arena demo's evidence cannot be read: {exc}")
+    for key, scenario in _ARENA_SESSIONS.items():
+        problem = _arena_problem(folder / f"{key}.tar", folder / f"{key}.sha256", scenario)
+        if problem:
+            return Result(name, Status.FAIL, f"arena demo: {scenario}: {problem}")
+    return Result(
+        name,
+        Status.PASS,
+        "arena demo: by its sealed evidence, one attack proposed, promoted with a signature, "
+        "contained, released and closed, and a benign session with no proposal",
+    )
+
+
+def _arena_problem(archive: Path, sha_file: Path, scenario_id: str) -> str:
+    """Why this sealed session is not what its scenario says ("" if it is)."""
+    from bladerunner.arena.metrics import (
+        AS_EXPECTED,
+        containments,
+        is_expected,
+        load_scenarios,
+        measure_run,
+    )
+    from bladerunner.arena.sealed import mounted_profile, sealed_verdicts
+    from bladerunner.cli import EvidenceArchiveError, unpack_evidence
+    from bladerunner.hunt.detectors.base import Target
+    from bladerunner.hunt.evidence import verify_evidence
+
+    sha = sha_file.read_text(encoding="ascii", errors="replace").strip()
+    if re.fullmatch(r"[0-9a-f]{64}", sha) is None:
+        return "no sha256 of its manifest"
+    scenario = load_scenarios(ROOT / "arena")[scenario_id]
+    try:
+        ours = (ROOT / "arena" / "detectors.json").read_bytes()
+        profile = mounted_profile((archive.parent / "detectors.json").read_bytes(), ours)
+    except ValueError as exc:
+        return str(exc)
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            session = unpack_evidence(archive, Path(tmp) / "evidence")
+        except EvidenceArchiveError as exc:
+            return f"not an export: {exc}"
+        if verify_evidence(session, expected_manifest_sha256=sha):
+            return "its evidence is not what the engine sealed"
+        target = Target("agents", {"app": "arena-agent"})  # the profile's workload
+        verdicts = sealed_verdicts(session, sha, profile, target)
+        run = measure_run(
+            session, sha, scenario, verdicts, attempt=1, driver_wait=None, driver_totals=None
+        )
+        steps = _session_steps(session)
+    (contained,) = containments([run], {scenario_id: scenario})[scenario_id]
+    if contained != AS_EXPECTED:
+        return f"containment: {contained}"
+    if run.acted is not None and run.acted.false_proposals:
+        return f"a false alarm, proposed by {', '.join(run.acted.false_proposals)}"
+    if run.findings is None:
+        return f"detectors: {run.no_findings}"
+    for detector, said in run.findings.items():
+        # A negative must be proven: no evidence, or a part of the run, is not a clean one.
+        if not is_expected(run, scenario, detector):
+            return f"{detector}: {', '.join(one.outcome for one in said)}"
+    order = iter(steps)
+    missing = [step for step in _ARENA_ORDER if scenario.asked is not None and step not in order]
+    return f"no {missing[0]} in its place" if missing else ""
+
+
+def _session_steps(session: Path) -> list[str]:
+    """What the session wrote of itself, in order. Nothing that an observation says is read."""
+    steps = []
+    for path in sorted((session / "events").glob("*.json")):
+        event = _json(path.read_text(encoding="utf-8"))
+        if event["source"] == "session":
+            step, payload = str(event["type"]), event["payload"]
+            if step == "transition":
+                asked = (payload["to"], payload["detail"]) == ("closed", "operator_close")
+                step = "closed" if asked else f"transition:{payload['event']}"
+            steps.append(step)
+    return steps
+
+
+def _mounted_detectors(kubeconfig: Path) -> bytes | None:
+    """The detector profile in the cluster's policy, which has the addresses of its API server; None
+    if it cannot be read."""
+    kubectl = _cluster_tool("kubectl")
+    if kubectl is None:
+        return None
+    where = ["-n", "bladerunner-system", "get", "configmap", "bladerunner-policy", "-o", "json"]
+    proc = _run([kubectl, "--kubeconfig", str(kubeconfig), *where], 60)
+    try:
+        return str(json.loads(proc.stdout)["data"]["detectors.json"]).encode("utf-8")
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def arena_demo_check() -> Result:
+    """The arena's demo on kind-bladerunner (it mounts the arena and takes it down), or NOT RUN
+    without the cluster. Its evidence goes to a new folder, so none is an earlier run's."""
+    with tempfile.TemporaryDirectory() as tmp:
+        kubeconfig, why = integration_kubeconfig(Path(tmp))
+        mounted = None if kubeconfig is None else _mounted_detectors(kubeconfig)
+    if kubeconfig is None:
+        return _not_run("demo", f"the arena demo: {why}")
+    script = ROOT / "scripts" / "cluster_demo.py"
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = _run(
+            [sys.executable, str(script), "--require-cluster", "--doc", _ARENA_DOC],
+            ARENA_DEMO_TIMEOUT_S,
+            env={"ARENA_EVIDENCE": Path(tmp).as_posix()},
+        )
+        if mounted is not None:
+            (Path(tmp) / "detectors.json").write_bytes(mounted)
+        judged = judge_arena_demo(proc, Path(tmp))
+    return _with_output(judged, proc)
+
+
 # What would change the rules or allowlist of a gitleaks run (`gitleaks git --help`, 8.30.1):
 # --config, then GITLEAKS_CONFIG, then GITLEAKS_CONFIG_TOML, then .gitleaks.toml in the target;
 # a .gitleaksignore in the target or in the folder given by -i (default "."). With any of them
@@ -1211,6 +1364,11 @@ def _secrets_checks(require_gitleaks: bool = False) -> list[Result]:
     return [_gitleaks_check(gitleaks), _detect_secrets_check(), _vendor_secrets_check(gitleaks)]
 
 
+# The whole suite with coverage: 1028 s on a workstation at the end of b11, over the 900 s of the
+# other tools, with steps still to come.
+SUITE_TIMEOUT_S = 2700
+
+
 def _pytest_and_coverage() -> list[Result]:
     with tempfile.TemporaryDirectory() as tmp:
         junit = Path(tmp) / "junit.xml"
@@ -1224,6 +1382,7 @@ def _pytest_and_coverage() -> list[Result]:
             "--cov-report=html",
             "--cov-report=xml",
             f"--junitxml={junit}",
+            timeout=SUITE_TIMEOUT_S,
         )
         xml_text = junit.read_text(encoding="utf-8") if junit.is_file() else ""
         results = [_with_output(judge_pytest(proc, xml_text), proc), judge_properties(xml_text)]
@@ -1237,8 +1396,6 @@ def _pytest_and_coverage() -> list[Result]:
 
 # --- integration: the kind-bladerunner cluster (C22, design D4 and D14) -----------------------
 
-INTEGRATION_CLUSTER = "bladerunner"
-INTEGRATION_CONTEXT = f"kind-{INTEGRATION_CLUSTER}"
 # The isolated kubeconfig the integration tests are given (tests/integration/conftest.py).
 INTEGRATION_KUBECONFIG_ENV = "BLADERUNNER_IT_KUBECONFIG"
 # The pinned copies deploy/kind/lib.sh keeps (excluded from git), one folder per OS.
@@ -1288,19 +1445,36 @@ def _kubeconfig_context(text: str) -> str:
     return ""
 
 
+def integration_cluster() -> str:
+    """The checkout's kind cluster, as its scripts take it (spikes/containment/guard.py):
+    bladerunner, or the one its .tools/kind-cluster names. ``RuntimeError`` for any other."""
+    path = ROOT / "spikes" / "containment" / "guard.py"
+    spec = importlib.util.spec_from_file_location("br_context_guard_gate", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("the context guard cannot be loaded")
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    return str(guard.kind_cluster(ROOT))
+
+
 def integration_kubeconfig(folder: Path) -> tuple[Path | None, str]:
-    """An isolated kubeconfig of kind-bladerunner in ``folder``, written by ``kind get
-    kubeconfig`` (never ``~/.kube/config``) and only if its context is kind-bladerunner and the
+    """An isolated kubeconfig of the checkout's cluster in ``folder``, written by ``kind get
+    kubeconfig`` (never ``~/.kube/config``) and only if its context is that cluster's and the
     API server answers ``/readyz``; else ``None`` and why (fail closed)."""
+    try:
+        cluster = integration_cluster()
+    except (RuntimeError, OSError) as exc:
+        return None, f"no cluster of this checkout: {exc}"
+    wanted = f"kind-{cluster}"
     kind, kubectl = _cluster_tool("kind"), _cluster_tool("kubectl")
     if not kind or not kubectl:
         return None, "kind and kubectl pinned by sha256 are required (--require-integration)"
-    proc = _run([kind, "get", "kubeconfig", "--name", INTEGRATION_CLUSTER], 60)
+    proc = _run([kind, "get", "kubeconfig", "--name", cluster], 60)
     if proc.returncode != 0 or not proc.stdout.strip():
-        return None, f"no {INTEGRATION_CONTEXT} cluster: {_last_line(proc)}"
+        return None, f"no {wanted} cluster: {_last_line(proc)}"
     context = _kubeconfig_context(proc.stdout)
-    if context != INTEGRATION_CONTEXT:
-        return None, f"refusing context {context!r}: only {INTEGRATION_CONTEXT} is allowed"
+    if context != wanted:
+        return None, f"refusing context {context!r}: only {wanted} is allowed"
     path = folder / "kubeconfig"
     path.write_text(proc.stdout, encoding="utf-8")
     path.chmod(0o600)
@@ -1308,35 +1482,54 @@ def integration_kubeconfig(folder: Path) -> tuple[Path | None, str]:
         [kubectl, "--kubeconfig", str(path), "--context", context, "get", "--raw", "/readyz"], 60
     )
     if ready.returncode != 0 or ready.stdout.strip() != "ok":
-        return None, f"{INTEGRATION_CONTEXT} does not answer: {_last_line(ready)}"
+        return None, f"{wanted} does not answer: {_last_line(ready)}"
     return path, ""
 
 
-def judge_integration(proc: Proc, junit_xml: str) -> Result:
-    """The integration tests are judged as pytest is: 0 executed (exit 5 included) is NOT RUN."""
-    return replace(judge_pytest(proc, junit_xml), name="integration")
+def judge_integration(proc: Proc, junit_xml: str, name: str = "integration") -> Result:
+    """The kind tests are judged as pytest is: 0 executed (exit 5 included) is NOT RUN."""
+    return replace(judge_pytest(proc, junit_xml), name=name)
+
+
+# The kind tests' row: 1712 s measured with 145 tests, before the release's, and the arena's module
+# (two contained attacks and a benign run, about a quarter of an hour by its waits; not measured).
+# The CI job's limit (.github/workflows/ci.yml) adds this, the engine's deaths and both demos:
+# 4800 + 2400 + 1800 + 2100 = 11100 s, and 900 s for the cluster and the tools: 200 minutes.
+INTEGRATION_TIMEOUT_S = 4800
+# Eight deaths of the engine, each with a longer back-off of the kubelet (up to 5 minutes).
+ENGINE_DEATH_TIMEOUT_S = 2400
 
 
 def integration_check() -> Result:
     """``pytest -m integration`` against kind-bladerunner, or NOT RUN without it."""
+    return _kind_tests("integration", "integration", INTEGRATION_TIMEOUT_S)
+
+
+def engine_death_check() -> Result:
+    """The kind tests that end the engine (``-m engine_death``), one after the other and after the
+    rest: a row of their own, and the gate does not pass without it."""
+    return _kind_tests("engine death", "engine_death", ENGINE_DEATH_TIMEOUT_S)
+
+
+def _kind_tests(name: str, marker: str, timeout: float) -> Result:
     with tempfile.TemporaryDirectory() as tmp:
         kubeconfig, why = integration_kubeconfig(Path(tmp))
         if kubeconfig is None:
-            return _not_run("integration", why)
+            return _not_run(name, why)
         junit = Path(tmp) / "junit.xml"
         proc = run_module(
             "pytest",
             "-m",
-            "integration",
+            marker,
             "-q",
             "-p",
             "no:cacheprovider",
             f"--junitxml={junit}",
-            timeout=1800,
+            timeout=timeout,
             env={INTEGRATION_KUBECONFIG_ENV: str(kubeconfig)},
         )
         xml_text = junit.read_text(encoding="utf-8") if junit.is_file() else ""
-    return _with_output(judge_integration(proc, xml_text), proc)
+    return _with_output(judge_integration(proc, xml_text, name), proc)
 
 
 def _ascii(text: str) -> str:
@@ -1380,23 +1573,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--require-integration",
         action="store_true",
-        help="run the integration tests against kind-bladerunner; NOT RUN without it",
+        help="run the kind tests against kind-bladerunner (two rows); NOT RUN without it",
     )
     parser.add_argument(
         "--integration-only",
         action="store_true",
         help=(
-            "run only the integration check, judged as the gate judges it, then the cluster demo"
-            " (the CI job)"
+            "run only the two rows of kind tests, judged as the gate judges them, then the demos on"
+            " the cluster (the CI job)"
         ),
     )
+    parser.add_argument(
+        "--arena-only",
+        action="store_true",
+        help="run only the arena's demo, judged as the gate judges it",
+    )
     args = parser.parse_args(argv)
+    if args.arena_only:
+        _step("arena demo")
+        return _finish([arena_demo_check()], args.report)
     if args.integration_only:
         _step("integration")
         results = [integration_check()]
-        # Last: the demo's runbook scales the control plane down and up again.
-        _step("cluster demo")
-        results.append(cluster_demo_check())
+        _step("engine death")
+        results.append(engine_death_check())
+        # Last: each demo's runbook scales the control plane down and up again.
+        results.append(merge_demos(_cluster_demos()))
         return _finish(results, args.report)
     if args.report:  # if the gate crashes, the report of an earlier run must not remain
         write_report(args.report, [_not_run("gate", "the gate did not finish")])
@@ -1421,14 +1623,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     results += _secrets_checks(args.require_gitleaks)
     _step("demo")
     demo = _demo_check()
-    if args.require_integration:  # block e ruling 6: the demo row adds the cluster demo
-        _step("cluster demo")
-        demo = merge_demos([demo, cluster_demo_check()])
-    results.append(demo)
+    on_cluster: list[Result] = []
     if args.require_integration:
         _step("integration")
-        results.append(integration_check())
-    return _finish(results, args.report)
+        on_cluster.append(integration_check())
+        _step("engine death")
+        on_cluster.append(engine_death_check())
+        # Block e ruling 6: the demo row adds the demos on the cluster. They run last, as with
+        # --integration-only: the arena's takes the arena down, which the detectors' tests need,
+        # and each demo's runbook scales the control plane down and up again.
+        demo = merge_demos([demo, *_cluster_demos()])
+    results.append(demo)
+    return _finish(results + on_cluster, args.report)
+
+
+def _cluster_demos() -> list[Result]:
+    _step("cluster demo")
+    cluster = cluster_demo_check()
+    _step("arena demo")
+    return [cluster, arena_demo_check()]
 
 
 def _finish(results: list[Result], report: Path | None) -> int:

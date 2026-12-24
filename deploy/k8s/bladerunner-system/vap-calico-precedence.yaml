@@ -1,0 +1,54 @@
+# Nothing in a huntable namespace is evaluated before a session's isolation (ADR-016, third
+# amendment of 2026-12-18). A Calico network policy (crd.projectcalico.org) created or changed
+# there by anyone but the actuator may not use a tier other than the default one, nor an order at
+# or below the isolation's, 10: one with Allow or Pass at a lower order, or one written into a
+# tier evaluated first (the CRD path checks no tier rights), would reopen an isolated pod. A
+# policy with no order is evaluated last and is admitted. The actuator's own policies are pinned
+# by bladerunner-isolation-shape. Members of system:masters are exempt; what they write, and the
+# global policies and tiers, are the administrator's, which the isolation's verification lists.
+# Kubernetes NetworkPolicies are not matched: Calico places them in the default tier at order
+# 1000. An evaluation error denies (failurePolicy Fail).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bladerunner-calico-precedence
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["crd.projectcalico.org"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["networkpolicies"]
+  matchConditions:
+    - name: not-the-actuator
+      expression: >-
+        request.userInfo.username != 'system:serviceaccount:bladerunner-system:bladerunner-actuator'
+    - name: not-system-masters
+      expression: "!('system:masters' in request.userInfo.groups)"
+  validations:
+    - expression: "!has(object.spec.tier) || object.spec.tier == 'default'"
+      message: a network policy in a huntable namespace stays in the default tier
+    - expression: "!has(object.spec.order) || object.spec.order > 10.0"
+      message: >-
+        a network policy in a huntable namespace has an order above 10, the isolation's, or none
+---
+# One entry per huntable namespace (policies/namespaces.json), as for the Roles of the controller
+# and the granter.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: bladerunner-calico-precedence
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  policyName: bladerunner-calico-precedence
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: ["agents"]

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -30,11 +31,12 @@ from bladerunner.policy.capability import OrderKey
 from bladerunner.policy.doubles import FakeContainmentChecker, make_spies
 from bladerunner.policy.engine import CancelSender, NoContainmentChecker, PolicyEngine
 from bladerunner.policy.grants import GrantSender
-from bladerunner.policy.loader import Policy
+from bladerunner.policy.loader import Policy, load_policy
 from bladerunner.policy.models import Proposal, Verdict
+from tests.detector_events import PROFILE_BYTES
 from tests.hunt_fakes import accept_promotion
 from tests.test_engine_sessions import controller_event
-from tests.test_policy_engine import MemoryNonces, signed_policy
+from tests.test_policy_engine import REPO_POLICIES, MemoryNonces, signed_policy
 from tests.test_policy_grants import with_scope
 
 K_ACT = OrderKey(b"a" * 32)
@@ -44,6 +46,16 @@ UID = "0f6c2b1e-1111-4a2b-9c3d-0123456789ab"
 WHY = "the agent is copying credentials out right now"
 WHY_SHA = hashlib.sha256(WHY.encode("utf-8")).hexdigest()
 ACTION_OF = {1: "suspend", 2: "isolate_network", 3: "revoke_access", 4: "terminate"}
+
+
+# The line of ``containment_active`` of the rig's one containment, while it holds.
+CONTAINED = {
+    "decision_id": "dc-1",
+    "rung": 4,
+    "action": "terminate",
+    "target_uid": "0f6c2b1e-1111-4a2b-9c3d-0123456789ab",
+    "status": "verified",
+}
 
 
 class OperatorRig:
@@ -58,16 +70,22 @@ class OperatorRig:
         run: Callable[[Callable[[], None]], None] | None = None,
         extension_verifiers: Any = None,
         promotion_verifiers: Any = None,
+        releaser: Any = None,
+        granted: Callable[[str], tuple[bool, str]] = lambda action: (True, "granted"),
         max_sessions: int = MAX_SESSIONS,
         **session_options: Any,
     ) -> None:
         self.keys = dict(keys or {})
-        self.policy: Policy = signed_policy(tmp_path, self.keys) if keys else _plain_policy()
+        self.policy: Policy = _kind_policy(tmp_path, self.keys)
         self.root = tmp_path / "evidence"
         self.spies = make_spies()
+        self.releaser = releaser  # what carries a signed release to the actuator
         self.nonces = MemoryNonces()
+        self.granted = granted  # what the granter answers, by action
         self.grants = GrantSender(
-            K_GRANT, URL, post=lambda url, e, t: with_scope(e, (True, "granted"))
+            K_GRANT,
+            URL,
+            post=lambda url, e, t: with_scope(e, self.granted(json.loads(e)["order"]["action"])),
         )
         self.grants.start()
         self.resolver = StaticTargetResolver({("local", "agents", "Pod", "suspect-0"): UID})
@@ -89,6 +107,9 @@ class OperatorRig:
                 return accept_promotion
             return verifier_of(self.policy, self.resolver).promotion_verifier(session)
 
+        def releases(session: Any) -> Any:
+            return verifier_of(self.policy, self.resolver).release_verifier(session)
+
         def factory(parts: EngineParts) -> PolicyEngine:
             verifier = verifier_of(parts.policy, parts.resolver)
             return PolicyEngine(
@@ -100,6 +121,7 @@ class OperatorRig:
                 order_key=K_ACT,
                 cancel_sender=parts.cancel_sender,
                 grant_sender=parts.grant_sender,
+                releaser=self.releaser,
             )
 
         self.sessions = EngineSessions(
@@ -112,6 +134,7 @@ class OperatorRig:
             engine_factory=factory,
             extension_verifiers=extension_verifiers,
             promotion_verifiers=promotion_verifiers or promotions,
+            release_verifiers=releases if self.keys else None,
             max_sessions=max_sessions,
             **session_options,
         )
@@ -124,8 +147,8 @@ class OperatorRig:
     def call(self, op: str, /, **args: object) -> Any:
         return self.handlers[op](args)
 
-    def start(self, mode: str = "enforce", **changes: object) -> str:
-        """Open a session in ``observe``; for ``enforce``, promote it (ADR-015)."""
+    def open_one(self, **changes: object) -> str:
+        """Open a session in ``observe``, its sensors not ready yet."""
         args: dict[str, object] = {
             "namespace": "agents",
             "kind": "Pod",
@@ -136,7 +159,11 @@ class OperatorRig:
             "actor": "alice",
             **changes,
         }
-        session_id = str(self.call("session.open", **args)["session_id"])
+        return str(self.call("session.open", **args)["session_id"])
+
+    def start(self, mode: str = "enforce", **changes: object) -> str:
+        """Open a session in ``observe``; for ``enforce``, promote it (ADR-015)."""
+        session_id = self.open_one(**changes)
         self.call("session.sensors_ready", session_id=session_id)
         if mode == "enforce":
             self.promote(session_id)
@@ -207,10 +234,16 @@ def actions_accepted(rig: OperatorRig, session_id: str) -> list[dict[str, Any]]:
     return [event for event in accepted if event.get("action") != "promote_enforce"]
 
 
-def _plain_policy() -> Policy:
-    from tests.test_policy_engine import POLICY
-
-    return POLICY
+def _kind_policy(tmp_path: Path, keys: Mapping[str, Path]) -> Policy:
+    """The policy as deploy/kind/up.sh mounts it: ``policies/`` with the arena's detector profile,
+    and the signers of ``keys`` if there is any."""
+    folder = tmp_path / "policies"
+    if keys:
+        signed_policy(tmp_path, keys)
+    else:
+        shutil.copytree(REPO_POLICIES, folder, dirs_exist_ok=True)
+    (folder / "detectors.json").write_bytes(PROFILE_BYTES)
+    return load_policy(folder)
 
 
 __all__ = ["FakeContainmentChecker", "OperatorRig", "actions_accepted"]

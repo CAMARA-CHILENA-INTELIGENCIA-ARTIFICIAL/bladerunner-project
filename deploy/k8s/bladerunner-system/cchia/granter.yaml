@@ -1,0 +1,13 @@
+# The granter gives CCHIA's account its read of a session's namespace, and issues its tokens.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bladerunner-granter
+  namespace: bladerunner-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: granter
+          env:
+            - {name: BLADERUNNER_CCHIA, value: "on"}

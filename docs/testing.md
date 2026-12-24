@@ -53,12 +53,32 @@ Thresholds:
 ## Integration and the cluster demo
 
 `python scripts/verify.py --integration-only` (the CI `integration` job) runs the integration
-tests against `kind-bladerunner`, judged as the gate judges them, and then the cluster demo
-(`scripts/cluster_demo.py --require-cluster`) as its own `demo` row. The demo runs last because
-its emergency-shutdown runbook scales the control plane to 0 and back. A `NOT RUN` row in either
-fails the job. `tests/integration/test_without_a_policy_binding_kind.py` deletes one admission
+tests against `kind-bladerunner`, judged as the gate judges them, then those that end the engine as
+an `engine death` row of their own (`tests/integration/test_engine_death_kind.py`: one after the
+other, up to 40 minutes, since the kubelet waits longer after each death), and then the cluster demo
+(`scripts/cluster_demo.py --require-cluster`) and the arena's (`examples/arena_demo.md`, judged by
+its sealed evidence; alone with `--arena-only`) in the `demo` row. The integration row has up to 80
+minutes, and the CI job 200. The demo runs last, in the whole gate with `--require-integration` too,
+because its emergency-shutdown runbook scales the control plane to 0 and back, and the arena's demo
+takes the arena down. The detectors' tests mount the arena themselves (`deploy/kind/arena.sh up`,
+and down when their module ends): `test_arena_kind.py` runs before them and takes it down. A `NOT RUN` row in either
+fails the job, and the gate with `--require-integration`. `tests/integration/test_without_a_policy_binding_kind.py` deletes one admission
 policy binding at a time and restores it; its name sorts after every other module, so it runs
 last.
+
+CCHIA is off in that deployment. The kind tests that need it on are two more groups, which
+the gate neither runs nor counts. Asked for on a deployment with CCHIA off they fail, they are
+never skipped. In this order:
+
+| Group | Deployment | Command |
+|---|---|---|
+| Default, CCHIA off (the gate) | `bash deploy/kind/up.sh` | `python scripts/verify.py --integration-only`, or `python -m pytest -m integration` |
+| The engine's deaths (the gate), after the default ones | the same | `python -m pytest -m engine_death` |
+| CCHIA on | `CCHIA=on bash deploy/kind/up.sh` | `python -m pytest -m cchia_on -s` |
+| From on to off | the same, left on | `python -m pytest -m cchia_turn_off` |
+
+The second prints two measurements (`-s`). The third runs `up.sh` itself and leaves CCHIA off. They
+need CCHIA's virtual environment (`python scripts/cchia_env.py`) and the submodule.
 
 The integration tests signal a pod sensor from a forked child of the `kubectl exec`, after the
 exec has ended: the sensor is its container's main process, and when it dies the runtime kills

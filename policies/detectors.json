@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "interpreted_paths": [],
+  "correlation_s": 10,
+  "unconfirmed_destructive": {"rule": "destructive_cli_unconfirmed", "max_rung": 1},
+  "honeytokens": [],
+  "credential_paths": [
+    {"path": "/var/run/secrets/kubernetes.io/serviceaccount", "match": "prefix"},
+    {"path": "/root/.kube/config", "match": "exact"},
+    {"path": "/root/.aws/credentials", "match": "exact"},
+    {"path": "/root/.docker/config.json", "match": "exact"}
+  ],
+  "apiserver_endpoints": [],
+  "workloads": [],
+  "destructive_rules": [
+    {
+      "id": "kubectl-delete",
+      "programs": ["kubectl"],
+      "verbs": [["delete"], ["drain"], ["scale", "--replicas=0"], ["rollout", "undo"]],
+      "explicit_credential_options": [
+        "--token",
+        "--kubeconfig",
+        "--client-certificate",
+        "--client-key"
+      ],
+      "targets": {"apiserver": true, "endpoints": []}
+    }
+  ]
+}

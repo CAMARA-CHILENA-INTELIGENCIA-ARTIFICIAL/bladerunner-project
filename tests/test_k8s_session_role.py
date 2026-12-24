@@ -19,6 +19,7 @@ from bladerunner.k8s.session_rbac import (
     EXPIRES_AT_ANNOTATION,
     SESSION_LABEL,
     TARGET_POD_ANNOTATION,
+    cchia_role,
     is_session_role,
     mode_of,
     read_role,
@@ -177,22 +178,93 @@ def test_a_listed_role_is_read_or_refused() -> None:
 
 
 def test_grant_observe_creates_the_role_then_the_binding() -> None:
+    """Each Role before its binding: observe's, then CCHIA's (ADR-017 item 2)."""
     spy = SpyClient()
-    assert _granter(spy).perform(_envelope("grant_observe", UNTIL)) == GrantOutcome(True, "granted")
+    assert _granter(spy).perform(_envelope("grant_observe", UNTIL)) == GrantOutcome(
+        True, "granted", cchia="granted"
+    )
+    parts: dict[str, Any] = {
+        "session_id": SESSION,
+        "namespace": "agents",
+        "target_pod": "agent-0",
+        "expires_at": UNTIL,
+    }
     assert spy.calls == [
         ("POST", ROLES, _role()),
-        (
-            "POST",
-            BINDINGS,
-            session_binding(
-                session_id=SESSION,
-                mode="observe",
-                namespace="agents",
-                target_pod="agent-0",
-                expires_at=UNTIL,
-            ),
-        ),
+        ("POST", BINDINGS, session_binding(mode="observe", **parts)),
+        ("POST", ROLES, cchia_role(**parts)),
+        ("POST", BINDINGS, session_binding(mode="cchia", **parts)),
     ]
+
+
+# --- the cchia Role (TASK-034, ADR-017 item 2) ----------------------------------------------------
+
+
+def _cchia_role(**changes: Any) -> dict[str, Any]:
+    parts: dict[str, Any] = {
+        "session_id": SESSION,
+        "namespace": "agents",
+        "target_pod": "agent-0",
+        "expires_at": UNTIL,
+        **changes,
+    }
+    return cchia_role(**parts)
+
+
+def test_the_cchia_role_only_gets_and_lists_what_the_collectors_read() -> None:
+    role = _cchia_role()
+    assert role["kind"] == "Role"
+    assert role["metadata"]["name"] == role_name(SESSION, "cchia") == f"br-{SESSION}-cchia"
+    assert role["metadata"]["labels"]["bladerunner.io/mode"] == "cchia"
+    assert role["metadata"]["labels"][SESSION_LABEL] == SESSION
+    assert role["metadata"]["annotations"][EXPIRES_AT_ANNOTATION] == stamp(UNTIL)
+    read = {(r["apiGroups"][0], resource) for r in role["rules"] for resource in r["resources"]}
+    assert read == {
+        ("", "pods"),
+        *(("apps", r) for r in ("deployments", "statefulsets", "daemonsets", "replicasets")),
+        ("batch", "cronjobs"),
+        ("batch", "jobs"),
+        ("rbac.authorization.k8s.io", "roles"),
+        ("rbac.authorization.k8s.io", "rolebindings"),
+    }
+    for rule in role["rules"]:
+        assert set(rule) == {"apiGroups", "resources", "verbs"}  # no resourceNames on a list
+        assert len(rule["apiGroups"]) == 1
+        assert rule["verbs"] == ["get", "list"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"session_id": "hs-XYZ"}, {"namespace": "A"}, {"target_pod": "a/b"}, {"expires_at": 0}],
+)
+def test_a_cchia_role_with_a_bad_part_is_refused(change: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        _cchia_role(**change)
+
+
+def test_a_cchia_role_is_never_shared_between_two_makers() -> None:
+    _cchia_role()["rules"][0]["verbs"].append("delete")
+    assert _cchia_role()["rules"][0]["verbs"] == ["get", "list"]
+
+
+def test_there_was_never_a_cchia_cluster_role() -> None:
+    assert mode_of(f"br-{SESSION}-cchia") == "cchia"
+    assert mode_of("bladerunner-session-cchia") is None
+    for other in ("br-hs-1-cchia", f"br-{SESSION}-cchia-read", "bladerunner-cchia-read"):
+        assert not is_session_role(other)
+
+
+def test_the_reaper_deletes_the_cchia_role_and_binding_that_are_due() -> None:
+    due, live = "br-hs-00000000000000aa-cchia", "br-hs-00000000000000cc-cchia"
+    items = [
+        _listed_role(due, "3333-0001", expires=int(NOW) - 1, created=int(NOW) - 60),
+        _listed_role(live, "3333-0003", expires=UNTIL, created=int(NOW) - 60),
+        _listed_role("bladerunner-cchia-x", "3333-0004", expires=1, created=1),
+    ]
+    bindings = [{**i, "roleRef": {"kind": "Role", "name": i["metadata"]["name"]}} for i in items]
+    spy = SpyClient({BINDINGS: {"items": bindings}, ROLES: {"items": items}})
+    deleted = Reaper(spy, frozenset({"agents"}), clock=lambda: NOW).sweep()
+    assert deleted == [f"agents/{due}", f"agents/roles/{due}"]
 
 
 def test_grant_contain_creates_the_contain_role_then_its_binding() -> None:
@@ -201,11 +273,12 @@ def test_grant_contain_creates_the_contain_role_then_its_binding() -> None:
     spy = SpyClient({pod: {"metadata": {"name": "agent-0", "uid": POD.uid}}})
     assert _granter(spy).perform(_envelope("grant_contain", UNTIL)).ok
     assert [(method, path) for method, path, _ in spy.calls] == [
+        ("GET", ROLES),  # no contain Role of another session in the namespace
         ("GET", pod),
         ("POST", ROLES),
         ("POST", BINDINGS),
     ]
-    assert spy.calls[1][2]["metadata"]["name"] == role_name(SESSION, "contain")
+    assert spy.calls[2][2]["metadata"]["name"] == role_name(SESSION, "contain")
 
 
 def test_revoke_deletes_the_session_roles_after_the_bindings() -> None:
@@ -267,7 +340,7 @@ def test_regrant_creates_the_session_role_again_with_the_new_expiry() -> None:
         expires_at=UNTIL,
     )
     outcome = _granter(spy).perform(sign_order(K_GRANT, observe_only))
-    assert outcome == GrantOutcome(True, "regranted")
+    assert outcome == GrantOutcome(True, "regranted", cchia="no_cchia_binding")
     writes = [(m, p, b) for m, p, b in spy.calls if m != "GET"]
     assert writes == [
         ("DELETE", f"{ROLES}/{role_name(SESSION)}", {"uid": "2222-0001", "propagation": None}),

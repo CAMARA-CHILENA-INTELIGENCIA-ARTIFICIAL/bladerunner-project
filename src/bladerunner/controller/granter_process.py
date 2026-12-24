@@ -13,7 +13,7 @@ from pathlib import Path
 
 from bladerunner.controller.files import load_order_key
 from bladerunner.controller.processes import ClientFactory, HttpRuntime, _main, in_cluster_client
-from bladerunner.controller.settings import GranterSettings
+from bladerunner.controller.settings import GranterSettings, cchia_switch
 from bladerunner.k8s.granter import Granter
 from bladerunner.k8s.granter import make_server as granter_server
 from bladerunner.k8s.reaper import Reaper
@@ -46,7 +46,7 @@ def build_granter(
     """The granter process: ``K_grant``, its ServiceAccount's client and the reaper."""
     key = (load_key or load_order_key)(Path(settings.k_grant_file))
     client = (client_factory or in_cluster_client)(env)
-    granter = Granter(client, key, namespaces=settings.namespaces)
+    granter = Granter(client, key, namespaces=settings.namespaces, cchia=cchia_switch(env))
     http = HttpRuntime(granter_server(granter, (settings.listen_host, settings.listen_port)))
     return GranterRuntime(http, Reaper(client, settings.namespaces))
 

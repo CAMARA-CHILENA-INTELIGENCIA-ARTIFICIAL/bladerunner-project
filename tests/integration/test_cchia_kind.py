@@ -5,13 +5,16 @@
 only gets and lists in the scope namespace, and with the ``kubectl`` pinned in
 ``scripts/k8s_pins.py``. A session's before-assessment then holds what the collectors read, and
 enters the session's evidence (the ``cchia_assessment`` event and the sealed ``cchia/before``
-files). Without the pin the collectors are refused before CCHIA starts (no evidence, never
-"clean"). In M1-C this runs from the workstation and CI; the deployed image is M1-D."""
+files). Here CCHIA runs from the workstation, as a library; ``test_cchia_on_kind.py`` has the one
+of the deployment. The account holds nothing at rest: a test that reads the cluster opens a
+deployed session first, with CCHIA turned on (``cchia_on``), whose own ``br-<session>-cchia`` Role
+gives the account its reads."""
 
 from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import tempfile
 from collections.abc import Iterator
@@ -28,9 +31,12 @@ from bladerunner.hunt.evidence import EvidenceStore, timeline, verify_evidence
 from bladerunner.hunt.lifecycle import Event
 from bladerunner.hunt.session import HuntSession, Scope
 from tests.hunt_fakes import TEST_POLICY
+from tests.integration import cchia_rig as rig
 from tests.integration.cluster import AGENTS, CONTEXT, ROOT, SYSTEM, Cluster, tool
+from tests.integration.conftest import Pods
+from tests.integration.contain import until
 
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.cchia_on
 
 ACCOUNT = "bladerunner-cchia"
 AS_ACCOUNT = f"system:serviceaccount:{SYSTEM}:{ACCOUNT}"
@@ -124,7 +130,19 @@ def _can_i(cluster: Cluster, verb: str, resource: str, namespace: str | None) ->
     return answer == "yes"
 
 
-def test_the_cchia_account_only_gets_and_lists_in_the_scope_namespace(cluster: Cluster) -> None:
+@pytest.fixture
+def deployed(cluster: Cluster, pods: Pods) -> Iterator[str]:
+    """A session of the deployment, with its CCHIA Role and binding: the account's only rights."""
+    name = f"it-cchia-{secrets.token_hex(3)}"
+    pods.run(name)
+    with rig.session(cluster, name) as session_id:
+        until(lambda: rig.pair(cluster, session_id) == {"role", "rolebinding"}, 30, "cchia's pair")
+        yield session_id
+
+
+def test_the_cchia_account_only_gets_and_lists_in_the_scope_namespace(
+    cluster: Cluster, deployed: str
+) -> None:
     for verb, resource in [("get", "pods"), ("list", "deployments.apps"), ("list", "roles")]:
         assert _can_i(cluster, verb, resource, AGENTS), (verb, resource)
     for verb, resource, namespace in [
@@ -140,10 +158,13 @@ def test_the_cchia_account_only_gets_and_lists_in_the_scope_namespace(cluster: C
         ("list", "clusterroles", None),
     ]:
         assert not _can_i(cluster, verb, resource, namespace), (verb, resource, namespace)
+    rig.close(cluster, deployed)
+    until(lambda: rig.pair(cluster, deployed) == set(), 60, "cchia's pair to go")
+    until(lambda: not _can_i(cluster, "list", "pods", AGENTS), 10, "its right to go")
 
 
 def test_cchia_runs_with_its_collectors_and_its_assessment_enters_the_evidence(
-    cluster: Cluster, tmp_path: Path, private: Path
+    cluster: Cluster, deployed: str, tmp_path: Path, private: Path
 ) -> None:
     config = _config(cluster, private)
     assert runner.pinned_kubectl_sha256() is not None
@@ -165,18 +186,3 @@ def test_cchia_runs_with_its_collectors_and_its_assessment_enters_the_evidence(
     assert verify_evidence(folder, expected_manifest_sha256=session.manifest_sha256) == []
     manifest = json.loads((folder / "manifest.json").read_text("utf-8"))
     assert "cchia/before/assessment.json" in manifest["files"]
-
-
-def test_without_the_pin_the_collectors_are_refused(
-    cluster: Cluster, tmp_path: Path, private: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config = _config(cluster, private)
-    monkeypatch.setattr(runner, "PINS_FILE", tmp_path / "no-pins" / "k8s_pins.json")
-    root = tmp_path / "evidence"
-    session = _hunt(root, config)
-    events = _cchia_events(root, session)
-    assert [(kind, payload["reason"]) for kind, payload in events] == [
-        ("cchia_unavailable", "not_started")
-    ]
-    assert not (root / session.info.session_id / "cchia" / "before").exists()
-    session.apply(Event.ABORT, actor="it-operator")

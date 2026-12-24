@@ -23,6 +23,7 @@ SCOPE: dict[str, Any] = {
     "deployment": {"name": "agent", "uid": "2b5e7f9a-1111"},
     "hpa": None,
     "isolation_policy": f"br-{S1}-isolate",
+    "gitops": {"deployment": "gitops_object_held"},
 }
 
 
@@ -31,8 +32,53 @@ def test_a_grant_answer_with_a_scope_is_read() -> None:
         True,
         "granted",
         SCOPE,
+        None,
+        None,
     )
-    assert read_grant_answer({"ok": True, "detail": "revoked"}) == (True, "revoked", None)
+    assert read_grant_answer({"ok": True, "detail": "revoked"}) == (
+        True,
+        "revoked",
+        None,
+        None,
+        None,
+    )
+
+
+WIDE = {"form": "wide", "hash": "5f8c5f8c", "reason": None}
+NARROW = {"form": "narrow", "hash": None, "reason": "replicas_not_one"}
+
+
+@pytest.mark.parametrize("isolation", [WIDE, NARROW])
+def test_a_grant_answer_with_the_isolation_form_is_read(isolation: dict[str, Any]) -> None:
+    """ADR-016 item 2: the granter's answer carries the form and, for the narrow one, the reason;
+    ``check_isolation`` answers the form alone."""
+    answer = {"ok": True, "detail": "granted", "scope": SCOPE, "isolation": isolation}
+    assert read_grant_answer(answer) == (True, "granted", SCOPE, isolation, None)
+    checked = {"ok": True, "detail": "checked", "isolation": isolation}
+    assert read_grant_answer(checked) == (True, "checked", None, isolation, None)
+
+
+@pytest.mark.parametrize(
+    "isolation",
+    [
+        "wide",
+        {"form": "wide", "hash": "5f8c5f8c"},
+        {"form": "wide", "hash": None, "reason": None},
+        {"form": "wide", "hash": "5f8c5f8c", "reason": "x"},
+        {"form": "narrow", "hash": "5f8c5f8c", "reason": "x"},
+        {"form": "narrow", "hash": None, "reason": None},
+        {"form": "narrow", "hash": None, "reason": "Not A Code"},
+        {"form": "both", "hash": None, "reason": "x"},
+    ],
+)
+def test_anything_else_is_not_an_isolation_form(isolation: object) -> None:
+    with pytest.raises(ValueError):
+        read_grant_answer({"ok": True, "detail": "checked", "isolation": isolation})
+
+
+def test_an_isolation_form_comes_with_an_ok_only() -> None:
+    with pytest.raises(ValueError):
+        read_grant_answer({"ok": False, "detail": "no_contain_role", "isolation": NARROW})
 
 
 def _with(**changes: object) -> dict[str, Any]:
@@ -47,6 +93,7 @@ def _with(**changes: object) -> dict[str, Any]:
         "x",
         _with(extra=1),
         {k: v for k, v in SCOPE.items() if k != "hpa"},
+        {k: v for k, v in SCOPE.items() if k != "gitops"},
         _with(pod=None),
         _with(pod={"name": "Bad Name", "uid": "1"}),
         _with(pod={"name": "agent-0", "uid": "1", "more": "x"}),
@@ -214,6 +261,20 @@ def _contained(granter: Granter, wall: list[float]) -> GrantSender:
     return sender
 
 
+def test_a_regrant_that_reads_other_flux_labels_keeps_what_the_grant_declared() -> None:
+    """Labels come and go on a healthy session: it is the same scope, and the suspension is held to
+    what was declared before it."""
+    other = {**SCOPE, "gitops": {"deployment": "no_sign_of_flux"}}
+    assert other != SCOPE
+    sender = _contained(RegrantGranter(scope=other), [NOW])
+    try:
+        before = sender.contain_scope(S1)
+        assert sender.ask_regrant(S1, UNTIL + 900, wait_s=5) == ("granted", "regranted")
+        assert sender.contain_scope(S1) == before == SCOPE
+    finally:
+        sender.close()
+
+
 def test_a_granted_regrant_keeps_contain_until_the_new_expiry() -> None:
     wall = [NOW]
     granter = RegrantGranter()
@@ -251,6 +312,27 @@ def test_a_refused_regrant_ends_contain_at_the_old_expiry(
         assert sender.contain_granted(S1) is True  # until the old expiry
         wall[0] = float(UNTIL)
         assert sender.contain_granted(S1) is False
+    finally:
+        sender.close()
+
+
+def test_an_unknown_regrant_leaves_contain_unknown_after_the_old_expiry() -> None:
+    """The regrant left and its answer is unknown: contain is granted until the old expiry, and
+    from then until the new one the binding may exist, so it is unknown, never refused. A later
+    refusal tells nothing of the regrant before it."""
+    wall = [NOW]
+    granter = RegrantGranter((False, "api_unreachable"))
+    sender = _contained(granter, wall)
+    try:
+        assert sender.ask_regrant(S1, UNTIL + 1800, wait_s=5) == ("unknown", "api_unreachable")
+        assert sender.contain_answer(S1) == "granted"
+        granter.regrant = (False, "scope_changed")
+        assert sender.ask_regrant(S1, UNTIL + 3600, wait_s=5) == ("refused", "scope_changed")
+        wall[0] = float(UNTIL)
+        assert sender.contain_granted(S1) is False
+        assert sender.contain_answer(S1) == "unknown"
+        wall[0] = float(UNTIL + 1800)  # the latest expiry the binding can have
+        assert sender.contain_answer(S1) == "refused"
     finally:
         sender.close()
 

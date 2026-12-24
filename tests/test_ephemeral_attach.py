@@ -27,6 +27,10 @@ RESTRICTED = {
 }
 
 
+ATTACHED = ("agent", UID, {})  # a pod with no labels
+RUNTIME = {"linux": {"uid": 10001, "gid": 10001, "supplementalGroups": [10001]}}
+
+
 def _pod(**spec: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
         "securityContext": {"runAsUser": 10001, "runAsGroup": 10001, "runAsNonRoot": True},
@@ -36,7 +40,13 @@ def _pod(**spec: Any) -> dict[str, Any]:
         ],
     }
     base.update(spec)
-    return {"metadata": {"name": "agent-0", "uid": UID}, "spec": base}
+    running = {"state": {"running": {}}, "user": RUNTIME}  # as the kubelet reports who runs
+    names = [c["name"] for c in base["containers"] if isinstance(c, dict)]
+    return {
+        "metadata": {"name": "agent-0", "uid": UID},
+        "spec": base,
+        "status": {"containerStatuses": [{"name": name, **running} for name in names]},
+    }
 
 
 class Api:
@@ -79,7 +89,7 @@ class Time:
         self.now += seconds
 
 
-def _attach(api: Api, time: Time | None = None, wait_s: float = 10.0) -> str:
+def _attach(api: Api, time: Time | None = None, wait_s: float = 10.0) -> ephemeral.Attached:
     time = time or Time()
     return ephemeral.attach(
         api,
@@ -95,11 +105,12 @@ def _attach(api: Api, time: Time | None = None, wait_s: float = 10.0) -> str:
 
 def test_the_target_pod_is_read_then_the_uid_tested_patch_is_sent() -> None:
     api = Api(_pod())
-    assert _attach(api) == "agent"  # the pod's first container
+    assert _attach(api).target_container == "agent"  # the pod's first container
     assert [(m, p) for m, p, _ in api.calls] == [
         ("GET", POD_PATH),
         ("GET", NS_PATH),
         ("PATCH", PATCH_PATH),
+        ("GET", POD_PATH),  # who runs, once it is attached
     ]
     ops = api.calls[2][2]
     assert ops == ephemeral.attach_patch(
@@ -108,11 +119,20 @@ def test_the_target_pod_is_read_then_the_uid_tested_patch_is_sent() -> None:
     assert ops[0] == {"op": "test", "path": "/metadata/uid", "value": UID}
 
 
+def test_attach_returns_the_uid_its_patch_tested() -> None:
+    """H5: the uid is the one the patch's ``test`` op carries, never one read afterwards: the API
+    attached to that pod or to none."""
+    api = Api(_pod())
+    attached = _attach(api)
+    assert attached == ephemeral.Attached("agent", UID, {})
+    assert attached.pod_uid == api.calls[2][2][0]["value"]
+
+
 def test_a_refusal_while_the_grant_is_on_its_way_is_tried_again() -> None:
     time = Time()
     api = Api(_pod(), Forbidden(403, "PATCH"), Forbidden(403, "PATCH"), {})
-    assert _attach(api, time) == "agent"
-    assert [m for m, _, _ in api.calls] == ["GET", "GET", "PATCH", "PATCH", "PATCH"]
+    assert _attach(api, time) == ATTACHED
+    assert [m for m, _, _ in api.calls] == ["GET", "GET", "PATCH", "PATCH", "PATCH", "GET"]
     assert time.pauses and all(0 < p <= ephemeral.ATTACH_RETRY_S for p in time.pauses)
 
 
@@ -141,6 +161,16 @@ def test_every_other_failure_is_a_fixed_code(pod: Any, patch: Any, code: str) ->
     with pytest.raises(ephemeral.AttachRefused) as refused:
         _attach(api)
     assert refused.value.code == code
+
+
+def test_a_pod_whose_runtime_identity_is_refused_is_never_patched() -> None:
+    pod = _pod()
+    del pod["status"]["containerStatuses"][1]["user"]
+    api = Api(pod)
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _attach(api)
+    assert refused.value.code == "target_identity_unknown"
+    assert [m for m, _, _ in api.calls] == ["GET"]
 
 
 def test_a_pod_the_patch_refuses_is_never_patched() -> None:
@@ -203,7 +233,7 @@ def test_an_extensions_sensor_is_attached_and_its_state_read_by_its_own_name() -
     assert (
         ephemeral.attach(
             api, "agents", "agent-0", session_id=SID, image=IMAGE, wait_s=1.0, generation=2
-        )
+        ).target_container
         == "agent"
     )
     assert api.calls[2][2][1]["value"][0]["name"] == f"br-sensor-{SID}-2"
@@ -215,9 +245,20 @@ def test_an_extensions_sensor_is_attached_and_its_state_read_by_its_own_name() -
     assert ephemeral.sensor_terminated(pod, SID, 2) is False
 
 
-def _with_sensor(name: str) -> dict[str, Any]:
+def _sensor(name: str, **changes: Any) -> dict[str, Any]:
+    """The sensor's container as the API gives it back: what was sent and the API's defaults."""
+    sent = ephemeral.sensor_container(session_id=SID, image=IMAGE, target_container="agent")
+    defaults = {
+        "resources": {},
+        "terminationMessagePath": "/dev/termination-log",
+        "terminationMessagePolicy": "File",
+    }
+    return {**sent, **defaults, "name": name, **changes}
+
+
+def _with_sensor(name: str, **changes: Any) -> dict[str, Any]:
     pod = _pod()
-    pod["spec"]["ephemeralContainers"] = [{"name": name, "image": IMAGE}]
+    pod["spec"]["ephemeralContainers"] = [_sensor(name, **changes)]
     return pod
 
 
@@ -239,13 +280,23 @@ class LostAnswer(Api):
 
 def test_a_patch_whose_answer_was_lost_is_checked_on_the_pod() -> None:
     api = LostAnswer(_with_sensor(f"br-sensor-{SID}"))
-    assert _attach(api) == "agent"  # it was applied: the sensor runs, so it is attached
-    assert [m for m, _, _ in api.calls] == ["GET", "GET", "PATCH", "GET"]
+    assert _attach(api) == ATTACHED  # it was applied: the sensor runs, so it is attached
+    assert [m for m, _, _ in api.calls] == ["GET", "GET", "PATCH", "GET", "GET"]
 
 
 def test_a_lost_answer_with_no_sensor_on_the_pod_is_a_failure() -> None:
     with pytest.raises(ephemeral.AttachRefused) as refused:
         _attach(LostAnswer(_with_sensor(f"br-sensor-{SID}-1")))
+    assert refused.value.code == ephemeral.REFUSED_FAILED
+
+
+@pytest.mark.parametrize("uid", ["1f2e3d4c-0000-4000-8000-000000000002", None])
+def test_a_lost_answer_is_not_confirmed_by_another_pod(uid: str | None) -> None:
+    """A pod made again under the same name is not the one the patch tested, whatever it holds."""
+    after = _with_sensor(f"br-sensor-{SID}")
+    after["metadata"] = {"name": "agent-0", **({"uid": uid} if uid else {})}
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _attach(LostAnswer(after))
     assert refused.value.code == ephemeral.REFUSED_FAILED
 
 
@@ -297,3 +348,236 @@ def test_the_attach_waits_through_the_grants_first_retries() -> None:
         waited, delay, tries = waited + delay, min(2 * delay, grants.MAX_BACKOFF_S), tries + 1
     assert ephemeral.ATTACH_WAIT_S > waited
     assert grants.GRANT_RETRY_S >= ephemeral.ATTACH_WAIT_S
+
+
+# --- the identity is looked at again once the sensor is attached (security review C-m2) ------------
+
+
+class Changes(Api):
+    """The pod as each read finds it: the one the patch was built from, then the rest in turn."""
+
+    def __init__(self, *pods: Any) -> None:
+        super().__init__(pods[0])
+        self.pods = list(pods)
+
+    def get(self, path: str, query: Any = None) -> dict[str, Any]:
+        if path != NS_PATH and len(self.pods) > 1:
+            self.pod = self.pods.pop(0)
+        elif path != NS_PATH:
+            self.pod = self.pods[0]
+        return super().get(path, query)
+
+
+def _now(*, user: Any = RUNTIME, state: str = "running", image: str | None = None) -> Any:
+    pod = _pod()
+    pod["status"]["containerStatuses"][0] = {"name": "agent", "state": {state: {}}} | (
+        {"user": user} if user else {}
+    )
+    if image is not None:
+        pod["spec"]["containers"][0]["image"] = image
+    return pod
+
+
+def _code_of(api: Api, time: Time | None = None) -> str:
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _attach(api, time)
+    return refused.value.code
+
+
+def _left(api: Api, time: Time | None = None) -> ephemeral.SensorLeft:
+    with pytest.raises(ephemeral.SensorLeft) as left:
+        _attach(api, time)
+    assert left.value.attached == ATTACHED
+    return left.value
+
+
+def test_a_container_that_took_the_sensors_group_meanwhile_is_refused() -> None:
+    api = Changes(
+        _pod(), _now(user={"linux": {"uid": 10001, "gid": 1, "supplementalGroups": [61000]}})
+    )
+    left = _left(api)
+    assert (left.code, left.why) == ("sensor_left_attached", ephemeral.REFUSED_SENSOR_UID)
+    assert not left.later  # who runs is known, and it is not to be read
+
+
+def test_an_image_changed_meanwhile_is_refused_though_its_status_is_still_the_old_one() -> None:
+    api = Changes(_pod(), _now(image="evil@sha256:" + "e" * 64))
+    left = _left(api)
+    assert (left.code, left.why) == ("sensor_left_attached", ephemeral.REFUSED_IDENTITY_UNKNOWN)
+    assert not left.later
+
+
+def test_a_container_restarting_then_is_waited_for() -> None:
+    time = Time()
+    restarting = _now(user=None, state="waiting")
+    api = Changes(_pod(), restarting, TransportError("GET failed: TimeoutError"), _pod())
+    assert _attach(api, time) == ATTACHED
+    assert len(time.pauses) == 2
+
+
+def test_a_container_that_never_says_who_runs_is_refused_after_the_wait() -> None:
+    time = Time()
+    left = _left(Changes(_pod(), _now(user=None, state="waiting")), time)
+    assert (left.code, left.why) == ("sensor_left_attached", ephemeral.REFUSED_IDENTITY_UNKNOWN)
+    assert left.later
+    assert time.now <= 10.0 + ephemeral.ATTACH_RETRY_S
+
+
+def test_a_pod_that_cannot_be_read_again_is_unconfirmed() -> None:
+    """The patch was answered: the sensor is there, and only who runs beside it is not known."""
+    left = _left(Changes(_pod(), TransportError("GET failed: TimeoutError")))
+    assert (left.code, left.why) == ("sensor_left_attached", ephemeral.REFUSED_UNCONFIRMED)
+    assert left.later
+
+
+@pytest.mark.parametrize("gone", [True, False])
+def test_a_pod_gone_or_made_again_after_the_patch_is_not_the_target(gone: bool) -> None:
+    again = _pod()
+    again["metadata"]["uid"] = "1f2e3d4c-0000-4000-8000-000000000002"
+    assert _code_of(Changes(_pod(), NotFound(404, "GET") if gone else again)) == (
+        ephemeral.REFUSED_NOT_FOUND
+    )
+
+
+# --- a sensor left in the pod is confirmed later, never attached twice (security review C-I2) -----
+
+
+def _placed(name: str = f"br-sensor-{SID}", **now: Any) -> dict[str, Any]:
+    pod = _now(**now)
+    pod["spec"]["ephemeralContainers"] = [_sensor(name)]
+    return pod
+
+
+def _confirm(api: Api, left: ephemeral.SensorLeft) -> ephemeral.Attached:
+    return ephemeral.confirm(api, "agents", "target", left)
+
+
+def _left_restarting() -> ephemeral.SensorLeft:
+    return _left(Changes(_pod(), _now(user=None, state="waiting")))
+
+
+def test_a_sensor_left_is_confirmed_by_one_read_and_no_patch() -> None:
+    api = Changes(_placed())
+    assert _confirm(api, _left_restarting()) == ATTACHED
+    assert [call[0] for call in api.calls] == ["GET"]
+
+
+@pytest.mark.parametrize(
+    ("pod", "code", "why", "later"),
+    [
+        (
+            _placed(user=None, state="waiting"),
+            "sensor_left_attached",
+            "target_identity_unknown",
+            True,
+        ),
+        (
+            _placed(image="evil@sha256:" + "e" * 64),
+            "sensor_left_attached",
+            "target_identity_unknown",
+            False,
+        ),
+        (
+            TransportError("GET failed: TimeoutError"),
+            "sensor_left_attached",
+            "attach_unconfirmed",
+            True,
+        ),
+    ],
+)
+def test_a_sensor_left_that_is_still_not_confirmed_stays_left(
+    pod: Any, code: str, why: str, later: bool
+) -> None:
+    with pytest.raises(ephemeral.SensorLeft) as again:
+        _confirm(Changes(pod), _left_restarting())
+    assert (again.value.code, again.value.why, again.value.later) == (code, why, later)
+    assert again.value.before == _left_restarting().before  # the image it is compared with
+
+
+def _made_again() -> dict[str, Any]:
+    pod = _placed()
+    pod["metadata"]["uid"] = "1f2e3d4c-0000-4000-8000-000000000002"
+    return pod
+
+
+@pytest.mark.parametrize(
+    ("pod", "code"),
+    [
+        (NotFound(404, "GET"), "target_not_found"),
+        (_made_again(), "target_not_found"),
+        (_placed(f"br-sensor-{SID}-1"), "attach_failed"),  # another generation's
+        (_now(), "attach_failed"),
+    ],
+)
+def test_a_pod_without_this_sensor_confirms_nothing(pod: Any, code: str) -> None:
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _confirm(Changes(pod), _left_restarting())
+    assert refused.value.code == code and not isinstance(refused.value, ephemeral.SensorLeft)
+
+
+# What a container of the sensor's name can differ in from the one that was sent.
+OTHER_FORMS: list[dict[str, Any]] = [
+    {"image": "evil/forge:1"},
+    {"image": "bladerunner-pod-sensor@sha256:" + "e" * 64},
+    {"targetContainerName": "side"},
+    {"targetContainerName": None},
+    {"command": ["python"]},
+    {"args": ["-c", "print(1)"]},
+    {"env": [{"name": "A", "value": "b"}]},
+    {"tty": True},
+    {"securityContext": {"runAsUser": 10001}},
+]
+
+
+@pytest.mark.parametrize("changes", OTHER_FORMS)
+def test_a_container_with_the_sensors_name_and_another_form_is_not_the_sensor(
+    changes: dict[str, Any],
+) -> None:
+    """Security review C-m4: whoever can patch ephemeral containers could put its own in the place
+    of a patch that never came, and its heartbeats would be the sensor's."""
+    name = f"br-sensor-{SID}"
+    with pytest.raises(ephemeral.AttachRefused) as at_once:
+        _attach(LostAnswer(_with_sensor(name, **changes)))
+    left = _left(LostAnswer(TransportError("GET failed: TimeoutError")))
+    with pytest.raises(ephemeral.AttachRefused) as later:
+        _confirm(Changes(_with_sensor(name, **changes)), left)
+    for refused in (at_once, later):
+        assert refused.value.code == "attach_failed"
+        assert not isinstance(refused.value, ephemeral.SensorLeft)
+
+
+def test_an_attach_whose_answer_was_lost_can_be_confirmed_later() -> None:
+    api = LostAnswer(TransportError("GET failed: TimeoutError"))
+    left = _left(api)
+    assert (left.code, left.why, left.later) == ("attach_unconfirmed", "attach_unconfirmed", True)
+    assert _confirm(Changes(_placed()), left) == ATTACHED
+    with pytest.raises(ephemeral.SensorLeft) as unread:  # still not known to be there
+        _confirm(Changes(TransportError("GET failed: TimeoutError")), left)
+    assert unread.value.code == "attach_unconfirmed"
+    with pytest.raises(ephemeral.AttachRefused) as refused:  # it was never applied
+        _confirm(Changes(_now()), left)
+    assert refused.value.code == "attach_failed"
+
+
+@pytest.mark.parametrize(
+    ("metadata", "known"),
+    [
+        ({"labels": {"app": "arena-agent"}}, {"app": "arena-agent"}),
+        ({}, {}),
+        ({"labels": {f"k{n}": "v" for n in range(64)}}, {f"k{n}": "v" for n in range(64)}),
+        ({"labels": {f"k{n}": "v" for n in range(65)}}, None),
+        ({"labels": ["app"]}, None),
+        ({"labels": {"app": 1}}, None),
+        (None, None),
+    ],
+)
+def test_the_labels_are_the_ones_the_pod_had_or_unknown(metadata: Any, known: Any) -> None:
+    assert ephemeral.pod_labels({"metadata": metadata}) == known
+
+
+def test_the_labels_come_from_the_pod_as_it_was_before_the_patch() -> None:
+    """A suspect that relabels its pod once it is hunted does not choose another pattern."""
+    before, after = _pod(), _pod()
+    before["metadata"]["labels"] = {"app": "arena-agent"}
+    after["metadata"]["labels"] = {"app": "other"}
+    assert _attach(Changes(before, after)).labels == {"app": "arena-agent"}

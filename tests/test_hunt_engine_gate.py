@@ -133,14 +133,15 @@ def test_apply_refuses_every_gated_event_and_records_why(event: Event) -> None:
     with pytest.raises(TransitionRejected):
         gate.session.apply(event, actor="mallory")
     assert gate.session.state is origin
-    gate_name = "a signed promotion" if event is Event.PROMOTE else "the policy engine"
+    signed = {Event.PROMOTE: "a signed promotion", Event.RELEASE: "a signed release"}
+    gate_name = signed.get(event, "the policy engine")
     assert gate.rejections()[-1] == f"{event.value} only goes through {gate_name}"
 
 
 def test_the_gated_events_are_the_ones_of_the_plan() -> None:
     assert {event.value for event in GATED_EVENTS} == {
         "propose", "authorize", "action_finished", "containment_held", "containment_failed",
-        "continue_hunt", "promote",
+        "continue_hunt", "promote", "release",
     }  # fmt: skip
 
 
@@ -528,7 +529,9 @@ def test_a_signed_decision_settles_its_approvals_in_the_same_step() -> None:
     assert gate.recorder.of_type("transition")[-1]["approval_seqs"] == accepted
     assert len(accepted) == 2
     assert nonces.spent == {"n1", "n2"}
-    assert gate.types()[-3:] == ["approval_accepted", "approval_accepted", "transition"]
+    assert gate.types()[-4:] == [
+        "approval_accepted", "approval_accepted", "pre_action_evidence", "transition",
+    ]  # fmt: skip
 
 
 def test_a_signed_decision_without_approvals_is_refused_and_so_is_the_reverse() -> None:
@@ -651,6 +654,10 @@ def test_containment_verified_is_written_before_the_choice() -> None:
             "action": "suspend",
             "target_uid": FAKE_UID,
             "held": True,
+            "isolation": "verified",
+            "suspension": "verified",
+            "suspension_reason": "suspend_stopped",
+            "next": {"rung": 2, "action": "isolate_network"},
         }
     ]
     assert gate.session.engine_view(gate.engine.binding).highest_verified == 1
@@ -897,3 +904,114 @@ def test_a_failure_before_any_call_stays_apply_failed() -> None:
     gate.engine.finish(ok=False, detail="precondition_failed_409")
     gate.session.apply(Event.ABORT, actor="alice")
     assert [e["status"] for e in _active(gate)] == ["apply_failed"]
+
+
+# --- the rung a rung 1 action reached (ADR-016 item 5, D10) ------------------------------------
+
+
+def _verify(gate: Gate, **fields: Any) -> State:
+    decision = gate.engine.decision
+    return gate.session.engine_verified(
+        gate.engine.binding,
+        decision,
+        actor="engine",
+        held=True,
+        **fields,  # type: ignore[arg-type]
+    )
+
+
+def test_a_rung_1_action_that_isolated_and_did_not_suspend_is_recorded_at_rung_2() -> None:
+    gate = Gate().to(State.VERIFYING)
+    _verify(gate, rung=2, suspension="not_achievable", reason="suspend_not_achievable_pid1")
+    assert gate.recorder.of_type("containment_verified") == [
+        {
+            "actor": "engine",
+            "decision_id": "dc-1",
+            "rung": 2,
+            "action": "suspend",
+            "target_uid": FAKE_UID,
+            "held": True,
+            "isolation": "verified",
+            "suspension": "not_achievable",
+            "suspension_reason": "suspend_not_achievable_pid1",
+            "next": None,
+        }
+    ]
+    assert gate.session.engine_view(gate.engine.binding).highest_verified == 2
+    assert gate.engine.continue_hunt() is State.OBSERVING
+
+
+def test_a_rung_1_action_that_held_names_the_idempotent_rung_2_next() -> None:
+    gate = Gate().to(State.VERIFYING)
+    _verify(gate, rung=1, suspension="verified", reason="suspend_stopped")
+    (verified,) = gate.recorder.of_type("containment_verified")
+    assert verified["next"] == {"rung": 2, "action": "isolate_network"}
+    assert gate.session.engine_view(gate.engine.binding).highest_verified == 1
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"rung": 1, "suspension": "not_achievable", "reason": "suspend_not_achievable_pid1"},
+        {"rung": 2, "suspension": "verified", "reason": "suspend_stopped"},
+        {"rung": 3, "suspension": "unverified", "reason": None},
+        {"rung": 0, "suspension": "unverified", "reason": None},
+        {"rung": 2},
+    ],
+)
+def test_the_session_refuses_a_rung_the_action_cannot_have_reached(fields: dict[str, Any]) -> None:
+    gate = Gate().to(State.VERIFYING)
+    with pytest.raises(TransitionRejected):
+        _verify(gate, **fields)
+    assert gate.recorder.of_type("containment_verified") == []
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"rung": 2, "suspension": "held", "reason": None},
+        {"rung": 2, "suspension": "unverified", "reason": "Not A Code"},
+        {"rung": True, "suspension": "unverified", "reason": None},
+    ],
+)
+def test_a_malformed_rung_or_suspension_is_refused_before_the_step(fields: dict[str, Any]) -> None:
+    gate = Gate().to(State.VERIFYING)
+    with pytest.raises((TypeError, ValueError)):
+        _verify(gate, **fields)
+    assert gate.recorder.of_type("containment_verified") == []
+
+
+def test_only_a_rung_1_action_has_a_suspension_or_another_rung() -> None:
+    gate = Gate()
+    gate.engine.propose(draft_for(gate.session, action="isolate_network", rung=2))
+    gate.engine.decide()
+    gate.engine.authorize()
+    with pytest.raises(TransitionRejected):
+        gate.session.engine_finish(
+            gate.engine.binding, gate.engine.decision, actor="engine", ok=True, detail="x",
+            signal_sent=False,
+        )  # fmt: skip
+    gate.engine.finish()
+    for fields in ({"rung": 1}, {"rung": 2, "suspension": "unverified", "reason": None}):
+        with pytest.raises(TransitionRejected):
+            _verify(gate, **fields)
+    assert _verify(gate, rung=2) is State.VERIFYING
+
+
+def test_the_end_of_a_rung_1_action_records_whether_a_signal_was_sent() -> None:
+    gate = Gate().to(State.CONTAINING)
+    gate.session.engine_finish(
+        gate.engine.binding, gate.engine.decision, actor="engine", ok=True,
+        detail="isolated_not_suspended", signal_sent=True,
+    )  # fmt: skip
+    finished = gate.recorder.of_type("transition")[-1]
+    assert (finished["event"], finished["signal_sent"]) == ("action_finished", True)
+
+
+def test_signal_sent_must_be_a_bool() -> None:
+    gate = Gate().to(State.CONTAINING)
+    with pytest.raises(TypeError):
+        gate.session.engine_finish(
+            gate.engine.binding, gate.engine.decision, actor="engine", ok=True, detail="x",
+            signal_sent=1,  # type: ignore[arg-type]
+        )  # fmt: skip

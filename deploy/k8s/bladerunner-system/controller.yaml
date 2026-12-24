@@ -10,6 +10,7 @@
 #   evidence and the cancel sender. No token. It mounts K_act, K_grant and the immutable signer
 #   ConfigMap, serves a Unix socket in the engine-socket emptyDir that answers the controller's
 #   uid only, and mounts the resolver-socket emptyDir read-only to reach the controller.
+# A third, cchia, runs only if kustomization.yaml names the component cchia/ (ADR-017, amendment 2).
 # The policy files are mounted one by one with subPath: a ConfigMap volume serves each key as a
 # symlink, which the policy loader refuses (not a regular file).
 # One replica, recreated rather than rolled, so two controllers never run at once.
@@ -83,6 +84,10 @@ spec:
               subPath: thresholds.json
               readOnly: true
             - name: policy
+              mountPath: /etc/bladerunner/policy/detectors.json
+              subPath: detectors.json
+              readOnly: true
+            - name: policy
               mountPath: /etc/bladerunner/policy/allowed_signers
               subPath: allowed_signers
               readOnly: true
@@ -97,6 +102,10 @@ spec:
             - name: policy
               mountPath: /etc/bladerunner/policy/schema/thresholds.schema.json
               subPath: schema/thresholds.schema.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/detectors.schema.json
+              subPath: schema/detectors.schema.json
               readOnly: true
             # The controller connects to the engine's socket and never writes there.
             - name: engine-socket
@@ -139,6 +148,10 @@ spec:
               subPath: thresholds.json
               readOnly: true
             - name: policy
+              mountPath: /etc/bladerunner/policy/detectors.json
+              subPath: detectors.json
+              readOnly: true
+            - name: policy
               mountPath: /etc/bladerunner/policy/allowed_signers
               subPath: allowed_signers
               readOnly: true
@@ -153,6 +166,10 @@ spec:
             - name: policy
               mountPath: /etc/bladerunner/policy/schema/thresholds.schema.json
               subPath: schema/thresholds.schema.json
+              readOnly: true
+            - name: policy
+              mountPath: /etc/bladerunner/policy/schema/detectors.schema.json
+              subPath: schema/detectors.schema.json
               readOnly: true
             - name: signer
               mountPath: /etc/bladerunner/signer
@@ -193,10 +210,10 @@ spec:
                         fieldPath: metadata.namespace
         - name: controller-config
           configMap:
-            name: bladerunner-controller-config-01f07ced97
+            name: bladerunner-controller-config-6cff100a09
         - name: engine-config
           configMap:
-            name: bladerunner-engine-config-c49cf6ed25
+            name: bladerunner-engine-config-ffc280349d
         - name: signer
           configMap:
             name: bladerunner-signer-5528777952
@@ -207,10 +224,12 @@ spec:
               - {key: policy.json, path: policy.json}
               - {key: namespaces.json, path: namespaces.json}
               - {key: thresholds.json, path: thresholds.json}
+              - {key: detectors.json, path: detectors.json}
               - {key: allowed_signers, path: allowed_signers}
               - {key: policy.schema.json, path: schema/policy.schema.json}
               - {key: namespaces.schema.json, path: schema/namespaces.schema.json}
               - {key: thresholds.schema.json, path: schema/thresholds.schema.json}
+              - {key: detectors.schema.json, path: schema/detectors.schema.json}
         - name: k-act
           secret:
             secretName: bladerunner-k-act  # pragma: allowlist secret - the name of a Secret, not its value

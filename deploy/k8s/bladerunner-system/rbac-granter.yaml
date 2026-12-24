@@ -1,7 +1,8 @@
 # The granter (ADR-014, D5; ADR-015 item 5): in each huntable namespace it creates and deletes
 # the session RoleBindings and the session's Roles: br-<session>-observe (TASK-014, E5: two rules
-# that name the target pod only) and br-<session>-contain (ADR-015: rules that name the target pod,
-# its owners and the session's isolation policy). Never update or patch: a TTL extension deletes
+# that name the target pod only), br-<session>-contain (ADR-015: rules that name the target pod,
+# its owners and the session's isolation policy) and br-<session>-cchia (ADR-017: get and list for
+# CCHIA's collectors). Never update or patch: a TTL extension deletes
 # and creates again (regrant).
 # - roles: escalate is the API's minimum to create a Role with rights the granter does not hold;
 #   holding them instead would let the granter read the log of, attach to and patch every pod of
@@ -15,6 +16,11 @@
 # - pods, replicasets, deployments (get) and horizontalpodautoscalers (list): the reads with which
 #   it resolves what a contain grant names, never from the order (ADR-015 item 5). get on pods
 #   lets it read the literal env of the pods it may hunt (SECURITY.md).
+# - pods and replicasets (list): to decide the form of a session's isolation (ADR-016 items 1
+#   and 2), each list filtered by label and bounded to 500 items; one that does not fit gives the
+#   narrow form. It could already read any of these pods by name.
+# - In its own namespace: nothing as shipped. The component cchia/ adds create on the token of
+#   bladerunner-cchia only (cchia/rbac-granter-token.yaml, ADR-017 item 1).
 # - No cluster role: the namespace-wide bladerunner-session-contain is gone.
 # Declared (SECURITY.md): it can delete other rolebindings and roles of these namespaces, a
 # denial of service, not an escalation.
@@ -34,16 +40,21 @@ rules:
     verbs: ["create", "delete", "get", "list", "escalate", "bind"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get"]
+    verbs: ["get", "list"]
   - apiGroups: ["apps"]
     resources: ["replicasets"]
-    verbs: ["get"]
+    verbs: ["get", "list"]
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["get"]
   - apiGroups: ["autoscaling"]
     resources: ["horizontalpodautoscalers"]
     verbs: ["list"]
+  # To read a containment again, after an action and while its session lives (ADR-016 item 7): the
+  # session's own policy and those of the namespace evaluated before it. It never writes one.
+  - apiGroups: ["crd.projectcalico.org"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

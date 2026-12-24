@@ -52,7 +52,10 @@ exact ``int`` in range (``bool`` is not one), ``namespace`` an RFC 1123 label (c
 ``op``, ``status`` and ``stream`` one of a few names. The decision is taken on the original value,
 never on the kept prefix of a truncated text. Any other text stays untrusted text; a value of
 another JSON type becomes ``None`` with a ``wrong_type`` note (``out_of_range`` for an integer out
-of range). Any other pair is generic: JSON types only, every string untrusted text.
+of range). A time, a flag and a list of records (the processes and connections of ``(pod,
+inventory)``, each record closed and typed the same way) are only that: any other value, a text
+included, becomes ``None`` with a ``wrong_type`` note. Any other pair is generic: JSON types only,
+every string untrusted text.
 
 ``observed_at`` is the sensor's own time stamp, untrusted text of at most 64 characters. The
 schema ``event.v1`` describes normalized events only, never raw payloads.
@@ -117,16 +120,19 @@ class Limits:
 class _Kind:
     """How a field of a registered pair is read."""
 
-    name: str  # text, texts, int, choice, namespace or flag
+    name: str  # text, texts, int, seconds, choice, namespace, flag, bool or records
     low: int = 0
     high: int = 0  # for a choice: the length of its longest name
     choices: frozenset[str] = frozenset()
+    fields: Mapping[str, _Kind] | None = None  # of each record; ``high`` is how many
 
 
 _TEXT = _Kind("text")
 _TEXTS = _Kind("texts")
 _NAMESPACE = _Kind("namespace")
 _FLAG = _Kind("flag")  # exactly ``True`` or ``False``; anything else is ``wrong_type``
+_BOOL = _Kind("bool")  # the same, and a true one says nothing of an argv
+_SECONDS = _Kind("seconds", 0, 10**11)  # a time or a duration: a finite number in range
 
 
 def _int(high: int) -> _Kind:
@@ -139,6 +145,33 @@ _COUNT = _int(2**53 - 1)  # a count of the session, exact in any JSON reader
 def _choice(*names: str) -> _Kind:
     return _Kind("choice", high=max(map(len, names)), choices=frozenset(names))
 
+
+_STATES = (
+    "ESTABLISHED",
+    "SYN_SENT",
+    "SYN_RECV",
+    "FIN_WAIT1",
+    "FIN_WAIT2",
+    "TIME_WAIT",
+    "CLOSE",
+    "CLOSE_WAIT",
+    "LAST_ACK",
+    "LISTEN",
+    "CLOSING",
+    "OTHER",
+)
+
+# What ended the stillness, or why there is none: the pod sensor's codes.
+_STILL = _choice(
+    "context_switches",
+    "cpu_time",
+    "no_process",
+    "not_stopped",
+    "pid1_state",
+    "thread_appeared",
+    "thread_gone",
+    "traced",
+)
 
 _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
     ("pod", "exec"): {
@@ -162,20 +195,7 @@ _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
         "dst": _TEXT,
         "port": _int(65_535),
         "proto": _choice("tcp", "udp", "icmp", "icmpv6", "sctp"),
-        "state": _choice(
-            "ESTABLISHED",
-            "SYN_SENT",
-            "SYN_RECV",
-            "FIN_WAIT1",
-            "FIN_WAIT2",
-            "TIME_WAIT",
-            "CLOSE",
-            "CLOSE_WAIT",
-            "LAST_ACK",
-            "LISTEN",
-            "CLOSING",
-            "OTHER",
-        ),
+        "state": _choice(*_STATES),
         "namespace": _NAMESPACE,
     },
     ("pod", "file"): {
@@ -188,7 +208,55 @@ _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
         "status": _choice("AVAILABLE", "DEGRADED", "UNAVAILABLE"),
         "reason": _TEXT,
     },
+    # What one scan of the pod sensor counted (ADR-016 item 7): the codes are the sensor's.
+    ("pod", "heartbeat"): {
+        "poll_s": _SECONDS,
+        "scan_start": _SECONDS,
+        "complete": _BOOL,
+        "partial": _choice("process_cap", "slow", "thread_cap", "unreadable"),
+        "not_stopped": _COUNT,
+        "stopped": _COUNT,
+        "pid1_start": _COUNT,
+        "sensor_pid": _int(4_194_303),
+        "sensor_start": _COUNT,
+        "still_since": _SECONDS,
+        "still_breaks": _COUNT,
+        "still_break": _STILL,
+        "still_break_at": _SECONDS,
+        "still_problem": _STILL,
+    },
+    # The live processes and current connections of the pod (ADR-016 item 10), with the sensor's
+    # caps: 256 processes and 128 connections.
+    ("pod", "inventory"): {
+        "processes": _Kind(
+            "records",
+            high=256,
+            fields={
+                "pid": _int(4_194_303),
+                "uid": _int(4_294_967_294),
+                "state": _choice(*"RSDTtIKWP"),  # the kernel's letter; a zombie is not listed
+                "start": _COUNT,
+                "threads": _COUNT,
+            },
+        ),
+        "processes_total": _COUNT,
+        "connections": _Kind(
+            "records",
+            high=128,
+            fields={
+                "dst": _TEXT,
+                "port": _int(65_535),
+                "proto": _choice("tcp"),
+                "state": _choice(*_STATES),
+            },
+        ),
+        "connections_total": _COUNT,
+        "truncated": _BOOL,
+        "pod_uid": _TEXT,  # the controller's, never the sensor's
+    },
     ("pod", "text"): {"text": _TEXT, "stream": _choice("stdout", "stderr")},
+    # The pod sensor's own words about itself: text of the observed pod, never its state.
+    ("pod", "sensor_report"): {"status": _TEXT, "reason": _TEXT},
     ("sensors", "limit_exceeded"): {
         "sensor": _TEXT,
         "dropped_rate": _COUNT,
@@ -200,8 +268,18 @@ _PAIRS: dict[tuple[str, str], dict[str, _Kind]] = {
     },
 }
 
+# The source of the detectors' verdicts, which only their runner's capability writes
+# (``hunt.detector_records``): no sensor and no controller has it, so nothing of it comes here.
+_DETECTORS = "detectors"
+
 REGISTERED_PAIRS: Mapping[tuple[str, str], frozenset[str]] = {
-    pair: frozenset(spec) for pair, spec in _PAIRS.items()
+    **{pair: frozenset(spec) for pair, spec in _PAIRS.items()},
+    (_DETECTORS, "verdict"): frozenset(  # ``DetectorVerdict.to_dict``
+        {
+            *("v", "detector", "version", "outcome", "rule", "pattern_id", "evidence_refs"),
+            *("coverage", "gaps", "coverage_scope", "profile_sha256"),
+        }
+    ),
 }
 
 _LABEL_EDGE = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
@@ -330,6 +408,8 @@ def _typed(state: _State, kind: _Kind, value: object, path: tuple[object, ...]) 
             return _value(state, value, path, 2)
         state.note("wrong_type", path)
         return _value(state, None, path, 2)
+    if kind.name in ("bool", "seconds", "records"):
+        return _strict(state, kind, value, path)
     if vtype is str:
         text: str = value  # type: ignore[assignment]
         if (kind.name == "choice" and len(text) <= kind.high and text in kind.choices) or (
@@ -350,6 +430,81 @@ def _typed(state: _State, kind: _Kind, value: object, path: tuple[object, ...]) 
         state.note("wrong_type", path)
         return _value(state, None, path, 2)
     return _value(state, value, path, 2)  # None, or a type that is noted and never touched
+
+
+def _strict(state: _State, kind: _Kind, value: object, path: tuple[object, ...]) -> object:
+    """A flag, a time or a list of records: that exact JSON type, or ``None`` with a note."""
+    vtype = type(value)
+    if kind.name == "records" and vtype is list:
+        return _records(state, kind, value, path)  # type: ignore[arg-type]
+    if kind.name == "bool" and vtype is bool:
+        return _value(state, value, path, 2)
+    if kind.name == "seconds" and (vtype is int or vtype is float):
+        if vtype is float and not math.isfinite(value):  # type: ignore[arg-type]
+            return _value(state, value, path, 2)  # noted as non-finite
+        if kind.low <= value <= kind.high:  # type: ignore[operator]
+            return _value(state, value, path, 2)
+        state.note("out_of_range", path)
+        return _value(state, None, path, 2)
+    if vtype is str or _is_json(value):
+        state.note("wrong_type", path)
+        value = None
+    return _value(state, value, path, 2)  # None, or a type that is noted and never touched
+
+
+def _records(state: _State, kind: _Kind, value: list[object], path: tuple[object, ...]) -> object:
+    """A list of records, each with the closed, typed fields of ``kind``."""
+    if not _node(state, path) or not state.charge(2, path):
+        return _OVER
+    out: list[object] = []
+    raw: list[object] = []
+    for index, item in enumerate(value):
+        if index >= kind.high:
+            state.note("items", path)
+            break
+        if not state.charge(1, path):
+            break
+        child = _one_record(state, kind.fields or {}, item, (path, index))
+        if child is _OVER:
+            break
+        out.append(child[0])  # type: ignore[index]
+        raw.append(child[1])  # type: ignore[index]
+        if state.field_over:  # this record was cut: it is the last one
+            break
+    return out, raw
+
+
+def _one_record(
+    state: _State, spec: Mapping[str, _Kind], item: object, path: tuple[object, ...]
+) -> object:
+    if type(item) is not dict:
+        if type(item) is str or _is_json(item):
+            state.note("wrong_type", path)
+            item = None
+        return _value(state, item, path, 3)
+    if not _node(state, path) or not state.charge(2, path):
+        return _OVER
+    out: dict[str, object] = {}
+    raw: dict[str, object] = {}
+    entries = list(islice(item.items(), 2 * len(spec) + 1))
+    for seen, (key, entry) in enumerate(entries):
+        if seen == 2 * len(spec):  # far more keys than a record has
+            state.note("items", path)
+            break
+        if type(key) is not str:
+            state.note("non_str_key", path)
+            continue
+        kind = spec.get(key) if len(key) <= _KEY_MAX else None
+        if kind is None:
+            state.note("unknown_field", (path, key))
+            continue
+        if not state.charge(_size(key) + 2, path):
+            break
+        child = _typed(state, kind, entry, (path, key))
+        if child is _OVER:
+            break
+        out[key], raw[key] = child  # type: ignore[misc]
+    return out, raw
 
 
 def _omit(state: _State, kind: str, path: tuple[object, ...] | None) -> object:
@@ -544,6 +699,11 @@ def _demand(item: object, text_cap: int) -> int:
     return 4  # None, or a value that becomes None
 
 
+def _takes(kind: _Kind, itype: type) -> bool:
+    """Whether a field of ``kind`` keeps a container of type ``itype``."""
+    return kind is _TEXTS or (kind.name == "records" and itype is list)
+
+
 def _reserves(
     head: list[tuple[object, object]],
     share: int,
@@ -562,7 +722,7 @@ def _reserves(
         itype = type(item)
         if type(key) is not str or len(key) > _KEY_MAX or (spec is not None and key not in spec):
             size, node = 0, 1  # skipped with a note: only its slot is counted
-        elif (itype is dict or itype is list) and spec is not None and spec[key] is not _TEXTS:
+        elif (itype is dict or itype is list) and spec is not None and not _takes(spec[key], itype):
             size, node = _size(key) + 2 + 4, 2  # the wrong type: it becomes None
         elif itype is dict or itype is list:
             empty = len(item) == 0  # type: ignore[arg-type]
@@ -689,6 +849,8 @@ def normalize(
         raise TypeError("source and type must be text")
     if not 1 <= len(source) <= _MAX_SOURCE:
         raise ValueError(f"source must have 1 to {_MAX_SOURCE} characters")
+    if source.startswith(_DETECTORS):
+        raise ValueError(f"the source {_DETECTORS} is reserved: nobody observes it")
     if not 1 <= len(type) <= _MAX_TYPE:
         raise ValueError(f"type must have 1 to {_MAX_TYPE} characters")
     head: dict[str, object] = {"v": 1, "source": source, "type": type}

@@ -1,0 +1,85 @@
+# Which values the actuator may give an HPA's selectPolicy (ADR-016 item 9): the pin and its
+# release, and only with the values the granter read. bladerunner-actuator-writes says which
+# fields it may change; this policy says from what and to what. It applies to every update of an
+# HPA by the actuator that changes the selectPolicy of a direction, or adds or removes the
+# behaviour:
+# - the parameter is the namespace's contain Role, which only the granter writes
+#   (bladerunner-session-role): bladerunner.io/hpa names the HPA and bladerunner.io/hpa-prior what
+#   its behaviour was at the grant: "none", or "<scaleUp>/<scaleDown>";
+# - the pin goes from that value to Disabled/Disabled: an HPA that changed since the grant is not
+#   pinned, so what the session recorded is always what the release may restore;
+# - the release goes from Disabled/Disabled to that value, and to no other.
+# Without the annotation (the granter could not read the behaviour) neither is admitted. A refusal
+# answers 403 (reason Forbidden), which the actuator tells from a value that changed under its
+# patch (422). Without a contain Role in the namespace the binding allows: the actuator's rights
+# on an HPA are that Role, and a Deny there would refuse everyone else's updates, since the API
+# looks for the parameter before it reads the match conditions. An evaluation error denies.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: bladerunner-hpa-pin
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: Role
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["autoscaling"]
+        apiVersions: ["v2"]
+        operations: ["UPDATE"]
+        resources: ["horizontalpodautoscalers"]
+  matchConditions:
+    - name: the-actuator
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:bladerunner-system:bladerunner-actuator'
+  variables:
+    - name: before
+      expression: >-
+        !has(oldObject.spec.behavior) ? 'none' :
+        (has(oldObject.spec.behavior.scaleUp) && has(oldObject.spec.behavior.scaleUp.selectPolicy) ?
+        oldObject.spec.behavior.scaleUp.selectPolicy : '') + '/' +
+        (has(oldObject.spec.behavior.scaleDown) && has(oldObject.spec.behavior.scaleDown.selectPolicy) ?
+        oldObject.spec.behavior.scaleDown.selectPolicy : '')
+    - name: after
+      expression: >-
+        !has(object.spec.behavior) ? 'none' :
+        (has(object.spec.behavior.scaleUp) && has(object.spec.behavior.scaleUp.selectPolicy) ?
+        object.spec.behavior.scaleUp.selectPolicy : '') + '/' +
+        (has(object.spec.behavior.scaleDown) && has(object.spec.behavior.scaleDown.selectPolicy) ?
+        object.spec.behavior.scaleDown.selectPolicy : '')
+    - name: hpa
+      expression: >-
+        has(params.metadata.annotations) && 'bladerunner.io/hpa' in params.metadata.annotations ?
+        params.metadata.annotations['bladerunner.io/hpa'] : ''
+    - name: prior
+      expression: >-
+        has(params.metadata.annotations) && 'bladerunner.io/hpa-prior' in params.metadata.annotations ?
+        params.metadata.annotations['bladerunner.io/hpa-prior'] : ''
+  validations:
+    - expression: >-
+        variables.before == variables.after || (variables.prior != '' &&
+        variables.hpa == object.metadata.name &&
+        ((variables.before == variables.prior && variables.after == 'Disabled/Disabled') ||
+        (variables.before == 'Disabled/Disabled' && variables.after == variables.prior)))
+      reason: Forbidden
+      message: >-
+        the actuator pins an HPA only from the selectPolicy the granter read, and releases it only
+        back to it
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: bladerunner-hpa-pin
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+spec:
+  policyName: bladerunner-hpa-pin
+  validationActions: ["Deny"]
+  paramRef:
+    selector:
+      matchLabels:
+        bladerunner.io/mode: contain
+    parameterNotFoundAction: Allow

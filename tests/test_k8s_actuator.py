@@ -13,18 +13,19 @@ from typing import Any, ClassVar
 
 import pytest
 
+from bladerunner.hunt.canonical import canonical
 from bladerunner.k8s.actuator import (
     CANCEL_ACTION,
     DECISION_RETENTION_S,
     QUARANTINE_ACTION,
     QUARANTINE_LABEL,
     KubernetesActuator,
-    Mutations,
     Outcome,
     QuarantineLabelActuator,
     make_server,
 )
 from bladerunner.k8s.client import ApiError, Conflict, Forbidden, TransportError, Unprocessable
+from bladerunner.k8s.contain import ScopedCluster
 from bladerunner.policy.capability import (
     KIND_ACT,
     MAX_ENVELOPE_BYTES,
@@ -35,7 +36,7 @@ from bladerunner.policy.capability import (
     sign_order,
 )
 from bladerunner.policy.models import ACTION_RUNGS, ActionName
-from tests.k8s_fakes import SpyClient
+from tests.k8s_fakes import ContainSpy, act_parts
 
 K_ACT = OrderKey(b"a" * 32)
 K_GRANT = OrderKey(b"g" * 32)
@@ -63,11 +64,12 @@ def _envelope(
         action=action,
         target=target,
         now=NOW,
+        **act_parts(target, action),
     )
     return sign_order(key, order)
 
 
-def _quarantine(spy: SpyClient) -> QuarantineLabelActuator:
+def _quarantine(spy: ContainSpy) -> QuarantineLabelActuator:
     return QuarantineLabelActuator(spy, K_ACT, clock=_clock)
 
 
@@ -75,7 +77,7 @@ def _quarantine(spy: SpyClient) -> QuarantineLabelActuator:
 
 
 def test_the_quarantine_label_is_a_json_patch_that_tests_the_uid_first() -> None:
-    spy = SpyClient()
+    spy = ContainSpy()
     outcome = _quarantine(spy).perform(_envelope())
     assert outcome == Outcome(True, "quarantined")
     assert len(spy.calls) == 1
@@ -93,21 +95,17 @@ def test_the_quarantine_action_is_on_no_rung() -> None:
     assert QUARANTINE_ACTION not in {action.value for action in ACTION_RUNGS}
 
 
-def test_quarantine_refuses_a_target_that_is_not_a_pod() -> None:
-    spy = SpyClient()
-    deployment = OrderTarget(kind="Deployment", namespace="agents", name="agent", uid=UID)
-    assert _quarantine(spy).perform(_envelope(target=deployment)) == Outcome(
-        False, "unsupported_target"
-    )
-    assert spy.calls == []
-
-
-def test_a_kind_outside_the_allow_list_is_refused_before_the_hook() -> None:
-    spy = SpyClient()
-    secret = OrderTarget(kind="Secret", namespace="agents", name="s", uid=UID)
-    assert _quarantine(spy).perform(_envelope(target=secret)) == Outcome(
-        False, "unsupported_target"
-    )
+@pytest.mark.parametrize("kind", ["Deployment", "Secret"])
+def test_an_order_whose_target_is_not_a_pod_is_refused_before_the_hook(kind: str) -> None:
+    """Only a pod is contained: such an order cannot be made, and one signed anyway is refused."""
+    other = OrderTarget(kind=kind, namespace="agents", name="agent-0", uid=UID)
+    with pytest.raises(ValueError):
+        _envelope(target=other)
+    fields = json.loads(_envelope())["order"]
+    fields["target"]["kind"] = kind
+    envelope = json.dumps({"order": fields, "mac": K_ACT._mac(canonical(fields))}).encode()
+    spy = ContainSpy()
+    assert _quarantine(spy).perform(envelope) == Outcome(False, "malformed")
     assert spy.calls == []
 
 
@@ -117,36 +115,21 @@ def test_a_kind_outside_the_allow_list_is_refused_before_the_hook() -> None:
 class _Sequence(KubernetesActuator):
     actions = frozenset({"sequence_test"})
     script: ClassVar[list[str]] = []
-    seen: ClassVar[list[Mutations]] = []
+    seen: ClassVar[list[ScopedCluster]] = []
 
-    def _run(self, order: Order, mutations: Mutations) -> str:
-        self.seen.append(mutations)
+    def _run(self, order: Order, cluster: ScopedCluster) -> str:
+        self.seen.append(cluster)
         for step in self.script:
-            if step == "patch":
-                mutations.patch([{"op": "replace", "path": "/spec/x", "value": 1}])
-            else:
-                mutations.delete(propagation="Background")
+            assert step == "patch"
+            cluster.patch_pod([{"op": "replace", "path": "/spec/x", "value": 1}])
         return "done"
 
 
-def _sequence(spy: SpyClient, *script: str) -> _Sequence:
+def _sequence(spy: ContainSpy, *script: str) -> _Sequence:
     actuator = _Sequence(spy, K_ACT, clock=_clock)
     actuator.script = list(script)
     actuator.seen = []
     return actuator
-
-
-def test_every_patch_starts_with_the_uid_test_and_every_delete_has_the_precondition() -> None:
-    spy = SpyClient()
-    outcome = _sequence(spy, "patch", "delete", "patch").perform(_envelope("sequence_test"))
-    assert outcome == Outcome(True, "done")
-    assert [call[0] for call in spy.calls] == ["PATCH", "DELETE", "PATCH"]
-    for method, path, body in spy.calls:
-        assert path == POD_PATH
-        if method == "PATCH":
-            assert body[0] == {"op": "test", "path": "/metadata/uid", "value": UID}
-        else:
-            assert body == {"uid": UID, "propagation": "Background"}
 
 
 @pytest.mark.parametrize(
@@ -154,13 +137,13 @@ def test_every_patch_starts_with_the_uid_test_and_every_delete_has_the_precondit
     [[], "x", [1], [{"op": "move", "path": "/a", "from": "/b"}], [{"op": "add"}]],
 )
 def test_a_malformed_patch_is_refused_before_the_call(ops: Any) -> None:
-    spy = SpyClient()
+    spy = ContainSpy()
 
     class Bad(KubernetesActuator):
         actions = frozenset({"bad_test"})
 
-        def _run(self, order: Order, mutations: Mutations) -> str:
-            mutations.patch(ops)
+        def _run(self, order: Order, cluster: ScopedCluster) -> str:
+            cluster.patch_pod(ops)
             return "done"
 
     assert Bad(spy, K_ACT, clock=_clock).perform(_envelope("bad_test")) == Outcome(
@@ -181,13 +164,13 @@ def test_a_malformed_patch_is_refused_before_the_call(ops: Any) -> None:
     ],
 )
 def test_an_order_that_does_not_verify_calls_nothing(envelope: bytes, reason: str) -> None:
-    spy = SpyClient()
+    spy = ContainSpy()
     assert _quarantine(spy).perform(envelope) == Outcome(False, reason)
     assert spy.calls == []
 
 
 def test_a_replayed_order_calls_nothing_the_second_time() -> None:
-    spy = SpyClient()
+    spy = ContainSpy()
     actuator = _quarantine(spy)
     envelope = _envelope()
     assert actuator.perform(envelope).ok
@@ -196,14 +179,14 @@ def test_a_replayed_order_calls_nothing_the_second_time() -> None:
 
 
 def test_an_expired_order_calls_nothing() -> None:
-    spy = SpyClient()
+    spy = ContainSpy()
     actuator = QuarantineLabelActuator(spy, K_ACT, clock=lambda: NOW + 31)
     assert actuator.perform(_envelope()) == Outcome(False, "expired")
     assert spy.calls == []
 
 
 def test_a_decision_is_bound_to_one_target_uid() -> None:
-    spy = SpyClient()
+    spy = ContainSpy()
     actuator = _quarantine(spy)
     assert actuator.perform(_envelope()).ok
     other = OrderTarget(kind="Pod", namespace="agents", name="agent-0", uid="f" * 36)
@@ -212,7 +195,7 @@ def test_a_decision_is_bound_to_one_target_uid() -> None:
 
 
 def test_the_decision_table_is_bounded() -> None:
-    spy = SpyClient()
+    spy = ContainSpy()
     actuator = _quarantine(spy)
     actuator._max_decisions = 1  # type: ignore[attr-defined]
     assert actuator.perform(_envelope(decision_id="dc-1")).ok
@@ -221,7 +204,7 @@ def test_the_decision_table_is_bounded() -> None:
 
 
 def test_a_decision_is_forgotten_after_its_retention() -> None:
-    spy = SpyClient()
+    spy = ContainSpy()
     now = [NOW]
     actuator = QuarantineLabelActuator(spy, K_ACT, clock=lambda: now[0])
     actuator._max_decisions = 1  # type: ignore[attr-defined]
@@ -234,6 +217,7 @@ def test_a_decision_is_forgotten_after_its_retention() -> None:
         action=QUARANTINE_ACTION,
         target=POD,
         now=now[0],
+        **act_parts(POD),
     )
     assert actuator.perform(sign_order(K_ACT, later)).ok
 
@@ -242,7 +226,7 @@ def test_a_decision_is_forgotten_after_its_retention() -> None:
 
 
 def test_a_cancel_before_the_order_means_nothing_is_called() -> None:
-    spy = SpyClient()
+    spy = ContainSpy()
     actuator = _quarantine(spy)
     assert actuator.perform(_envelope(CANCEL_ACTION)) == Outcome(True, "canceled_clean")
     assert actuator.perform(_envelope()) == Outcome(False, "canceled")
@@ -250,8 +234,8 @@ def test_a_cancel_before_the_order_means_nothing_is_called() -> None:
 
 
 def test_the_cancel_table_is_read_right_before_each_mutating_call() -> None:
-    spy = SpyClient()
-    actuator = _sequence(spy, "patch", "patch", "delete")
+    spy = ContainSpy()
+    actuator = _sequence(spy, "patch", "patch", "patch")
     original = spy.patch
     replies: list[Outcome] = []
 
@@ -262,22 +246,22 @@ def test_the_cancel_table_is_read_right_before_each_mutating_call() -> None:
 
     spy.patch = cancel_during_the_first_patch  # type: ignore[method-assign]
     outcome = actuator.perform(_envelope("sequence_test"))
-    assert [call[0] for call in spy.calls] == ["PATCH"]  # the second patch and the delete never go
+    assert [call[0] for call in spy.calls] == ["PATCH"]  # the others never go
     assert replies == [Outcome(True, "canceled_late")]  # the cancel knows a call had started
     assert outcome == Outcome(False, "canceled_partial")  # never a clean "canceled"
 
 
 def test_a_hook_that_swallows_the_cancel_is_still_reported_canceled() -> None:
-    spy = SpyClient()
+    spy = ContainSpy()
     actuators: list[KubernetesActuator] = []
 
     class Stubborn(KubernetesActuator):
         actions = frozenset({"stubborn_test"})
 
-        def _run(self, order: Order, mutations: Mutations) -> str:
+        def _run(self, order: Order, cluster: ScopedCluster) -> str:
             assert actuators[0].perform(_envelope(CANCEL_ACTION)).ok  # the cancel arrives now
             try:
-                mutations.patch([{"op": "add", "path": "/metadata/labels/x", "value": "y"}])
+                cluster.patch_pod([{"op": "add", "path": "/metadata/labels/x", "value": "y"}])
             except Exception:  # noqa: BLE001, S110 - what a careless hook would do
                 pass
             return "done"
@@ -299,7 +283,7 @@ def test_a_hook_that_swallows_the_cancel_is_still_reported_canceled() -> None:
     ],
 )
 def test_api_failures_are_coded(error: Exception, detail: str) -> None:
-    spy = SpyClient({POD_PATH: error})
+    spy = ContainSpy({POD_PATH: error})
     assert _quarantine(spy).perform(_envelope()) == Outcome(False, detail)
 
 
@@ -307,10 +291,10 @@ def test_a_hook_that_returns_something_else_than_a_code_is_a_bad_result() -> Non
     class Odd(KubernetesActuator):
         actions = frozenset({"odd_test"})
 
-        def _run(self, order: Order, mutations: Mutations) -> str:
+        def _run(self, order: Order, cluster: ScopedCluster) -> str:
             return "Not A Code"
 
-    assert Odd(SpyClient(), K_ACT, clock=_clock).perform(_envelope("odd_test")) == Outcome(
+    assert Odd(ContainSpy(), K_ACT, clock=_clock).perform(_envelope("odd_test")) == Outcome(
         False, "actuator_bad_result"
     )
 
@@ -331,14 +315,14 @@ def test_an_actuator_names_the_actions_it_executes(actions: Any) -> None:
 
     Some.actions = actions
     with pytest.raises(ValueError):
-        Some(SpyClient(), K_ACT)
+        Some(ContainSpy(), K_ACT)
 
 
 def test_the_base_hook_executes_nothing() -> None:
     class NoHook(KubernetesActuator):
         actions = frozenset({"no_hook_test"})
 
-    spy = SpyClient()
+    spy = ContainSpy()
     assert NoHook(spy, K_ACT, clock=_clock).perform(_envelope("no_hook_test")) == Outcome(
         False, "actuator_error"
     )
@@ -354,8 +338,8 @@ def test_an_outcome_detail_is_a_code() -> None:
 
 
 @pytest.fixture
-def served() -> Iterator[tuple[SpyClient, int]]:
-    spy = SpyClient()
+def served() -> Iterator[tuple[ContainSpy, int]]:
+    spy = ContainSpy()
     server = make_server(_quarantine(spy), ("127.0.0.1", 0))
     import threading
 
@@ -381,7 +365,7 @@ def _post(port: int, path: str, body: bytes) -> tuple[int, Any]:
         connection.close()
 
 
-def test_the_receiver_performs_a_posted_order(served: tuple[SpyClient, int]) -> None:
+def test_the_receiver_performs_a_posted_order(served: tuple[ContainSpy, int]) -> None:
     spy, port = served
     assert _post(port, "/v1/orders", _envelope()) == (200, {"ok": True, "detail": "quarantined"})
     assert len(spy.calls) == 1
@@ -389,7 +373,7 @@ def test_the_receiver_performs_a_posted_order(served: tuple[SpyClient, int]) -> 
 
 
 def test_the_receiver_refuses_other_paths_and_large_bodies(
-    served: tuple[SpyClient, int],
+    served: tuple[ContainSpy, int],
 ) -> None:
     spy, port = served
     assert _post(port, "/other", _envelope())[0] == 404
@@ -397,7 +381,7 @@ def test_the_receiver_refuses_other_paths_and_large_bodies(
     assert spy.calls == []
 
 
-def test_the_receiver_needs_a_length(served: tuple[SpyClient, int]) -> None:
+def test_the_receiver_needs_a_length(served: tuple[ContainSpy, int]) -> None:
     spy, port = served
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
@@ -412,7 +396,7 @@ def test_the_receiver_needs_a_length(served: tuple[SpyClient, int]) -> None:
 # --- a pod with no labels map ---------------------------------------------------
 
 
-class _NoLabelsSpy(SpyClient):
+class _NoLabelsSpy(ContainSpy):
     """A pod with no ``metadata.labels``: adding a key under it fails with 422, as the API does;
     adding the whole map works."""
 
@@ -452,7 +436,7 @@ def test_labels_that_appear_between_the_calls_fail_the_action_and_are_kept() -> 
 
 
 def test_a_recreated_pod_fails_both_calls_and_nothing_is_applied() -> None:
-    spy = SpyClient({POD_PATH: Unprocessable(422, "PATCH")})  # the uid test fails each time
+    spy = ContainSpy({POD_PATH: Unprocessable(422, "PATCH")})  # the uid test fails each time
     assert _quarantine(spy).perform(_envelope()) == Outcome(False, "precondition_failed_422")
     assert [call[0] for call in spy.calls] == ["PATCH", "PATCH"]
     for _, _, ops in spy.calls:
@@ -461,10 +445,9 @@ def test_a_recreated_pod_fails_both_calls_and_nothing_is_applied() -> None:
 
 def test_the_actuator_never_sends_a_merge_patch() -> None:
     """Every PATCH the actuator sends is a JSON patch that starts with the uid test (C13)."""
-    from bladerunner.k8s import actuator as module
+    from bladerunner.k8s import contain as module
 
-    assert not hasattr(module.Mutations, "merge_labels")
-    assert "merge_patch" not in vars(module.MutatingClient)
+    assert "merge_patch" not in vars(module.ContainClient)
 
 
 def test_the_retry_reads_the_cancel_table_again() -> None:
@@ -527,12 +510,12 @@ def _closed_within(peer: Any, seconds: float) -> bool:
 def test_the_receiver_defaults_bound_each_request_and_its_threads() -> None:
     from bladerunner.k8s import actuator, granter
 
-    assert actuator.READ_DEADLINE_S == granter.READ_DEADLINE_S == 10
+    assert actuator.READ_DEADLINE_S == granter.READ_DEADLINE_S == 2
     assert 0 < actuator.RESERVED_HANDLERS < actuator.MAX_HANDLERS <= 32
 
 
 def test_the_receiver_drops_a_peer_that_never_sends_its_body() -> None:
-    server = _serve(make_server(_quarantine(SpyClient()), ("127.0.0.1", 0), read_deadline_s=0.5))
+    server = _serve(make_server(_quarantine(ContainSpy()), ("127.0.0.1", 0), read_deadline_s=0.5))
     try:
         assert _closed_within(_stalled(server.server_address[1]), 3.0)
     finally:
@@ -543,7 +526,7 @@ def test_the_receiver_drops_a_peer_that_never_sends_its_body() -> None:
 def test_the_receiver_bounds_the_whole_request_not_each_read() -> None:
     import time
 
-    spy = SpyClient()
+    spy = ContainSpy()
     server = _serve(make_server(_quarantine(spy), ("127.0.0.1", 0), read_deadline_s=0.6))
     peer = _stalled(server.server_address[1], length=50)
     try:
@@ -571,36 +554,29 @@ def test_the_receiver_bounds_the_whole_request_not_each_read() -> None:
         server.server_close()
 
 
-def test_a_cancel_is_served_while_every_general_handler_is_held() -> None:
-    """The peers that hold the general handlers cannot starve a cancel: it takes a reserved one,
-    which answers only cancel orders. Past every slot a connection is closed at once."""
-    spy = SpyClient()
-    actuator = _quarantine(spy)
+def test_every_order_is_served_while_peers_hold_the_handlers() -> None:
+    """Peers that never send their request hold back neither a cancel nor a containment: each new
+    connection takes the handler of the one that has been sending for longest."""
+    spy = ContainSpy()
     server = _serve(
         make_server(
-            actuator,
+            _quarantine(spy),
             ("127.0.0.1", 0),
-            read_deadline_s=5.0,
+            read_deadline_s=30.0,
             max_handlers=2,
             reserved_handlers=1,
         )
     )
     port = server.server_address[1]
-    held = [_stalled(port), _stalled(port)]
+    held = [_stalled(port) for _ in range(6)]
     try:
-        import time
-
-        time.sleep(0.2)  # both general handlers are taken
         assert _post(port, "/v1/orders", _envelope(action=CANCEL_ACTION, decision_id="dc-9")) == (
             200,
             {"ok": True, "detail": "canceled_clean"},
         )
+        held += [_stalled(port) for _ in range(6)]
         status, _ = _post(port, "/v1/orders", _envelope(decision_id="dc-8"))
-        assert status == 503  # the reserved handler answers only a cancel
-        assert spy.calls == []
-        held.append(_stalled(port))  # the reserved handler, held
-        time.sleep(0.2)
-        assert _closed_within(_stalled(port), 2.0)  # past every slot: closed, not queued
+        assert status == 200 and spy.calls
     finally:
         for peer in held:
             peer.close()
@@ -615,7 +591,7 @@ def test_a_handler_is_free_again_once_its_peer_has_the_answer() -> None:
     the second cancel with no handler, and it would be dropped unanswered."""
     import threading
 
-    spy = SpyClient()
+    spy = ContainSpy()
     server = make_server(
         _quarantine(spy),
         ("127.0.0.1", 0),
@@ -676,7 +652,7 @@ def test_an_aborted_close_counts_as_closed(error: type[OSError]) -> None:
 # --- a failure after the first call is partial -----------------------------------------------
 
 
-class _SecondCallFails(SpyClient):
+class _SecondCallFails(ContainSpy):
     def patch(self, path: str, ops: list[dict[str, object]]) -> dict[str, Any]:
         self.calls.append(("PATCH", path, ops))
         if len(self.calls) >= 2:
@@ -692,7 +668,7 @@ def test_a_failure_after_the_first_call_is_partial() -> None:
 
 
 def test_a_failure_before_any_call_is_not_partial() -> None:
-    spy = SpyClient({POD_PATH: Conflict(409, "PATCH")})
+    spy = ContainSpy({POD_PATH: Conflict(409, "PATCH")})
     outcome = _sequence(spy, "patch", "patch").perform(_envelope("sequence_test"))
     assert outcome == Outcome(False, "precondition_failed_409")
     assert len(spy.calls) == 1
@@ -711,7 +687,7 @@ def test_a_failure_before_any_call_is_not_partial() -> None:
     ],
 )
 def test_a_first_call_that_may_have_applied_is_partial(error: Exception, detail: str) -> None:
-    spy = SpyClient({POD_PATH: error})
+    spy = ContainSpy({POD_PATH: error})
     assert _quarantine(spy).perform(_envelope()) == Outcome(False, detail)
 
 
@@ -725,5 +701,5 @@ def test_a_first_call_that_may_have_applied_is_partial(error: Exception, detail:
     ],
 )
 def test_a_first_call_that_was_refused_stays_unprefixed(error: Exception, detail: str) -> None:
-    spy = SpyClient({POD_PATH: error})
+    spy = ContainSpy({POD_PATH: error})
     assert _quarantine(spy).perform(_envelope()) == Outcome(False, detail)

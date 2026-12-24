@@ -22,7 +22,7 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bladerunner-controller-config-01f07ced97
+  name: bladerunner-controller-config-6cff100a09
   namespace: bladerunner-system
   labels:
     app.kubernetes.io/part-of: bladerunner
@@ -40,19 +40,21 @@ data:
       "engine_socket": "/run/bladerunner/engine/engine.sock",
       "resolver_socket": "/run/bladerunner/resolver/resolver.sock",
       "engine_uid": 10002,
-      "sensor_image": "bladerunner-pod-sensor@sha256:b15ecc5b7032c75a9f9f02cebaba4dc175913fb135f38e576442b634b7f805eb"
+      "sensor_image": "bladerunner-pod-sensor@sha256:99799c8b6ed10135244de18f4665e91b6fe34fb863101a479376d4e5cab848b3"
     }
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bladerunner-engine-config-c49cf6ed25
+  name: bladerunner-engine-config-ffc280349d
   namespace: bladerunner-system
   labels:
     app.kubernetes.io/part-of: bladerunner
 immutable: true
 data:
   # controller_uid: the runAsUser of the controller container, the only peer of the engine socket.
+  # cchia: where CCHIA's own container is (ADR-017). Whether it runs is not said here: it is off
+  # unless kustomization.yaml names the cchia component.
   config.json: |
     {
       "cluster": "kind-bladerunner",
@@ -65,7 +67,38 @@ data:
       "actuator_url": "http://bladerunner-actuator.bladerunner-system.svc:8080",
       "granter_url": "http://bladerunner-granter.bladerunner-system.svc:8080",
       "engine_socket": "/run/bladerunner/engine/engine.sock",
-      "controller_uid": 10001
+      "controller_uid": 10001,
+      "cchia": {
+        "socket": "/run/bladerunner/cchia/cchia.sock",
+        "container_uid": 10003,
+        "output_dir": "/run/bladerunner/cchia-output",
+        "entry": "/opt/cchia/scripts/cchia.py",
+        "before_deadline_s": 20,
+        "after_deadline_s": 120
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bladerunner-cchia-config-208b363732
+  namespace: bladerunner-system
+  labels:
+    app.kubernetes.io/part-of: bladerunner
+immutable: true
+data:
+  # CCHIA's own container (ADR-017 item 8). engine_uid: the only peer of its socket.
+  config.json: |
+    {
+      "socket": "/run/bladerunner/cchia/cchia.sock",
+      "engine_uid": 10002,
+      "work_dir": "/run/bladerunner/cchia-work",
+      "output_dir": "/run/bladerunner/cchia-output",
+      "ca_file": "/etc/bladerunner/api/ca.crt",
+      "python": "/opt/cchia-venv/bin/python",
+      "entry": "/opt/cchia/scripts/cchia.py",
+      "kubectl": "/opt/cchia-bin/kubectl",
+      "collectors": ["kubectl-rbac", "kubectl-workloads"]
     }
 ---
 apiVersion: v1
@@ -89,7 +122,7 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bladerunner-actuator-config-23ca3a0348
+  name: bladerunner-actuator-config-a21faa035a
   namespace: bladerunner-system
   labels:
     app.kubernetes.io/part-of: bladerunner
@@ -99,5 +132,7 @@ data:
     {
       "k_act_file": "/etc/bladerunner/keys/act/k_act",
       "listen_host": "0.0.0.0",
-      "listen_port": 8080
+      "listen_port": 8080,
+      "stopper_image": "bladerunner-pod-stopper@sha256:12242c20b8d1be9dcb1650e5c2ae1e53c963e4bc3af58ba3633428581e4ff710",
+      "ptrace_scope": 1
     }

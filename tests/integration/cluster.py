@@ -30,8 +30,6 @@ from bladerunner.approval import sshsig
 from bladerunner.k8s.client import ApiConfig, KubeClient
 
 ROOT = Path(__file__).resolve().parents[2]
-CLUSTER = "bladerunner"
-CONTEXT = f"kind-{CLUSTER}"
 KUBECONFIG_ENV = "BLADERUNNER_IT_KUBECONFIG"
 SYSTEM = "bladerunner-system"
 AGENTS = "agents"
@@ -51,6 +49,11 @@ def _guard() -> ModuleType:
     sys.modules["br_context_guard"] = module
     spec.loader.exec_module(module)
     return module
+
+
+# The checkout's cluster: bladerunner, or the one its .tools/kind-cluster names (the guard's list).
+CLUSTER = _guard().kind_cluster(ROOT)
+CONTEXT = f"kind-{CLUSTER}"
 
 
 def tool(name: str) -> str | None:
@@ -107,8 +110,9 @@ class Cluster:
         """``kubectl`` with the isolated kubeconfig and the kind-bladerunner context."""
         argv = [self._kubectl, "--kubeconfig", str(self.kubeconfig), "--context", CONTEXT, *args]
         done = subprocess.run(  # nosec B603 - argv built here, no shell
-            argv, input=input, capture_output=True, text=True, timeout=timeout, check=False
-        )
+            argv, input=input, capture_output=True, text=True, encoding="utf-8", timeout=timeout,
+            check=False,
+        )  # fmt: skip
         if check and done.returncode != 0:
             raise AssertionError(f"kubectl {' '.join(args)} failed: {done.stderr.strip()}")
         return done
@@ -130,7 +134,7 @@ class Cluster:
             f":{port}",
         ]
         proc = subprocess.Popen(  # nosec B603 - argv built here, no shell
-            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8"
         )
         try:
             assert proc.stdout is not None
@@ -178,7 +182,7 @@ class Cluster:
         return str(deployment["spec"]["template"]["spec"]["containers"][0]["image"])
 
     def exec(
-        self, container: str, *command: str, check: bool = True
+        self, container: str, *command: str, check: bool = True, timeout: float = 180
     ) -> subprocess.CompletedProcess[str]:
         """Run ``command`` in ``container`` of the controller pod."""
         return self.kubectl(
@@ -191,6 +195,7 @@ class Cluster:
             "--",
             *command,
             check=check,
+            timeout=timeout,
         )
 
     def sign(self, payload: bytes, key: Path | None = None) -> bytes:
@@ -271,6 +276,12 @@ def agent_pod(
             "containers": [agent],
         },
     }
+
+
+def cchia_is_on(cluster: Cluster) -> bool:
+    """Whether the deployment runs CCHIA's container (``CCHIA=on bash deploy/kind/up.sh``)."""
+    spec = cluster.get("deployment", "bladerunner-controller", "-n", SYSTEM)
+    return "cchia" in {c["name"] for c in spec["spec"]["template"]["spec"]["containers"]}
 
 
 def fresh_benign_agent(cluster: Cluster) -> None:

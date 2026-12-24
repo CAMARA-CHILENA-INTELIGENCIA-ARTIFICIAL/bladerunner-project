@@ -21,7 +21,10 @@ container, which sends the engine each observation already normalized and redact
   sender posts the signed ``cancel`` from its own thread. The abort waits for nobody.
 * The session's RoleBindings (C17), through the process's ``GrantSender``, which every session's
   engine must also carry (``execute`` reads whether contain is granted, and asks for nothing):
-  ``grant_contain`` once, when a signed promotion is accepted (``promote``, ADR-015 item 4);
+  ``grant_contain`` once, when a signed promotion is accepted (``promote``, ADR-015 item 4), with
+  the form of the isolation the granter answered; a promotion is refused
+  (``contain_grant_in_namespace``) while another session holds a contain grant in the namespace,
+  since admission refuses an isolation policy with two contain Roles there (ADR-016 item 3);
   ``grant_observe`` when the session opens, until its expiry, on the pod the resolver reports; ``revoke`` when it is
   aborted (asked for at once, sent from the sender's thread) and when ``sweep`` finds it closed
   in any other way (its TTL, a conclusion), which the sweep thread does every
@@ -43,6 +46,27 @@ container, which sends the engine each observation already normalized and redact
   is bounded by the normalizer's limit (``Limits().event``, 256 KiB: ``EventTooLarge``), and
   the checkpoints written by an unsigned relayed command by ``MAX_RELAYED_CHECKPOINTS`` per
   session (``CheckpointLimit``).
+* ``recheck``, every ``RECHECK_PERIOD_S`` while the process runs, looks again at the containment
+  of each open session that has one (``PolicyEngine.recheck``, ADR-016 item 7). Each session has
+  its own thread for it, one at a time, and nothing waits for it: a granter that does not answer
+  delays neither an abort, the sweep nor another session. Once a session closes nobody looks any
+  more: what was contained stays in place, unwatched (SECURITY.md).
+* ``detect``, every ``DETECT_PERIOD_S``, gives each open session's detectors a turn
+  (``engine.detection``, TASK-026), each on its own thread too. They write verdicts and propose
+  rung 1, and what they propose in an ``enforce`` session is decided after the turn
+  (``settle_with``); a detection is written from the headroom (at most ``MAX_DETECTED`` a session), an
+  answer that found nothing only within the quota.
+* **Orphans** (D26): the sessions an earlier engine process left open, found unsealed under the
+  evidence folder when this one starts (``hs-*`` without ``manifest.json``). Nobody holds their
+  rights nor watches what they contained. ``revoke_orphans`` asks for the revoke of each before
+  the process answers anything, by the namespace in its ``session.json``, asking no resolver: its
+  pod may be gone. ``declare_orphans`` then chains an ``engine_restarted`` event to each one's
+  evidence (``hunt.evidence.declare_restart``), never a seal. ``status`` lists them
+  (``orphans``, the newest ``MAX_ORPHANS_SHOWN``, and ``orphans_total``) with what was done: its
+  revoke is ``asked`` until it ends as ``revoked``, ``nothing_granted`` or ``binding_expired``. A
+  session whose scope cannot be read (``scope_unreadable``: the granter's reaper ends its rights)
+  or whose evidence is not intact (``not_recorded``) says so. No containment is released: a
+  person must look at it. A pod made again loses the evidence volume, and with it this list.
 * ``engine_handlers`` answers the controller on the engine socket: ``session.record``,
   ``session.sensor_status`` (a sensor's DEGRADED or UNAVAILABLE, named by its generation, with a
   fixed code of the controller's stream reader, TASK-014 E4) and ``session.abort``, each argument checked as
@@ -53,48 +77,74 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
+from collections import deque
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final
 
 from bladerunner.controller.wire import Handler, RequestRefused
+from bladerunner.engine.detection import DETECT_PERIOD_S, Detection
 from bladerunner.hunt.clock import Clock, SystemClock
+from bladerunner.hunt.detectors.runner import DetectorRunner
 from bladerunner.hunt.events.normalizer import Limits
-from bladerunner.hunt.evidence import EvidenceStore
+from bladerunner.hunt.evidence import (
+    CchiaOutputTooLarge,
+    EvidenceStore,
+    declare_restart,
+    is_link,
+    read_event,
+)
 from bladerunner.hunt.lifecycle import Event, State
 from bladerunner.hunt.promotion import PromotionRejected, PromotionVerifier
 from bladerunner.hunt.proposals import ApprovalRequest, TargetRef, TargetResolver
+from bladerunner.hunt.quota import BLOCK_BYTES, EVENT_ENVELOPE_BYTES, blocks
 from bladerunner.hunt.redaction import Redacted
+from bladerunner.hunt.release import ReleaseVerifier
 from bladerunner.hunt.sensor_names import parse_sensor_name
 from bladerunner.hunt.session import (
+    MAX_LIFETIME,
+    SESSION_ID,
+    Assessor,
     EvidenceError,
     ExtensionVerifier,
     HuntSession,
     LimitExceeded,
     Mode,
     Scope,
+    SessionBusy,
     SessionInfo,
 )
+from bladerunner.log_lines import LINES
 from bladerunner.policy.capability import OrderTarget
 from bladerunner.policy.engine import (
+    CONTAIN_GRANT_UNKNOWN,
+    CONTAIN_NOT_GRANTED,
     ENGINE_ACTOR,
     GRANT_WAIT_S,
     CancelSender,
     EngineError,
     PolicyEngine,
 )
-from bladerunner.policy.grants import GRANTED, GrantSender
+from bladerunner.policy.grants import GRANTED, QUEUED, UNKNOWN, GrantSender
+from bladerunner.policy.isolation import CONTAIN_IN_NAMESPACE
 from bladerunner.policy.loader import Policy
 
 logger = logging.getLogger(__name__)
 
 MAX_SESSIONS: Final = 8  # open at once: bounds what a compromised controller holds (ADR-014)
 SWEEP_PERIOD_S: Final = 1.0
+# Half of the time between two heartbeats of the pod sensor, which says at once that something
+# woke: a loss is in the evidence within a period and a reading of the granter (at most 5 s for
+# each wait) of being seen. Each look is a dozen small reads of the API by the granter.
+RECHECK_PERIOD_S: Final = 15.0
+MAX_ORPHANS_SHOWN: Final = 32  # in ``status``; every one is revoked and declared
 _ANY_UID: Final = "0"  # the resolver ignores a target's uid
 NOT_NORMALIZED: Final = "not_normalized_by_the_controller"
 _EVENT_KEYS: Final = frozenset({"v", "source", "type", "fields", "signals", "limits_hit"})
@@ -108,8 +158,8 @@ _SENSORS_SOURCE: Final = "sensors"  # the session's own source, never the contro
 # Distinct (status, code) pairs per sensor (one per generation) written from the headroom, never
 # refused for the quota; more of them are ordinary writes. Each is one small fixed-shape event.
 # 32 holds every pair the controller can declare for one sensor (``controller.operator.DECLARED``:
-# 10 UNAVAILABLE codes, 7 DEGRADED ones and one ``handover_gap_<n>`` per extension, 18 at most
-# for one sensor) and the naming of that sensor (``sensor_attached``): 19, with room for a few
+# 10 UNAVAILABLE codes, 12 DEGRADED ones and one ``handover_gap_<n>`` per extension, 23 at most
+# for one sensor) and the naming of that sensor (``sensor_attached``): 24, with room for a few
 # more (tests/test_controller_sensors.py counts it from that list). The sensors of a session are
 # at most ``MAX_EXTENSIONS + 1``: 32 x 5 = 160 events of 2 KiB plus a 4 KiB block each, under 1 MiB
 # of the 256 MiB headroom per session.
@@ -132,9 +182,7 @@ MAX_EVENT_BYTES: Final = Limits().event  # 256 KiB, as the normalizer bounds wha
 EVIDENCE_VOLUME_BYTES: Final = 1024 * 1024 * 1024
 EVIDENCE_HEADROOM_BYTES: Final = 256 * 1024 * 1024  # transitions, seals, nonces, sensor statuses
 EVIDENCE_QUOTA_BYTES: Final = EVIDENCE_VOLUME_BYTES - EVIDENCE_HEADROOM_BYTES
-BLOCK_BYTES: Final = 4096  # what one file or folder takes at least
 OPEN_RESERVE_BYTES: Final = 64 * 1024  # an open: its folders, session.json, first transitions
-EVENT_ENVELOPE_BYTES: Final = 2048  # what the evidence adds to an event's payload
 CHECKPOINT_RESERVE_BYTES: Final = 16 * 1024
 MAX_RELAYED_CHECKPOINTS: Final = 128  # per session, by an unsigned relayed command
 
@@ -151,10 +199,6 @@ class EngineParts:
 
 
 EngineFactory = Callable[[EngineParts], PolicyEngine]
-
-
-def _blocks(size: int) -> int:
-    return max(1, -(-size // BLOCK_BYTES)) * BLOCK_BYTES
 
 
 class EvidenceQuotaExceeded(Exception):
@@ -192,7 +236,7 @@ class EvidenceQuota:
             used += BLOCK_BYTES * len(folders)
             for name in files:
                 try:
-                    used += _blocks(os.lstat(os.path.join(folder, name)).st_size)
+                    used += blocks(os.lstat(os.path.join(folder, name)).st_size)
                 except OSError:
                     used += BLOCK_BYTES
         return cls(limit, used)
@@ -204,14 +248,17 @@ class EvidenceQuota:
 
     def require(self, size: int) -> None:
         """``EvidenceQuotaExceeded`` unless ``size`` more bytes fit."""
+        if not self.fits(size):
+            raise EvidenceQuotaExceeded(f"the evidence quota of {self._limit} bytes is spent")
+
+    def fits(self, size: int) -> bool:
         with self._lock:
-            if self._used + _blocks(size) > self._limit:
-                raise EvidenceQuotaExceeded(f"the evidence quota of {self._limit} bytes is spent")
+            return self._used + blocks(size) <= self._limit
 
     def charge(self, size: int) -> None:
         """Count bytes written: never refused, so what ends a session is always written."""
         with self._lock:
-            self._used += _blocks(size)
+            self._used += blocks(size)
 
 
 def _is_controller_event(source: str, kind: str, event: object) -> bool:
@@ -287,10 +334,43 @@ class _ControllerRedacted(EvidenceStore):
         self._quota.charge(len(data))
         return digest
 
+    def _take_cchia(self, size: int) -> None:
+        try:
+            self._quota.require(size)
+        except EvidenceQuotaExceeded:
+            raise CchiaOutputTooLarge(
+                "the CCHIA output does not fit in the evidence quota"
+            ) from None
+        self._quota.charge(size)
+
     def redact_observation(
         self, payload: object, stop: Callable[[], bool] | None = None
     ) -> Redacted:
         return Redacted(payload)
+
+
+@dataclass
+class _Orphan:
+    """An unsealed session of an earlier engine process, and what was done about it."""
+
+    session_id: str
+    target: OrderTarget | None  # None: its ``session.json`` does not say it
+    ended: int | None = None  # when its rights end at the latest, if its opening time is known
+    event: str = "pending"  # its ``engine_restarted``'s citation, or ``not_recorded``
+
+    @property
+    def revoke(self) -> str:
+        return "scope_unreadable" if self.target is None else "asked"
+
+    def shown(self, revoke: str) -> dict[str, str | None]:
+        target = self.target
+        return {
+            "session_id": self.session_id,
+            "namespace": None if target is None else target.namespace,
+            "name": None if target is None else target.name,
+            "revoke": revoke,
+            "event": self.event,
+        }
 
 
 class TooManySessions(EngineError):
@@ -314,16 +394,26 @@ class EngineSessions:
         max_sessions: int = MAX_SESSIONS,
         extension_verifiers: Callable[[HuntSession], ExtensionVerifier] | None = None,
         promotion_verifiers: Callable[[HuntSession], PromotionVerifier] | None = None,
+        release_verifiers: Callable[[HuntSession], ReleaseVerifier] | None = None,
         signer_config: str | None = None,
         evidence_quota: int = EVIDENCE_QUOTA_BYTES,
+        assessor: Assessor | None = None,
+        cchia_off: bool = False,
     ) -> None:
         """``extension_verifiers`` gives each session its extension verifier; without it every
-        extension is denied. ``promotion_verifiers`` gives each its promotion verifier (ADR-015);
+        extension is denied. ``promotion_verifiers`` gives each its promotion verifier (ADR-015) and
+        ``release_verifiers`` its release verifier (ADR-016 item 9), without which none is released;
         without it no session is ever promoted to ``enforce``. ``signer_config`` is the path the
         process loaded its signer configuration from: every session records it in
         ``session.json``.
         ``evidence_quota`` is the bytes the evidence of every session may take (see the module);
-        what is under ``evidence_root`` already counts."""
+        what is under ``evidence_root`` already counts.
+        ``assessor`` runs CCHIA before and after each session (ADR-017); the before-pass runs once
+        the session is registered and its grants asked for, outside the registry's lock. Without
+        it no session is assessed, and ``assessed`` says so; with ``cchia_off`` each session
+        records that the configuration turned CCHIA off."""
+        if cchia_off and assessor is not None:
+            raise ValueError("CCHIA cannot be off and have an assessor")
         if type(cancel_sender) is not CancelSender:
             raise TypeError("cancel_sender must be a CancelSender")
         if type(grant_sender) is not GrantSender:
@@ -338,6 +428,7 @@ class EngineSessions:
         self._grants = grant_sender
         self._extensions = extension_verifiers
         self._promotions = promotion_verifiers
+        self._releases = release_verifiers
         self._signer_config = signer_config
         self._quota = EvidenceQuota.on_disk(evidence_root, evidence_quota)
         self._checkpoints: dict[str, int] = {}  # relayed checkpoints taken, per open session
@@ -345,14 +436,29 @@ class EngineSessions:
         # The pod sensor's statuses written from the headroom, per session (fix round 1, I2).
         self._sensor_statuses: dict[str, dict[tuple[str, str, str], str]] = {}
         self._factory = engine_factory
+        self._assessor = assessor
+        self._cchia_off = cchia_off
         self._clock = clock or SystemClock()
         self._max = max_sessions
         self._lock = threading.Lock()
         self._sessions: dict[str, tuple[HuntSession, PolicyEngine]] = {}
         self._revoke_lock = threading.Lock()
         self._revoke_asked: set[str] = set()  # aborted here, revoke already asked for
+        self._late_lock = threading.Lock()
+        # Late regrant answers not yet recorded, per session, in the sender's order (N-8).
+        self._late: dict[str, deque[tuple[str, str, int]]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._recheck_thread: threading.Thread | None = None
+        self._orphans: list[_Orphan] = []
+        self._orphan_thread: threading.Thread | None = None
+        self._looks: dict[str, threading.Thread] = {}  # the last look at each session
+        self._detection = Detection(
+            policy.detectors, evidence_root, self._quota.fits, then=self._settled
+        )
+        self._answered: set[str] = set()  # promoted, with the contain grant answered on the record
+        self._settle: Callable[[str], None] | None = None  # who carries a decision out
+        self._detect_thread: threading.Thread | None = None
 
     @property
     def resolver(self) -> TargetResolver:
@@ -367,12 +473,21 @@ class EngineSessions:
         return _ControllerRedacted(self._root, info, quota=self._quota, clock=self._clock)
 
     def _open_ones(self) -> dict[str, tuple[HuntSession, PolicyEngine]]:
-        """The open sessions. Each one found closed is forgotten and its bindings revoked."""
-        for session_id in [i for i, (s, _) in self._sessions.items() if s.state is State.CLOSED]:
+        """The open sessions. Each one found closed is forgotten and its bindings revoked, but
+        not before its after-pass and seal: CCHIA runs within the session's rights (R-I1)."""
+        for session_id in [
+            i
+            for i, (s, _) in self._sessions.items()
+            if s.state is State.CLOSED and not s.after_pass_pending
+        ]:
             del self._sessions[session_id]
             self._checkpoints.pop(session_id, None)
             self._extended.pop(session_id, None)
             self._sensor_statuses.pop(session_id, None)
+            self._detection.forget(session_id)
+            self._answered.discard(session_id)
+            with self._late_lock:  # answers a failed step left queued go with the session
+                self._late.pop(session_id, None)
             with self._revoke_lock:
                 asked = session_id in self._revoke_asked
                 self._revoke_asked.discard(session_id)
@@ -426,8 +541,12 @@ class EngineSessions:
                 clock=self._clock,
                 extension_verifier_factory=self._extensions,
                 signer_config=self._signer_config,
+                assessor=self._assessor,
+                assess_before=False,  # below, without the registry's lock (ADR-017 item 4)
             )
             try:
+                if self._cchia_off:
+                    session.record_cchia_off()
                 engine = self._factory(
                     EngineParts(
                         self._policy, self._resolver, self._sender, self._clock, self._grants
@@ -440,14 +559,29 @@ class EngineSessions:
                 engine.bind(session)
                 if self._promotions is not None:
                     session.bind_promotion_verifier(self._promotions(session))
+                if self._releases is not None:
+                    session.bind_release_verifier(self._releases(session))
             except Exception:
                 session.apply(Event.ABORT, actor="engine", detail="engine_not_built")
                 raise
             session_id = session.info.session_id
             self._sessions[session_id] = (session, engine)
-            self._grants.register(session_id, self._target_of(scope))
+            self._grants.register(
+                session_id, self._target_of(scope), on_cchia=self._cchia_recorder(session)
+            )
             self._grants.grant_observe(session_id, int(session.expires_at.timestamp()))
+        # The CCHIA before-pass may take its whole deadline: nothing else waits for it, and an
+        # abort meanwhile cancels it (ADR-017 items 4 and 6).
+        # Already logged, and the session is closed and swept; or a close's pass runs, and the
+        # close declares this one (``closed``).
+        with suppress(EvidenceError, SessionBusy):
+            session.assess_before()
         return session
+
+    @property
+    def assessed(self) -> bool:
+        """Whether the sessions run CCHIA (an assessor was given)."""
+        return self._assessor is not None
 
     def session(self, session_id: str) -> HuntSession | None:
         """The open session ``session_id``, or None."""
@@ -550,6 +684,9 @@ class EngineSessions:
         # Within the bound it is written from the headroom, like a transition: the declaration
         # that the sensor's data stopped must be recorded even once the quota is spent.
         citation = session.record_unavailable(sensor, reason, status=status)
+        engine = self.engine(session_id)
+        if engine is not None:
+            engine.notify_sensor(sensor, reason)
         with self._lock:
             known = self._sensor_statuses.setdefault(session_id, {})
             if self._headroom_left(session_id, sensor):
@@ -580,12 +717,18 @@ class EngineSessions:
 
     def extend(
         self, session_id: str, extra: timedelta, *, actor: str, approval: ApprovalRequest
-    ) -> None:
+    ) -> tuple[str, str] | None:
         """Extend the session's TTL (``ExtensionRejected`` if refused), then regrant its
         bindings until the new expiry. A session that holds contain is regranted marked promoted,
         and the granter's answer is waited for and recorded (``contain_regrant``) with the scope
         it answered: a regrant never moves it. If it was not granted, contain ends at its old
-        expiry: ``GrantSender.contain_granted`` is False from then on, and no action runs."""
+        expiry: ``GrantSender.contain_granted`` is False from then on, and no action runs.
+
+        Returns the answer to the contain regrant and its outcome, or None for a session that
+        holds no contain. A regrant held back by an action of the session (ADR-016 item 3) is
+        not waited for past ``GRANT_WAIT_S``, since the operator's call has a deadline: the
+        answer is then ``queued`` (``regrant_queued``), and ``contain_regrant`` is recorded when
+        the granter answers."""
         session = self._session(session_id)
         if session is None:
             raise KeyError(session_id)
@@ -595,14 +738,106 @@ class EngineSessions:
         until = int(session.expires_at.timestamp())
         if not self._grants.contain_granted(session_id):
             self._grants.regrant(session_id, until)
-            return
-        answer, outcome = self._grants.ask_regrant(session_id, until, wait_s=GRANT_WAIT_S)
-        scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
+            return None
+
+        def over() -> bool:  # no lock and no write: the sender's thread asks it
+            return session.engine_stopped() or self._clock.now() >= session.expires_at
+
+        def late(answer: str, outcome: str) -> None:
+            # From the sender's one thread, which never waits for a CCHIA pass of the session
+            # (N-4): the answer is queued in the sender's order and recorded from a thread of its
+            # own, handed to a pass if one runs (N-8).
+            self._hand_late(session_id, session, (answer, outcome, until))
+
+        answer, outcome = self._grants.ask_regrant(
+            session_id, until, wait_s=GRANT_WAIT_S, on_late=late, closed=over
+        )
+        if answer != QUEUED:
+            # Through the same queue as a late answer, recorded from the operator's thread: an
+            # earlier regrant's late answer is already queued, so the two keep the sender's order
+            # (R5-m1).
+            self._queue_late(session_id, (answer, outcome, until))
+            self._record_late(session_id, session)
+        return answer, outcome
+
+    def _cchia_recorder(self, session: HuntSession) -> Callable[[str, str, int], None]:
+        """Records how CCHIA's rights went with each grant order of ``session`` (``cchia_rights``),
+        in a thread of its own: the sender's, which calls it, never waits for a CCHIA pass. Each
+        event names its order and expiry, so two that cross are still told apart."""
+        session_id = session.info.session_id
+
+        def record(order: str, outcome: str, expires_at: int) -> None:
+            try:
+                session.record_cchia_rights(order, outcome, expires_at)
+            except Exception as exc:  # noqa: BLE001 - a thread of its own: nothing above it logs
+                logger.error(
+                    "%s: the state of cchia's rights was not recorded: %s",
+                    session_id,
+                    type(exc).__name__,
+                )
+
+        def hand(order: str, outcome: str, expires_at: int) -> None:
+            name = f"cchia-rights-{session_id}"
+            threading.Thread(
+                target=record, args=(order, outcome, expires_at), name=name, daemon=True
+            ).start()
+
+        return hand
+
+    def _hand_late(self, session_id: str, session: HuntSession, late: tuple[str, str, int]) -> None:
+        """Queue a late regrant answer of the session, in the sender's order, and start a thread
+        that records what is queued; it never waits for the recording (the sender calls it)."""
+        self._queue_late(session_id, late)
+        name = f"regrant-answer-{session_id}"
+        threading.Thread(
+            target=self._record_late, args=(session_id, session), name=name, daemon=True
+        ).start()
+
+    def _queue_late(self, session_id: str, answer: tuple[str, str, int]) -> None:
+        """Queue a regrant answer of the session, late or direct, in the order it arrives."""
+        with self._late_lock:
+            self._late.setdefault(session_id, deque()).append(answer)
+
+    def _take_late(self, session_id: str) -> list[tuple[str, str, int, dict[str, object] | None]]:
+        """Every late regrant answer of the session queued so far, oldest first, with the scope
+        of a grant; none is left queued. Called inside the session's step."""
+        with self._late_lock:
+            queued = self._late.pop(session_id, deque())
+        taken: list[tuple[str, str, int, dict[str, object] | None]] = []
+        for answer, outcome, until in queued:
+            scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
+            taken.append((answer, outcome, until, scope))
+        return taken
+
+    def _record_late(self, session_id: str, session: HuntSession) -> None:
+        """Record the session's regrant answers queued so far, in the order they were queued,
+        whichever thread enters the session first (N-8, R5-m1). Whatever goes wrong is logged
+        with its type and how many answers it took, never its message, and never reaches
+        ``threading.excepthook`` (R4-m1)."""
+        taken: list[int] = []
+
+        def take() -> list[tuple[str, str, int, dict[str, object] | None]]:
+            answers = self._take_late(session_id)
+            taken.append(len(answers))
+            return answers
+
         try:
-            session.record_contain_regrant(answer, outcome, until, scope)
-        except (PromotionRejected, EvidenceError) as exc:
+            session.record_contain_regrants(take)
+        except Exception as exc:  # noqa: BLE001 - a thread of its own: nothing above it logs
+            if not taken:  # the step failed before it took them: they stay queued
+                logger.error(
+                    "%s: the contain regrant answers were left queued: %s",
+                    session_id,
+                    type(exc).__name__,
+                )
+                return
+            lost = sum(taken)
             logger.error(
-                "%s: the contain regrant was not recorded: %s", session_id, type(exc).__name__
+                "%s: %d contain regrant %s not recorded: %s",
+                session_id,
+                lost,
+                "answer was" if lost == 1 else "answers were",
+                type(exc).__name__,
             )
 
     def promote(self, session_id: str, *, actor: str, approval: ApprovalRequest) -> tuple[str, str]:
@@ -612,19 +847,25 @@ class EngineSessions:
 
         Then, once (ADR-015 item 4): ask the granter for the contain binding, marked promoted, and
         record its answer and the scope it resolved (``contain_grant``); and evaluate an open proposal again, on a new
-        checkpoint. Neither is ever done for a session that is not in ``enforce``."""
+        checkpoint, which starts a rung 1 or 2 that needs no signature (ADR-007; it does not wait for
+        it). Neither is ever done for a session that is not in ``enforce``."""
         session = self._session(session_id)
         engine = self.engine(session_id)
         if session is None or engine is None:
             raise KeyError(session_id)
+        if self._grants.contain_live_in(session.info.scope.namespace, besides=session_id):
+            session.refuse_promotion(CONTAIN_IN_NAMESPACE, actor)
         session.promote(actor=actor, approval=approval)
         if session.mode is not Mode.ENFORCE:  # explicit: an observe session never holds contain
             return "refused", "not_promoted"
         until = int(session.expires_at.timestamp())
         answer, outcome = self._grants.ask_contain(session_id, until, wait_s=GRANT_WAIT_S)
         scope = self._grants.contain_scope(session_id) if answer == GRANTED else None
+        form = self._grants.contain_isolation(session_id) if answer == GRANTED else None
         try:
-            session.record_contain_grant(answer, outcome, until, scope)
+            session.record_contain_grant(
+                answer, outcome, until, scope, None if form is None else form.answer()
+            )
         except (PromotionRejected, EvidenceError) as exc:
             logger.error(
                 "%s: the contain answer was not recorded: %s", session_id, type(exc).__name__
@@ -633,47 +874,239 @@ class EngineSessions:
         return answer, outcome
 
     def _evaluate_again(self, session_id: str, session: HuntSession, engine: PolicyEngine) -> None:
-        """The open proposal, if any, decided again after the promotion, on a new checkpoint."""
-        proposal = session.current_proposal
-        if proposal is None:
-            return
+        """The open proposal, if any, decided again after the promotion, on a new checkpoint. One
+        per promotion, so it is never charged to the controller's (``MAX_RELAYED_CHECKPOINTS``)."""
         try:
-            self.allow_checkpoint(session_id)
-            session.checkpoint(actor=ENGINE_ACTOR, proposal_id=proposal.proposal_id)
-            engine.decide(proposal.proposal_id)
+            proposal = session.current_proposal
+            if proposal is not None:
+                session.checkpoint(actor=ENGINE_ACTOR, proposal_id=proposal.proposal_id)
+                if self._settle is None:
+                    engine.decide(proposal.proposal_id)
         except Exception as exc:  # noqa: BLE001 - the promotion stands; the reason is logged
             logger.error(
                 "%s: the open proposal was not evaluated again: %s", session_id, type(exc).__name__
             )
+        with self._lock:  # from here on a turn of the detectors may settle a proposal too
+            if session_id in self._sessions:  # not one that closed meanwhile
+                self._answered.add(session_id)
+        self._settled(session_id)
+
+    def settle_with(self, settle: Callable[[str], None]) -> None:
+        """``settle(session_id)`` decides the open proposal of a promoted session and starts what
+        needs no signature (``engine.operator``). Called after a promotion and after each turn of
+        the detectors, from several threads; it must not raise nor wait for an action."""
+        self._settle = settle
+
+    def _settled(self, session_id: str) -> None:
+        with self._lock:
+            answered = session_id in self._answered
+        if answered and self._settle is not None:
+            self._settle(session_id)
+
+    def contain_refusal(self, session_id: str) -> str | None:
+        """Why no action may run for want of the contain grant, or None."""
+        answer = self._grants.contain_answer(session_id)
+        if answer == GRANTED:
+            return None
+        return CONTAIN_GRANT_UNKNOWN if answer == UNKNOWN else CONTAIN_NOT_GRANTED
 
     def sweep(self) -> None:
         """Forget the sessions that are closed, and ask for their revoke."""
         with self._lock:
             self._open_ones()
 
-    def start(self, period_s: float = SWEEP_PERIOD_S) -> None:
-        """Sweep every ``period_s`` in a daemon thread until ``close``."""
-        if not period_s > 0:
-            raise ValueError("period_s must be positive")
+    def revoke_orphans(self) -> list[str]:
+        """Ask for the revoke of every unsealed session on disk that is not this process's, and
+        return their ids. Raises ``OSError`` if the evidence folder cannot be listed: not knowing
+        is never "none". See the module."""
+        try:
+            with os.scandir(self._root) as entries:
+                found = sorted(
+                    entry.name
+                    for entry in entries
+                    if SESSION_ID.fullmatch(entry.name)
+                    and (
+                        is_link(Path(entry.path))  # never followed: it is an orphan nobody can read
+                        or entry.is_dir(follow_symlinks=False)
+                        and not os.path.lexists(os.path.join(entry.path, "manifest.json"))
+                    )
+                )
+        except FileNotFoundError:
+            found = []  # no session ever wrote here
+        with self._lock:
+            found = [session_id for session_id in found if session_id not in self._sessions]
+        orphans = []
+        for session_id in found:
+            target, ended = self._orphan_scope(session_id)
+            orphans.append(_Orphan(session_id, target, ended))
+            logger.error(
+                "%s: left open by an engine that died: its revoke is %s, and nobody watches what"
+                " it contained",
+                session_id,
+                orphans[-1].revoke,
+            )
+            if target is not None:
+                self._grants.revoke_orphan(session_id, target, ended)
+        # The newest first, so that old ones never hide them in ``status``; an unknown time may be
+        # the newest.
+        orphans.sort(key=lambda o: math.inf if o.ended is None else o.ended, reverse=True)
+        with self._lock:
+            self._orphans = orphans
+        return found
+
+    def _orphan_scope(self, session_id: str) -> tuple[OrderTarget | None, int | None]:
+        """What the ``session.json`` of an orphan says to revoke, and when its rights end at the
+        latest; None for what it does not say."""
+        if is_link(self._root / session_id):
+            return None, None
+        try:
+            _, info = read_event(self._root / session_id, 0)
+            scope = info["scope"]
+            if info["session_id"] != session_id or not isinstance(scope, dict):
+                return None, None
+            if scope["cluster"] != self._cluster:
+                return None, None
+            target = OrderTarget(
+                kind=scope["kind"], namespace=scope["namespace"], name=scope["name"], uid=_ANY_UID
+            )
+        except (OSError, KeyError, ValueError):
+            return None, None
+        try:
+            created = datetime.fromisoformat(str(info.get("created_at")))
+            return target, int((created + MAX_LIFETIME).timestamp())
+        except (ValueError, OverflowError, OSError):
+            return target, None  # tried until the granter acknowledges it
+
+    def declare_orphans(self) -> None:
+        """Say in the evidence of each orphan that its engine died (``engine_restarted``)."""
+        with self._lock:
+            orphans = list(self._orphans)
+        for orphan in orphans:
+            payload = {"revoke": orphan.revoke, "containment": "not_watched"}
+            written = None
+            try:
+                path = self._root / orphan.session_id
+                written = declare_restart(path, payload, clock=self._clock)
+            except Exception as exc:  # noqa: BLE001 - said below, and the others are still made
+                logger.error("%s: %s", orphan.session_id, type(exc).__name__)
+            if written is None:
+                logger.error("%s: its evidence could not say so", orphan.session_id)
+                orphan.event = "not_recorded"
+                continue
+            orphan.event, size = written
+            if size:
+                self._quota.charge(size)  # never refused, as what ends a session
+
+    def orphans(self) -> tuple[list[dict[str, str | None]], int]:
+        """The newest ``MAX_ORPHANS_SHOWN`` orphans found at the start, and how many there are."""
+        with self._lock:
+            orphans = self._orphans
+        shown = orphans[:MAX_ORPHANS_SHOWN]
+        ended = self._grants.orphans_ended()
+        return [o.shown(ended.get(o.session_id, o.revoke)) for o in shown], len(orphans)
+
+    def recheck(self) -> None:
+        """Look again at the containment of each open session that has one, each on its own
+        thread; one whose last look did not end is left for the next time. Waits for none."""
+        with self._lock:
+            self._looks = {i: look for i, look in self._looks.items() if look.is_alive()}
+            for session_id, (_, engine) in self._open_ones().items():
+                if not engine.watching or session_id in self._looks:
+                    continue
+                look = threading.Thread(
+                    target=engine.recheck, name=f"recheck-{session_id}", daemon=True
+                )
+                self._looks[session_id] = look
+                look.start()
+
+    def watch(self, session_id: str, pod_uid: str, labels: Mapping[str, str] | None) -> None:
+        """Give the open session its detectors' runner (``engine.detection``), on the pod its
+        sensor was attached to."""
+        with self._lock:
+            found = self._open_ones().get(session_id)
+        if found is not None:
+            self._detection.watch(*found, pod_uid, labels)
+
+    def detector(self, session_id: str) -> DetectorRunner | None:
+        return self._detection.runner(session_id)
+
+    def detectors_state(self, session_id: str) -> str:
+        return self._detection.state(session_id)
+
+    def also_seen(self, session_id: str) -> list[dict[str, object]]:
+        return self._detection.also_seen(session_id)
+
+    def limits_reached(self, session_id: str) -> list[str]:
+        return self._detection.limits_reached(session_id)
+
+    def open_ids(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._open_ones())
+
+    def detect(self) -> None:
+        """Start a turn of the detectors of each open session. Waits for none."""
+        self._detection.turn(self.open_ids())
+
+    def join_detectors(self, timeout_s: float) -> None:
+        """Wait for the turns that run."""
+        self._detection.join(timeout_s)
+
+    def _looking(self) -> bool:
+        with self._lock:
+            return any(look.is_alive() for look in self._looks.values())
+
+    def start(
+        self,
+        period_s: float = SWEEP_PERIOD_S,
+        *,
+        recheck_s: float = RECHECK_PERIOD_S,
+        detect_s: float = DETECT_PERIOD_S,
+    ) -> None:
+        """Sweep every ``period_s``, look at the containments again every ``recheck_s`` and turn
+        the detectors every ``detect_s``, each in a daemon thread, until ``close``; and declare
+        the orphans found, once."""
+        if not (period_s > 0 and recheck_s > 0 and detect_s > 0):
+            raise ValueError("period_s, recheck_s and detect_s must be positive")
         if self._thread is not None:
             raise RuntimeError("the sweep is started once")
         self._thread = threading.Thread(
-            target=self._loop, args=(period_s,), name="session-sweep", daemon=True
+            target=self._loop, args=(period_s, self.sweep), name="session-sweep", daemon=True
+        )
+        self._recheck_thread = threading.Thread(
+            target=self._loop, args=(recheck_s, self.recheck), name="session-recheck", daemon=True
+        )
+        self._detect_thread = threading.Thread(
+            target=self._loop, args=(detect_s, self.detect), name="session-detect", daemon=True
         )
         self._thread.start()
+        self._recheck_thread.start()
+        self._detect_thread.start()
+        if self._orphans:  # reading their whole chain takes a while: nothing waits for it
+            self._orphan_thread = threading.Thread(
+                target=self.declare_orphans, name="orphan-declare", daemon=True
+            )
+            self._orphan_thread.start()
 
-    def _loop(self, period_s: float) -> None:
+    def _loop(self, period_s: float, turn: Callable[[], None]) -> None:
         while not self._stop.wait(period_s):
             try:
-                self.sweep()
-            except Exception as exc:  # noqa: BLE001 - the sweep must go on
-                logger.error("the session sweep failed: %s", type(exc).__name__)
+                turn()
+            except Exception as exc:  # noqa: BLE001 - the sweep and the watch must go on
+                name = getattr(turn, "__name__", "turn")
+                logger.error("the session %s failed: %s", name, type(exc).__name__)
 
     def close(self) -> None:
-        """Stop the sweep thread."""
+        """Stop the sweep, the watch and the detectors."""
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(5)
+        for thread in (
+            self._thread,
+            self._recheck_thread,
+            self._detect_thread,
+            self._orphan_thread,
+        ):
+            if thread is not None:
+                thread.join(5)
+        self.join_detectors(5)
 
     def pending_revokes(self) -> list[str]:
         """The sessions whose revoke the granter has not acknowledged yet."""
@@ -734,7 +1167,15 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
         return {"state": state.value}
 
     def status(args: Mapping[str, object]) -> object:
-        return {"sessions": sessions.summary(), "pending_revokes": sessions.pending_revokes()}
+        orphans, total = sessions.orphans()
+        return {
+            "sessions": sessions.summary(),
+            "pending_revokes": sessions.pending_revokes(),
+            "orphans": orphans,
+            "orphans_total": total,
+            "cchia": "on" if sessions.assessed else "off",  # off: no session is assessed (ADR-017)
+            "log_lines_dropped": LINES.dropped,  # since the engine started: the log was too slow
+        }
 
     def sensor_status(args: Mapping[str, object]) -> object:
         if set(args) != {"session_id", "sensor", "status", "reason"}:
@@ -772,10 +1213,45 @@ def engine_handlers(sessions: EngineSessions) -> dict[str, Handler]:
             raise RequestRefused("evidence_quota") from None
         return {"citation": citation}
 
-    return {
-        "session.record": record,
-        "session.sensor_status": sensor_status,
-        "session.sensor_attached": sensor_attached,
-        "session.abort": abort,
-        "status": status,
-    }
+    return busy_as_a_code(
+        {
+            "session.record": record,
+            "session.sensor_status": sensor_status,
+            "session.sensor_attached": sensor_attached,
+            "session.abort": abort,
+            "status": status,
+        }
+    )
+
+
+SESSION_BUSY = "session_busy"
+
+
+def _from_busy(error: BaseException | None) -> bool:
+    """Whether ``error`` is a ``SessionBusy``, or was raised from one or while one was handled
+    (``__cause__`` and ``__context__``, ``from None`` included): any error raised while handling
+    a refusal of a pass is answered ``session_busy`` too, which a caller may always retry."""
+    seen = 0
+    while error is not None and seen < 16:  # the chain is short; never loop on a cycle
+        if isinstance(error, SessionBusy):
+            return True
+        error, seen = error.__cause__ or error.__context__, seen + 1
+    return False
+
+
+def busy_as_a_code(handlers: Mapping[str, Handler]) -> dict[str, Handler]:
+    """``handlers``, answering ``session_busy`` for a call refused because the session runs its
+    CCHIA pass (``SessionBusy``, ADR-017 item 4), whatever code the handler made of it."""
+
+    def wrap(handler: Handler) -> Handler:
+        def answered(args: Mapping[str, object]) -> object:
+            try:
+                return handler(args)
+            except Exception as exc:
+                if _from_busy(exc):
+                    raise RequestRefused(SESSION_BUSY) from None
+                raise
+
+        return answered
+
+    return {kind: wrap(handler) for kind, handler in handlers.items()}

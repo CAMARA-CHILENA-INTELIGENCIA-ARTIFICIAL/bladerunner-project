@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -122,7 +123,7 @@ def test_no_collector_runs_unless_asked(tmp_path: Path) -> None:
 def test_the_argv_starts_with_an_isolated_interpreter(tmp_path: Path) -> None:
     config = fake_config(tmp_path / "fake", "env")
     argv = runner.build_argv(config, tmp_path / "out", tmp_path / "target", "agents")
-    assert argv[:5] == [str(config.python), "-I", "-X", "utf8", str(config.entry)]
+    assert argv[:6] == [str(config.python), "-I", "-B", "-X", "utf8", str(config.entry)]
 
 
 @pytest.mark.parametrize("collector", ["gh-repo-security", "kubectl-rbac --all", ""])
@@ -497,7 +498,7 @@ def test_the_child_temp_dir_is_private_to_the_run(tmp_path: Path) -> None:
 def test_utf8_mode_comes_from_the_argv_not_the_environment(tmp_path: Path) -> None:
     config = fake_config(tmp_path / "fake", "env")
     argv = runner.build_argv(config, tmp_path / "out", tmp_path / "target", "agents")
-    assert argv[:5] == [str(config.python), "-I", "-X", "utf8", str(config.entry)]
+    assert argv[:6] == [str(config.python), "-I", "-B", "-X", "utf8", str(config.entry)]
 
 
 # --- TASK-014 E7b: the kubectl pin is the repository's, never the caller's ------------------------
@@ -566,3 +567,195 @@ def test_without_the_pins_script_collectors_are_refused(
     result = runner.run(config, tmp_path / "out", "agents")
     assert (result.outcome, result.reason) == ("not_started", "kubectl_not_pinned")
     assert not (tmp_path / "out").exists()
+
+
+# --- TASK-034 (ADR-017 item 6): an abort kills the run and never waits for it ---------------
+
+
+def test_a_cancelled_run_kills_its_tree_at_once(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "sleeper", deadline_s=60.0)
+    output = tmp_path / "out"
+    cancel = threading.Event()
+    pids_file = output / "pids.json"
+
+    def cancel_once_started() -> None:
+        until = time.monotonic() + 30
+        while not pids_file.exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        cancel.set()
+
+    threading.Thread(target=cancel_once_started, daemon=True).start()
+    started = time.monotonic()
+    result = runner.run(config, output, "agents", cancel=cancel)
+    assert result.outcome == "cancelled"
+    assert time.monotonic() - started < 30  # not the 60 s deadline
+    pids = json.loads(pids_file.read_text(encoding="utf-8"))
+    assert _wait_gone(pids, time.monotonic() + 3) == []
+
+
+def test_a_run_cancelled_before_it_starts_starts_nothing(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "env")
+    cancel = threading.Event()
+    cancel.set()
+    result = runner.run(config, tmp_path / "out", "agents", cancel=cancel)
+    assert result.outcome == "cancelled"
+    assert not (tmp_path / "out" / "seen.json").exists()
+
+
+# --- Fix round (Le-A security m-2): the output has a byte limit, enforced while it runs ---
+
+
+def test_an_output_over_the_byte_limit_is_killed_and_too_large(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "flood", max_output_bytes=1 << 20)
+    began = time.monotonic()
+    done = runner.run(config, tmp_path / "out", "agents")
+    assert done.outcome == "output_too_large"
+    assert time.monotonic() - began < 10  # killed well before its 120 s
+
+
+def test_a_completed_run_over_the_byte_limit_is_too_large(tmp_path: Path) -> None:
+    config = fake_config(
+        tmp_path / "fake", "big_assessment", assessment={}, max_output_bytes=100_000
+    )
+    assert runner.run(config, tmp_path / "out", "agents").outcome == "output_too_large"
+
+
+def test_the_byte_limit_must_be_a_positive_integer(tmp_path: Path) -> None:
+    for bad in (0, -1, 1.5, True):
+        with pytest.raises(ValueError):
+            fake_config(tmp_path / "fake", "env", max_output_bytes=bad)
+
+
+# --- Fix round 2 (Le-A security N-2, R-m2): files counted too, measured apart from the cancel ---
+
+
+def test_an_output_over_the_file_limit_is_killed_and_too_large(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "many_files", max_output_files=200)
+    began = time.monotonic()
+    done = runner.run(config, tmp_path / "out", "agents")
+    assert done.outcome == "output_too_large"
+    assert time.monotonic() - began < 10  # killed well before its 120 s
+
+
+def test_the_temp_folder_counts_toward_the_limit(tmp_path: Path) -> None:
+    config = fake_config(tmp_path / "fake", "tmp_flood", max_output_bytes=1 << 20)
+    began = time.monotonic()
+    assert runner.run(config, tmp_path / "out", "agents").outcome == "output_too_large"
+    assert time.monotonic() - began < 10
+
+
+def test_the_file_limit_must_be_a_positive_integer(tmp_path: Path) -> None:
+    for bad in (0, -1, 1.5, True):
+        with pytest.raises(ValueError):
+            fake_config(tmp_path / "fake", "env", max_output_files=bad)
+
+
+def test_the_file_limit_is_the_evidences(tmp_path: Path) -> None:
+    from bladerunner.hunt import evidence
+
+    assert runner.MAX_OUTPUT_FILES == evidence._MAX_CCHIA_FILES
+
+
+def test_an_unreadable_folder_is_over_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder the measure cannot read is never counted as empty: it is a gap, over the limit."""
+    (tmp_path / "out" / "hidden").mkdir(parents=True)
+    (tmp_path / "out" / "a.json").write_text("{}", encoding="utf-8")
+    assert not runner.over_limits([tmp_path / "out"], 1 << 20, 100)
+    real = os.scandir
+
+    def scandir(path: Any) -> Any:
+        if Path(path).name == "hidden":
+            raise PermissionError("chmod 000")
+        return real(path)
+
+    monkeypatch.setattr(runner.os, "scandir", scandir)
+    assert runner.over_limits([tmp_path / "out"], 1 << 20, 100)
+
+
+def test_the_measure_stops_at_the_file_limit(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    for n in range(30):
+        (out / f"e{n}").touch()
+    assert not runner.over_limits([out], 1 << 20, 30)
+    assert runner.over_limits([out], 1 << 20, 29)
+    assert runner.over_limits([out], 10, 100) is False
+    (out / "big").write_bytes(b"x" * 11)
+    assert runner.over_limits([out], 10, 100)
+
+
+def test_a_cancel_is_honoured_while_the_output_is_measured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The measure runs apart from the loop that watches the cancel: a slow walk never delays
+    the abort."""
+
+    def slow(paths: Any, max_bytes: int, max_files: int) -> bool:
+        time.sleep(3)
+        return False
+
+    monkeypatch.setattr(runner, "over_limits", slow)
+    config = fake_config(tmp_path / "fake", "sleeper", deadline_s=60.0)
+    output = tmp_path / "out"
+    cancel = threading.Event()
+    pids_file = output / "pids.json"
+    cancelled_at: list[float] = []
+
+    def cancel_once_started() -> None:
+        until = time.monotonic() + 30
+        while not pids_file.exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        time.sleep(0.4)  # a measure is under way by now
+        cancelled_at.append(time.monotonic())
+        cancel.set()
+
+    threading.Thread(target=cancel_once_started, daemon=True).start()
+    result = runner.run(config, output, "agents", cancel=cancel)
+    assert result.outcome == "cancelled"
+    assert time.monotonic() - cancelled_at[0] < 1.0
+
+
+# --- Fix round 3 (Le-A security re-review 3: N-6) ---
+
+
+@pytest.mark.parametrize("kind", ["cwd_flood", "target_flood"])
+def test_the_working_folder_and_the_target_count_toward_the_limit(
+    tmp_path: Path, kind: str
+) -> None:
+    """N-6: what CCHIA writes by relative paths (its working directory) or in ``--target`` is
+    measured as its output and temp folder are."""
+    config = fake_config(tmp_path / "fake", kind, max_output_bytes=1 << 20)
+    began = time.monotonic()
+    assert runner.run(config, tmp_path / "out", "agents").outcome == "output_too_large"
+    assert time.monotonic() - began < 10
+
+
+def test_the_removal_of_the_working_folder_has_a_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N-6: the run's folders are removed as a refused output is, within a deadline; what is
+    left past it stays, logged, and the run still answers."""
+    import shutil
+
+    real_rmtree, release = shutil.rmtree, threading.Event()
+
+    def slow(path: Any, *args: Any, **kwargs: Any) -> None:
+        release.wait(10)
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", slow)
+    monkeypatch.setattr(runner, "CLEANUP_S", 0.3, raising=False)
+    output = tmp_path / "out"
+    began = time.monotonic()
+    result = runner.run(fake_config(tmp_path / "fake", "env"), output, "agents")
+    took = time.monotonic() - began
+    release.set()
+    assert result.outcome == "completed"
+    assert took < 5
+    work = Path(json.loads((output / "seen.json").read_text(encoding="utf-8"))["cwd"]).parent
+    until = time.monotonic() + 5
+    while work.exists() and time.monotonic() < until:  # the removal goes on after its deadline
+        time.sleep(0.05)
+    assert not work.exists()
