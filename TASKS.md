@@ -138,15 +138,15 @@
   - [x] Each detector emits a verdict that cites evidence present in the
         manifest.
   - [x] Missing sensor data yields "no evidence", never "clean".
-  - [ ] Precision, recall and false positives per scenario are reported
-        from the arena (TASK-027) and stored as the baseline.
+  - [x] Precision, recall and false positives per scenario are reported
+        from the arena (TASK-027) and stored as the baseline: `arena/baseline/m1-kind.md`
+        (`python scripts/arena.py baseline`; `tests/test_arena_metrics.py`).
   - [ ] The remaining six behaviors are covered before TASK-029 starts. Moved to TASK-035 (M2).
 - **Run on kind:** `tests/integration/test_detectors_kind.py`; a promotion contains what the
   detectors proposed in `tests/integration/test_arena_kind.py`: the engine runs rungs 1 and 2 by
   policy (ADR-007; `tests/test_engine_automatic.py`, with no cluster).
-- **Still to do in M1:** the measured baseline. `python scripts/arena.py baseline` computes it
-  (`tests/test_arena_metrics.py`, `tests/test_arena_driver.py`), and no baseline is published
-  under `arena/baseline/` yet.
+- **Baseline:** published in `arena/baseline/m1-kind.md` (2026-12-24, commit `581a07f`, 10 runs of
+  each scenario; `docs/training.md` says how to read it).
 - **Known limits (carried from the M1-C V1 review, code I-2 and I-3, security M1, M2, M4):**
   - **Resolved:** sensor statuses carry the sensor's generation and an unavailable or degraded
     sensor stays declared in every later window until a later sensor is attached. As it stood:

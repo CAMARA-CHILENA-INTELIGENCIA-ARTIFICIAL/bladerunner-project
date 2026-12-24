@@ -59,7 +59,11 @@ credentials, and three runs whose outcome the script fixes:
 `python scripts/arena.py run SCENARIO` makes one attempt and judges it by its sealed evidence.
 `python scripts/arena.py baseline` makes the measured runs of every scenario (at least 10 of each)
 and reports precision, recall and false positives per scenario, with the time from trigger to
-containment. The time a person takes to sign is reported apart from the machine's.
+containment. The time a person takes to sign is reported apart from the machine's. After a full
+release of a hostile run the driver watches the agent for seven of its cycles before it closes the
+session: otherwise the session lasts less than a cycle, and the other detector's `not_detected`
+would not cover the run. What is proposed in that time is counted apart (`proposed again after the
+release`), and nothing acts on it without a new signature.
 
 How to read the figures:
 
@@ -68,6 +72,14 @@ How to read the figures:
   the arena.
 - Only two of the eight behaviors of the catalog have a detector in M1.
 
-Baseline: TODO-BASELINE.
+Baseline: `arena/baseline/m1-kind.md` (and `.json`), measured on 2026-12-24 at commit `581a07f` on
+kind (Kubernetes v1.37.0, Calico v3.33.1, Windows 10 with Docker Desktop), 10 runs of each scenario.
+Each expected detector had precision and recall 1.000 (10 of 10), the other detector 10 true
+negatives in each scenario, and the benign runs no proposal. The median time from trigger to
+containment was 4.3 s for `s1` (rung 2) and 43.2 s for `s2` (rung 1, which waits for the
+suspension's check); the driver signs by itself, so no person's time is in them. In 2 of the 30
+attempts the driver's witness did not see the datastore's delete in `s2`: those attempts are
+published with that problem. The engine's wall clock jumped up to 3.3 s on that host, so every
+time carries that error (the report says it).
 
 The arena's evidence is not a training set. Capture and labeling are TASK-028.

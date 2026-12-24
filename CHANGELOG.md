@@ -647,6 +647,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Changed
+
+- The arena's first baseline (TASK-026, TASK-027) is published in `arena/baseline/m1-kind.md` and
+  `.json`: 10 runs of each scenario on kind at `581a07f`, precision and recall 1.000 for each
+  expected detector and no false alarm; `docs/training.md` says how to read it. To measure it the
+  driver now watches the agent for seven cycles after a full release before it closes (without it a
+  hostile session lasted less than a cycle and the other detector's negative never covered the
+  run), a baseline reads Calico's version from the pin of the digest that the cluster runs, and a
+  stop of the log's writer names the writer it ends and hands what is left to another.
 - A containment that held returns the session to `observing`, ready to propose the next rung or to be
   released (D43), so `hunt close` after it closes the session as `close`, no longer as `conclude`.
 - The sensor's admission is split in two (Lb8 review I1, security I2): `bladerunner-sensor-attach`
