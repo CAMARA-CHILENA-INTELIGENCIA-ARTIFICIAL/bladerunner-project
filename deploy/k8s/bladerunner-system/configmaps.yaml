@@ -22,7 +22,7 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bladerunner-controller-config-66bbe5b4a0
+  name: bladerunner-controller-config-5e2fcf2f53
   namespace: bladerunner-system
   labels:
     app.kubernetes.io/part-of: bladerunner
@@ -40,7 +40,7 @@ data:
       "engine_socket": "/run/bladerunner/engine/engine.sock",
       "resolver_socket": "/run/bladerunner/resolver/resolver.sock",
       "engine_uid": 10002,
-      "sensor_image": "bladerunner-pod-sensor@sha256:9149af1f50c9853f0beb475841fbd96630764ae2eec8cd28c201006522205bf4"
+      "sensor_image": "bladerunner-pod-sensor@sha256:80e6e6d1789d7ad09d5a27e5563fd093b414cba455d80cdf03ffd18ff80815f8"
     }
 ---
 apiVersion: v1
