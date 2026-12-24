@@ -188,6 +188,13 @@ its record"). Reading stops when the session closes, is aborted or expires. An o
 whose sensor nobody reads (the controller container restarted) is declared UNAVAILABLE
 `reader_lost` and aborted, at the controller's start and before every open.
 
+**Leave memory for the sensor in the target pod.** An ephemeral container has no resources of its
+own: the sensor runs in the target pod's cgroup and draws on its memory limit. Its resident set was
+about 23 MiB on kind (2026-12-13, with the sensor of that date; TODO-SENSOR-MEMORY). An agent that
+already runs close to its limit can be killed for memory when a hunt starts, so leave that margin
+before you hunt it. M1 admits one sensor per pod; a second one is refused. `SECURITY.md` has the
+measurement and what it does not cover.
+
 The sensor's log stays on the node: the kubelet keeps each container's log, `br-sensor-*`
 included, for the pod's life. The sensor omits, before it writes: the values of the
 `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,

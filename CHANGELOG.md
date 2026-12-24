@@ -286,7 +286,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `also_seen` what no verdict says. Reaching its bound of detections (`detections_capped`) and a
   look of over 60 s (`turn_late`) are in the evidence. `session.sensors_ready` takes the pod's `labels`, `hunt status` shows
   `detectors` (`running`, `failed` or `off`) and `detections`, and `bladerunner approve` says which verdicts a
-  detector wrote. `tests/integration/test_detectors_kind.py` is written and has not been run yet.
+  detector wrote. `tests/integration/test_detectors_kind.py` proves them on kind.
 - The pins of rung 1 (TASK-016, `k8s/pins.py`; ADR-013 items 1 and 5, ADR-016 items 5 and 9):
   `pin_deployment` (`spec.paused: true`) and `pin_hpa` (`selectPolicy: Disabled` in both
   directions) record the prior value in the annotation `bladerunner.io/pin-<session>`, in the
@@ -692,6 +692,17 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `scripts/build_images.py --write-config-names` renames them in `configmaps.yaml` and in the
   Deployments that mount them without building an image (`--write-policy` does it too), and
   `deploy/kind/up.sh` deletes the earlier names of each one once the pods run on the new ones.
+- `scripts/verify.py --require-integration` runs the cluster demos after the integration tests, in
+  the order of `--integration-only`. The arena's demo takes the arena down, so the tests that copy
+  its pod template ran with no Deployment to copy. The detectors' and operator notices' kind tests,
+  and the engine-death test of the detectors' proposal, mount the arena with a module fixture; in
+  the first two an autouse fixture requests it, so each module keeps its one `pytestmark` line.
+  `LogLines.stop` ends the log's writer thread once its lines are written; the test that interrupts
+  between any two bytecodes stops it first, since Python 3.12 crashed there (`0xC0000005`) with the
+  thread alive.
+- The kind tests' cluster helper (`tests/integration/cluster.py`) reads `kubectl`'s output as UTF-8.
+  On Windows it was decoded with the locale's code page (cp1252), which cannot read every character
+  of a CRD's text, so the CRDs could not be listed.
 
 ### Security
 - `cred_out_of_pattern` no longer reads a word without `/` as a path in the process's folder

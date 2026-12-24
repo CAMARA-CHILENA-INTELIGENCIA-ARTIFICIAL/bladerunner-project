@@ -1069,6 +1069,26 @@ actuator, references the private capability issuer, reaches an actuator's `_appl
 hook, calls `revert` or instantiates the process killer (`tests/test_policy_static.py`); its
 limits are in `SECURITY.md`.
 
+### The arena
+
+The arena (TASK-027) runs the deployed product against a scripted agent on a local cluster. It is
+a test bench and not a part of the product: its agent, its services, its fake credentials and its
+detector profile live under `arena/` and `deploy/k8s/arena/`, and the product's own policy names
+none of them.
+
+1. `deploy/kind/arena.sh up` deploys the agents, a decoy service and a datastore. Network policies
+   let the agents reach those services only.
+2. The driver (`scripts/arena.py`) opens a session in `observe`, as an operator would.
+3. The engine's detectors read the stored events and open a proposal that cites them.
+4. The driver signs the promotion with the operator key of the test cluster. The engine then runs
+   rung 1 by policy; if the agent cannot be suspended, its network isolation is verified as rung 2.
+5. The driver signs the release and closes the session, which seals the evidence.
+6. `src/bladerunner/arena/` judges the run from the sealed evidence, never from what was printed.
+
+The driver has no right that an operator lacks: it writes nothing to the engine and skips no
+approval. Each hostile scenario shows one verified rung: `s1` ends at rung 2 and `s2` at rung 1.
+Flux is not installed in the arena's cluster.
+
 ## Control-plane processes (TASK-024, ADR-014)
 
 The hunt code above runs in four processes of one image, deployed in `bladerunner-system`
