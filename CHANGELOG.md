@@ -712,6 +712,13 @@ Versioning: [Semantic Versioning](https://semver.org/).
   of a CRD's text, so the CRDs could not be listed.
 
 ### Security
+- The two folders of a completed CCHIA run are `0750`, no longer `0755`: the engine reads them
+  through the pod's `fsGroup` (10000), so other users get nothing (CodeQL
+  `py/overly-permissive-file`; TASK-034).
+- `tests/test_cli_evidence.py`: an extension header with a negative size is refused either as a
+  header larger than the export writes or, by a `tarfile` with CPython's fix for negative sizes
+  (Python 3.11.18 has it), as bytes after the end of the archive. Either way it is `TAMPERED` and
+  nothing is unpacked (TASK-027).
 - `cred_out_of_pattern` no longer reads a word without `/` as a path in the process's folder
   (`cwd`): a subcommand such as `kubectl run` or `docker run` run from `/` or `/var` was read as
   `/run`, that is `/var/run`, a folder above the honeytoken, and gave `honeytoken_path`. Joined with

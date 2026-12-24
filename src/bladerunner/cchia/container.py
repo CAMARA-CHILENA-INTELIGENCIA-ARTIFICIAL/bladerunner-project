@@ -333,7 +333,8 @@ class Runs:
             return self._unclean(LEFTOVER_FILES)
         if done.outcome == "completed":
             for path in (output, top):  # its folder last: nothing is seen half open
-                os.chmod(path, 0o755)  # nosec B103 - read-only for the engine, its one other reader
+                # Read-only for the engine, its one other reader, through the pod's fsGroup.
+                os.chmod(path, 0o750)  # nosec B103 - a folder: x is needed to list it
         return done.outcome, done.returncode, done.reason
 
     def _start(

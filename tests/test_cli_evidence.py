@@ -781,21 +781,24 @@ N1_CASES = {
 }
 
 
-def _assert_tampered(tmp_path: Path, archive: Path, manifest: str, case: str, reason: str) -> None:
+def _assert_tampered(
+    tmp_path: Path, archive: Path, manifest: str, case: str, reason: str | tuple[str, ...]
+) -> None:
+    reasons = (reason,) if isinstance(reason, str) else reason
     result = runner.invoke(
         cli.app, ["evidence", "verify", str(archive), "--manifest-sha256", manifest]
     )
     assert result.exit_code == 1, (case, result.output, result.exception)
     assert isinstance(result.exception, SystemExit), (case, result.exception)  # never a trace
     assert result.output.splitlines()[0] == "TAMPERED", (case, result.output)
-    assert f"archive: {reason}" in result.output, (case, reason, result.output)
+    assert any(f"archive: {r}" in result.output for r in reasons), (case, reason, result.output)
     out = tmp_path / "out"
     unpacked = runner.invoke(
         cli.app, ["evidence", "unpack", str(archive), str(out), "--manifest-sha256", manifest]
     )
     assert unpacked.exit_code == 1, (case, unpacked.output, unpacked.exception)
     assert isinstance(unpacked.exception, SystemExit), (case, unpacked.exception)
-    assert reason in unpacked.output, (case, reason, unpacked.output)
+    assert any(r in unpacked.output for r in reasons), (case, reason, unpacked.output)
     assert not out.exists()
     assert not (tmp_path / "evil").exists() and not (tmp_path.parent / "evil").exists()
 
@@ -829,7 +832,10 @@ def test_an_extension_header_larger_than_the_export_writes_is_tampered(
     kind, size = N1_CASES[case]
     archive = tmp_path / "evidence.tar"
     archive.write_bytes(_extension(_export(root).stdout, kind, size))
-    _assert_tampered(tmp_path, archive, manifest, case, LARGER)
+    # A tarfile with CPython's fix for negative sizes (Python 3.11.18 has it, 3.12.10 does not)
+    # ends the archive at that header: the bytes after it are refused instead.
+    reasons = (LARGER, END) if case.endswith("_negative") else (LARGER,)
+    _assert_tampered(tmp_path, archive, manifest, case, reasons)
 
 
 # The reviewer's third round (ld-a-rr2: attack2.py, deepfile.py). I-1: a name deeper than the
@@ -840,6 +846,7 @@ DEEP = 1100
 DEEPER = "a name deeper than the export writes"
 NOT_SAME = "not the bytes the export writes"
 LARGER = "a header larger than the export writes"
+END = "bytes after the end of the archive"
 
 
 def _deep_archive(with_folders: bool) -> bytes:

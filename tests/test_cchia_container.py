@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import socket
+import stat
 import sys
 import threading
 import time
@@ -369,6 +370,16 @@ volume = output.parent.parent
     assert box.outputs() == [RUN]
     assert [p.name for p in (tmp_path / "output" / RUN).iterdir()] == ["out"]
     assert list((tmp_path / "work").iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+def test_a_completed_runs_folders_are_open_to_the_engines_group_alone(tmp_path: Path) -> None:
+    # The engine reads them through the pod's fsGroup (10000): other users get nothing.
+    box = Box(tmp_path, GOOD)
+    assert box.run()["outcome"] == "completed"
+    top = tmp_path / "output" / RUN
+    for path in (top, top / "out"):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o750, path
 
 
 @pytest.mark.parametrize("volume", ["output", "work"])
