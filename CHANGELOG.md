@@ -745,6 +745,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
   an http(s) URL's token alone; and JSON inside a shell string, whose name ends in an escaped quote
   (`sh -c 'curl -d "{\"password\": \"x\"}"'`). Each stays linear in the item's length. The
   sensor image's digest changes with it (M1-D correction 1, item 4).
+- `cred_out_of_pattern` no longer says `not_detected` for path forms SECURITY.md said it covers: a
+  path glued to a short option (`tar -C/var/run//arena -cf- honey`), `//` and `/./` in an item it
+  cannot split, and a `file://` URL with percent-encoded letters (`file:///var/run/%61rena/...`),
+  which curl decodes. The pod sensor sends no working folder, so a relative name read inside a
+  credential folder (`cat token`, `cat ./..data/token`) said `not_detected`: a credential folder of
+  the profile (`prefix`) now lists the files it holds (`names`; the service account's `token`,
+  `ca.crt` and `namespace` in both delivered profiles), and with no working folder a relative piece
+  that names one, starts a segment with `..`, is `.` or `..`, or is a shell pattern is no evidence.
+  A file of a name not listed, read from inside its folder, is still not seen; that the sensor
+  send `cwd` is left for M2 (M1-D correction 1, item 3).
 - The two folders of a completed CCHIA run are `0750`, no longer `0755`: the engine reads them
   through the pod's `fsGroup` (10000), so other users get nothing (CodeQL
   `py/overly-permissive-file`; TASK-034).
