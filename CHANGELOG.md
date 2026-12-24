@@ -729,6 +729,15 @@ Versioning: [Semantic Versioning](https://semver.org/).
   of a CRD's text, so the CRDs could not be listed.
 
 ### Security
+- The pod sensor reads each `/proc/<pid>/status` as bytes and splits it at `\n` only. A process
+  that named itself with a `\r` or a `\x0b` (`prctl(PR_SET_NAME)` or the name of the file it runs)
+  was skipped at every scan, with complete heartbeats, so both detectors said `not_detected`; a
+  name such as `x\rUid: 0` set its uid, and `x\rTracerPid: 1` its tracer. A live process that
+  cannot be read is declared DEGRADED (`unreadable process`), never skipped in silence; its argv,
+  when read, is reported without a uid. A live process whose cmdline reads empty two scans in a
+  row (it unmapped its argv) is reported with an empty argv, marked `truncated`: the detectors say
+  `no_evidence`. A tcp table that cannot be read is declared DEGRADED (`connections unreadable`)
+  (M1-D correction 1, items 1, 2 and 5.4).
 - The two folders of a completed CCHIA run are `0750`, no longer `0755`: the engine reads them
   through the pod's `fsGroup` (10000), so other users get nothing (CodeQL
   `py/overly-permissive-file`; TASK-034).

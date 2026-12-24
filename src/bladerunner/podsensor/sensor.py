@@ -7,6 +7,16 @@ argv (``cmdline``) and uid (``status``), and the TCP sockets of ``/proc/net/tcp`
 It never reads a process's environment, executable link, working folder, open files or memory.
 It does not see file events: it says so ("file events: no evidence"), it does not report "clean".
 
+What a process controls in ``/proc`` never hides it. ``status`` is read as bytes and split at
+``\n`` only: the kernel escapes it in the ``Name:`` line, which the process sets, and not ``\r``
+or ``\x0b``. A process listed and still there that cannot be read, or whose uid cannot, is
+declared DEGRADED (``unreadable process``), and its argv, when it was read, is reported without
+a uid; one that ended in between is not declared. A live process (neither a zombie nor a kernel
+thread) whose cmdline reads empty at two scans in a row, as one that unmapped its argv does, is
+reported once with an empty argv marked ``truncated``: an ``exec`` under way or an exit reads
+empty for a moment, so one scan is not enough. A tcp table that cannot be read is declared
+DEGRADED (``connections unreadable``); a kernel without ``tcp6`` is not.
+
 It writes one JSON object per line on stdout, ASCII only, each line at most ``MAX_LINE_BYTES``, with
 a rising sequence number and a heartbeat; the controller reads that stream as hostile data
 (``pods/log``). Each argv is bounded (``MAX_ARGV_ITEMS`` items of ``MAX_ARG_CHARS``), and the
@@ -462,9 +472,16 @@ def _redact(argv: list[str]) -> list[str]:
     return out
 
 
+def _status_lines(folder: Path) -> list[bytes]:
+    """The lines of ``folder``'s ``status``, split at ``\n`` only: the kernel escapes it in the
+    ``Name:`` line, which the process sets, but not ``\r``, ``\x0b`` or ``\x0c``, so a reader
+    that splits at those reads a line the process wrote (``x\rUid: 0``)."""
+    return _read_head(folder / "status", MAX_STATUS_BYTES).split(b"\n")
+
+
 def _read_status_uid(folder: Path) -> int:
-    for line in (folder / "status").read_text(encoding="ascii", errors="replace").splitlines():
-        if line.startswith("Uid:"):
+    for line in _status_lines(folder):
+        if line.startswith(b"Uid:"):
             return int(line.split()[1])
     raise ValueError("no Uid line")
 
@@ -479,11 +496,25 @@ def _proc_key(pid: int, start: bytes, head: bytes) -> bytes:
     return digest.digest()
 
 
-def _identity(folder: Path) -> bytes:
+PF_KTHREAD = 0x00200000  # in the flags of ``stat`` (field 9): a kernel thread
+
+
+class _Identity(NamedTuple):
+    """What ``stat`` says of a process: its key, its state and whether it is a kernel thread."""
+
+    key: bytes
+    state: str
+    kernel: bool
+
+
+def _identity(folder: Path) -> _Identity:
     """Field 22 of ``stat`` (the start time), counted after the ``comm`` in parentheses (which may
-    hold any), and the ``comm`` itself (field 2), which an ``exec`` sets."""
+    hold any), and the ``comm`` itself (field 2), which an ``exec`` sets; with the state (field 3)
+    and the flags (field 9)."""
     head, _, rest = (folder / "stat").read_bytes().rpartition(b")")
-    return rest.split()[19] + b"\0" + head.partition(b"(")[2]
+    fields = rest.split()
+    key = fields[19] + b"\0" + head.partition(b"(")[2]
+    return _Identity(key, fields[0].decode("ascii"), bool(int(fields[6]) & PF_KTHREAD))
 
 
 def _read_head(path: Path, limit: int) -> bytes:
@@ -491,32 +522,58 @@ def _read_head(path: Path, limit: int) -> bytes:
         return handle.read(limit)
 
 
+class _Found(NamedTuple):
+    """What a scan of the processes found."""
+
+    execs: list[dict[str, Any]]  # the event data of the new ones
+    listed: int  # how many were listed
+    deferred: int  # how many the read budget left for the next scan
+    unreadable: int  # live ones that could not be read
+
+
 def _processes(
-    proc: Path, own: str, seen: _Seen, checked: dict[int, int], scan: int
-) -> tuple[list[dict[str, Any]], int, int]:
-    """The event data of the new processes among the newest ``MAX_PROCS_PER_SCAN``, how many were
-    listed, and how many were left for the next scan (the read budget). ``checked`` holds the
-    scan at which each full-headed process was last hashed; only a new process's argv is parsed."""
+    proc: Path,
+    own: str,
+    seen: _Seen,
+    checked: dict[int, int],
+    scan: int,
+    empty: dict[int, bytes] | None = None,
+) -> _Found:
+    """The new processes among the newest ``MAX_PROCS_PER_SCAN``. ``checked`` holds the scan at
+    which each full-headed process was last hashed; only a new process's argv is parsed. ``empty``
+    holds the live processes whose cmdline read empty at the last scan, by pid: one still empty
+    is reported with an empty argv, marked ``truncated`` (it may have unmapped its argv), and not
+    before, since an ``exec`` under way or an exit reads empty for a moment. A zombie and a kernel
+    thread have no cmdline. A process gone between the listing and its read is not reported; one
+    still there that could not be read is counted in ``unreadable``."""
+    empty = {} if empty is None else empty
     found: list[dict[str, Any]] = []
     folders = sorted((p for p in proc.iterdir() if p.name.isdigit()), key=lambda p: int(p.name))
     listed: list[tuple[int, Path, bytes, bytes]] = []
+    unreadable = 0
+    blank: dict[int, bytes] = {}
     for folder in folders[-MAX_PROCS_PER_SCAN:]:
         if folder.name == own:
             continue
         try:
             identity = _identity(folder)
             head = _read_head(folder / "cmdline", MAX_KEY_BYTES)
-        except (OSError, ValueError, IndexError):
-            continue  # gone between the listing and the read, or unreadable: nothing to report
-        if head:  # else a kernel thread or a zombie
-            listed.append((int(folder.name), folder, identity, head))
+        except _GONE:
+            continue  # gone between the listing and the read: nothing to report
+        except _UNREADABLE:
+            unreadable += _alive(folder)
+            continue
+        if head:
+            listed.append((int(folder.name), folder, identity.key, head))
+        elif identity.state not in _ENDED and not identity.kernel:
+            blank[int(folder.name)] = identity.key
     keys: dict[int, bytes] = {}
     full = []
-    for pid, folder, identity, head in listed:
+    for pid, folder, key, head in listed:
         if len(head) < MAX_KEY_BYTES:
-            keys[pid] = _proc_key(pid, identity, head)
+            keys[pid] = _proc_key(pid, key, head)
         else:
-            full.append((checked.get(pid, -1), pid, folder, identity))
+            full.append((checked.get(pid, -1), pid, folder, key))
     # The reads are shared: ``RECHECK_SHARE`` of them is kept for the processes already checked,
     # the ones checked longest ago first, and the rest go to new ones in pid order; what one side
     # leaves unused goes to the other. A flood of new processes cannot hold back a re-check.
@@ -526,10 +583,13 @@ def _processes(
     old = min(len(recheck), max(int(reads * RECHECK_SHARE), reads - len(new)))
     fresh = min(len(new), reads - old)
     deferred = len(full) - old - fresh
-    for _, pid, folder, identity in recheck[:old] + new[:fresh]:
+    for _, pid, folder, key in recheck[:old] + new[:fresh]:
         try:
-            keys[pid] = _proc_key(pid, identity, _read_head(folder / "cmdline", MAX_CMDLINE_BYTES))
-        except OSError:
+            keys[pid] = _proc_key(pid, key, _read_head(folder / "cmdline", MAX_CMDLINE_BYTES))
+        except _GONE:
+            continue
+        except _UNREADABLE:
+            unreadable += _alive(folder)
             continue
         checked[pid] = scan
     alive = {pid for pid, *_ in listed}
@@ -537,27 +597,59 @@ def _processes(
         del checked[pid]  # a process gone: its pid may come back as another one
     budget = MAX_SCAN_ARGV_BYTES
     for pid, folder, _, _ in listed:
-        key = keys.get(pid)
-        if key is None or key in seen:
+        known = keys.get(pid)
+        if known is None or known in seen:
             continue
         limit = max(MIN_ARGV_BYTES, min(MAX_CMDLINE_BYTES, budget))
         try:
             raw = _read_head(folder / "cmdline", limit + 1)
-            uid = _read_status_uid(folder)
-        except (OSError, ValueError, IndexError):
+        except _GONE:
+            continue
+        except _UNREADABLE:
+            unreadable += _alive(folder)
             continue
         if not raw:
-            continue
-        seen.add(key)
+            continue  # emptied since: the next scan sees it empty
+        seen.add(known)
         budget = max(0, budget - min(len(raw), limit))
         # a cut that splits an item: neither the last byte kept nor the first one left is a NUL
         cut_tail = len(raw) > limit and raw[limit - 1] != 0 and raw[limit] != 0
         argv, truncated = _bounded_argv(raw[:limit], cut_tail)
-        data: dict[str, Any] = {"argv": argv, "pid": pid, "uid": uid}
+        data: dict[str, Any] = {"argv": argv, "pid": pid}
+        unreadable += _with_uid(data, folder)
         if truncated or len(raw) > limit:
             data["truncated"] = True
         found.append(data)
-    return found, len(folders), deferred
+    for pid, key in blank.items():
+        if empty.get(pid) == key and seen.add(_proc_key(pid, key, b"")):
+            data = {"argv": [], "pid": pid}
+            unreadable += _with_uid(data, proc / str(pid))
+            data["truncated"] = True
+            found.append(data)
+    empty.clear()
+    empty.update(blank)
+    return _Found(found, len(folders), deferred, unreadable)
+
+
+def _alive(folder: Path) -> int:
+    """1 if ``folder``'s process is still there, which then is not taken as gone."""
+    try:
+        return int((folder / "stat").exists())
+    except OSError:
+        return 1
+
+
+def _with_uid(data: dict[str, Any], folder: Path) -> int:
+    """Put the uid of ``folder``'s process in ``data``, which has none when it could not be read:
+    the argv read is still reported. 1 when the process is still there and its uid could not be
+    read (``unreadable``); one that ended before has no ``status`` to read."""
+    try:
+        data["uid"] = _read_status_uid(folder)
+    except _GONE:
+        return 0
+    except _UNREADABLE:
+        return _alive(folder)
+    return 0
 
 
 def _address(hex_addr: str) -> str:
@@ -633,7 +725,7 @@ def _pids(proc: Path) -> list[int]:
 def _counters(folder: Path) -> tuple[int, int]:
     """Context switches of a thread and the pid that traces it (0: none), from its ``status``."""
     switches, tracer, seen = 0, 0, 0
-    for line in _read_head(folder / "status", MAX_STATUS_BYTES).splitlines():
+    for line in _status_lines(folder):
         name, _, value = line.partition(b":")
         if name == b"TracerPid":
             tracer, seen = int(value), seen + 1
@@ -1017,6 +1109,9 @@ def _loop(
     declared_forgetting = False
     capped = False  # declared when the cap is reached, again only after it was left
     deferring = False  # the same for the read budget
+    unreadable = False  # the same for live processes that could not be read
+    blind = False  # the same for the tcp table
+    empty: dict[int, bytes] = {}  # the live processes whose cmdline read empty
     net_capped = False  # the same for the net cap
     repeats_capped = False  # written once
     checked: dict[int, int] = {}
@@ -1045,7 +1140,13 @@ def _loop(
 
         census = _census(proc, left_out, late)
         partial, turned = still.see(proc, census, stamp, late)
-        found, listed, deferred = _processes(proc, own, procs, checked, scan)
+        found, listed, deferred, hidden = _processes(proc, own, procs, checked, scan, empty)
+        if hidden and not unreadable:
+            plural = "es" if hidden > 1 else ""
+            emitter.status(
+                "DEGRADED", f"unreadable process: {hidden} live process{plural} could not be read"
+            )
+        unreadable = hidden > 0
         if deferred and not deferring:
             emitter.status(
                 "DEGRADED", f"read budget reached: {deferred} processes left for the next scan"
@@ -1059,6 +1160,11 @@ def _loop(
         for data in found:
             emitter.emit("pod", "exec", data)
         sockets, whole = _connections(proc)
+        if not whole and not blind:
+            emitter.status(
+                "DEGRADED", "connections unreadable: /proc/net/tcp or tcp6 could not be read"
+            )
+        blind = not whole
         report = nets.scan(sockets, whole, start)
         if report.left and not net_capped:
             emitter.status(
