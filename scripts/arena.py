@@ -77,6 +77,7 @@ from bladerunner.arena.metrics import (
     measure_run,
     parse_baseline,
     summary,
+    written_commit,
 )
 from bladerunner.arena.sealed import (
     SensorUse,
@@ -1060,7 +1061,7 @@ def earlier(keep: Path, commit: object, but: Path) -> Earlier:
             kept = json.loads(path.read_bytes())
             if path.name.startswith(BATCH):
                 made = len(kept["runs"]) + len(kept["discarded"])
-                if kept["environment"]["commit"] == commit:
+                if written_commit(kept["environment"]["commit"]) == commit:
                     batches += 1
                     batched += made
                 else:

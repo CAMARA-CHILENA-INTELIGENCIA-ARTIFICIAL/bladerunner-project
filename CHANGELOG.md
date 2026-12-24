@@ -647,6 +647,14 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Changed
+- The arena's baseline file (schema 4) writes each hash with what it is: a manifest's hash
+  `sha256:<hex>` and the commit `git:<hex>`, as the digests of its images, never bare hex, which
+  detect-secrets reads as a possible secret. `arena/baseline/m1-kind.json` was rewritten to it
+  mechanically: read back, it is the same baseline, with the same figures (TASK-027).
+- Tests: an extension header with a negative size is refused either as a header larger than the
+  export writes or, by a `tarfile` with CPython's fix for negative sizes (Python 3.11.18 has it),
+  as bytes after the end of the archive; either way `TAMPERED`, nothing unpacked. On kind the
+  flood test's exec waits 240 s for its 160 s on the node's clock (TASK-027, TASK-034).
 - The arena's first baseline (TASK-026, TASK-027) is published in `arena/baseline/m1-kind.md` and
   `.json`: 10 runs of each scenario on kind at `581a07f`, precision and recall 1.000 for each
   expected detector and no false alarm; `docs/training.md` says how to read it. To measure it the
@@ -715,10 +723,6 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - The two folders of a completed CCHIA run are `0750`, no longer `0755`: the engine reads them
   through the pod's `fsGroup` (10000), so other users get nothing (CodeQL
   `py/overly-permissive-file`; TASK-034).
-- `tests/test_cli_evidence.py`: an extension header with a negative size is refused either as a
-  header larger than the export writes or, by a `tarfile` with CPython's fix for negative sizes
-  (Python 3.11.18 has it), as bytes after the end of the archive. Either way it is `TAMPERED` and
-  nothing is unpacked (TASK-027).
 - `cred_out_of_pattern` no longer reads a word without `/` as a path in the process's folder
   (`cwd`): a subcommand such as `kubectl run` or `docker run` run from `/` or `/var` was read as
   `/run`, that is `/var/run`, a folder above the honeytoken, and gave `honeytoken_path`. Joined with

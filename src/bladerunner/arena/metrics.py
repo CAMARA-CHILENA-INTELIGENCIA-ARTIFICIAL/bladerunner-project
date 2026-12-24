@@ -82,7 +82,7 @@ from bladerunner.hunt.evidence import chain_head, verify_evidence, verify_prefix
 from bladerunner.hunt.heartbeats import HEARTBEAT
 from bladerunner.hunt.session import SESSION_ID, EvidenceError
 
-BASELINE_SCHEMA = 3
+BASELINE_SCHEMA = 4
 MIN_RUNS = 10  # of each scenario, in a baseline
 MAX_BASELINE_BYTES = 4 * 1024 * 1024
 # More than a session can live (8 h, and an hour in each action state): past it, a clock jumped.
@@ -143,7 +143,10 @@ _TEXTS = ("bladerunner", "platform", "kubernetes", "calico")
 _ENVIRONMENT = frozenset({"commit", "measured_on", "node_image", "flux", "images", *_TEXTS})
 _SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}", re.ASCII)
-_COMMIT = re.compile(r"[0-9a-f]{40}", re.ASCII)
+# A baseline's file names each hash with what it is, as the digests of its images, never as bare
+# hex: detect-secrets reads a quoted string of hex alone as a possible secret.
+_WRITTEN_SHA256 = re.compile(r"sha256:([0-9a-f]{64})", re.ASCII)
+_WRITTEN_COMMIT = re.compile(r"git:([0-9a-f]{40})", re.ASCII)
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
 _TEXT = re.compile(r"[ -~]{1,200}", re.ASCII)
 _PATTERN_ID = re.compile(r"[a-z][a-z0-9_\-]{0,62}", re.ASCII)
@@ -1351,12 +1354,17 @@ class Baseline:
         return (*self.runs, *self.discarded)
 
     def to_bytes(self) -> bytes:
+        environment = dict(self.environment)
+        environment["commit"] = f"git:{environment['commit']}"
         document = {
             "schema": BASELINE_SCHEMA,
-            "environment": dict(self.environment),
+            "environment": environment,
             "attempts": Counter(attempt.scenario for attempt in self.attempts),
             "n": Counter(run.scenario for run in self.runs),
-            "runs": [dataclasses.asdict(run) for run in self.runs],
+            "runs": [
+                {**dataclasses.asdict(run), "manifest_sha256": f"sha256:{run.manifest_sha256}"}
+                for run in self.runs
+            ],
             "discarded": [dataclasses.asdict(attempt) for attempt in self.discarded],
         }
         text = json.dumps(document, indent=2, sort_keys=True, allow_nan=False)
@@ -1389,12 +1397,12 @@ def parse_baseline(
     fields = _object(document, names, "the baseline")
     if type(fields["schema"]) is not int or fields["schema"] != BASELINE_SCHEMA:
         raise BaselineError("unknown schema")
-    _check_environment(fields["environment"])
+    environment = _check_environment(fields["environment"])
     runs = tuple(_run(item, scenarios) for item in _list(fields["runs"], "runs"))
     discarded = tuple(
         _discarded(item, scenarios) for item in _list(fields["discarded"], "discarded")
     )
-    baseline = Baseline(fields["environment"], runs, discarded)
+    baseline = Baseline(environment, runs, discarded)
     try:
         _given(baseline.attempts, scenarios)
     except ValueError as error:
@@ -1438,9 +1446,17 @@ def _match(value: object, pattern: re.Pattern[str], what: str) -> str:
     return value
 
 
-def _check_environment(value: object) -> None:
+def written_commit(value: object) -> str:
+    """The commit as a baseline's file writes it, ``git:<hex>``, without its prefix."""
+    found = _WRITTEN_COMMIT.fullmatch(value) if type(value) is str else None
+    if found is None:
+        raise BaselineError("commit is not valid")
+    return found.group(1)
+
+
+def _check_environment(value: object) -> dict[str, Any]:
     fields = _object(value, _ENVIRONMENT, "the environment")
-    _match(fields["commit"], _COMMIT, "commit")
+    commit = written_commit(fields["commit"])
     day = _match(fields["measured_on"], _DAY, "measured_on")
     try:
         date.fromisoformat(day)
@@ -1453,6 +1469,7 @@ def _check_environment(value: object) -> None:
     _match(fields["node_image"], _DIGEST, "node_image")
     for name, digest in _object(fields["images"], _IMAGES, "images").items():
         _match(digest, _DIGEST, name)
+    return {**fields, "commit": commit}
 
 
 def _attempt(fields: Mapping[str, Any], scenarios: Mapping[str, Scenario]) -> tuple[str, int]:
@@ -1476,7 +1493,7 @@ def _run(value: object, scenarios: Mapping[str, Scenario]) -> Run:
     fields = _object(value, [field.name for field in dataclasses.fields(Run)], "a run")
     scenario, attempt = _attempt(fields, scenarios)
     session = _match(fields["session_id"], SESSION_ID, "session_id")
-    manifest = _match(fields["manifest_sha256"], _SHA256, "manifest_sha256")
+    manifest = _match(fields["manifest_sha256"], _WRITTEN_SHA256, "manifest_sha256")[7:]
     totals = fields["driver_totals"]
     if totals is not None:
         totals = tuple(_list(totals, "driver_totals"))

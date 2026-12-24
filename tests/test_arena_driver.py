@@ -1132,7 +1132,7 @@ def test_what_is_published_counts_the_earlier_attempts_of_its_commit(tmp_path: P
         record = {"commit": of, "batch": batch, "attempt": {"scenario": S1}}
         (keep / f"{S1}-{n}.json").write_text(json.dumps(record), encoding="utf-8")
     other = json.loads(next(keep.glob("m1-kind-*.json")).read_bytes())
-    other["environment"]["commit"] = "f" * 40  # 4 attempts, and the single one above
+    other["environment"]["commit"] = "git:" + "f" * 40  # 4 attempts, and the single one above
     (keep / "m1-kind-other.json").write_text(json.dumps(other), encoding="utf-8")
     (keep / "m1-kind-broken.json").write_text("{", encoding="utf-8")
     assert run_baseline(Batch(), tmp_path, said) == 0

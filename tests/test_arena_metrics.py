@@ -13,6 +13,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
@@ -2149,7 +2150,20 @@ def test_the_baseline_is_read_back_as_it_was_written() -> None:
     document = json.loads(data)
     assert document["n"] == {"benign": 2, S1: 2, S2: 2}
     assert document["attempts"] == document["n"] and document["discarded"] == []
-    assert document["schema"] == 3 and len(document["runs"]) == 6
+    assert document["schema"] == 4 and len(document["runs"]) == 6
+
+
+def test_the_baseline_writes_each_hash_with_what_it_is_never_as_bare_hex() -> None:
+    # detect-secrets reads a quoted string of hex alone as a possible secret: the published file
+    # names a manifest's hash sha256:<hex> and the commit git:<hex>, as the digests of its images.
+    baseline = example()
+    data = baseline.to_bytes()
+    assert re.search(rb'"[0-9a-f]{20,}"', data) is None
+    document = json.loads(data)
+    assert document["environment"]["commit"] == "git:" + baseline.environment["commit"]
+    for run, written in zip(baseline.runs, document["runs"], strict=True):
+        assert written["manifest_sha256"] == "sha256:" + run.manifest_sha256
+    assert parse_baseline(data, SCENARIOS, min_runs=2) == baseline
 
 
 def test_the_baseline_needs_ten_judged_runs_of_every_scenario() -> None:
@@ -2241,7 +2255,7 @@ def _set(document: Any, path: str, value: object) -> None:
     ("path", "value"),
     [
         ("schema", 2),
-        ("schema", 4),
+        ("schema", 3),
         ("schema", True),
         ("more", 1),
         ("environment", []),
@@ -2266,6 +2280,10 @@ def _set(document: Any, path: str, value: object) -> None:
         ("runs/0/scenario", []),
         ("runs/0/session_id", "hs-1"),
         ("runs/0/manifest_sha256", "A" * 64),
+        ("runs/0/manifest_sha256", "a" * 64),
+        ("runs/0/manifest_sha256", "sha256:" + "A" * 64),
+        ("environment/commit", "0" * 40),
+        ("environment/commit", "sha256:" + "0" * 40),
         ("runs/0/note", "hostile"),
         ("runs/0/no_timing", None),
         ("runs/0/no_timing", "because"),
