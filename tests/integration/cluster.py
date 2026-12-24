@@ -182,7 +182,7 @@ class Cluster:
         return str(deployment["spec"]["template"]["spec"]["containers"][0]["image"])
 
     def exec(
-        self, container: str, *command: str, check: bool = True
+        self, container: str, *command: str, check: bool = True, timeout: float = 180
     ) -> subprocess.CompletedProcess[str]:
         """Run ``command`` in ``container`` of the controller pod."""
         return self.kubectl(
@@ -195,6 +195,7 @@ class Cluster:
             "--",
             *command,
             check=check,
+            timeout=timeout,
         )
 
     def sign(self, payload: bytes, key: Path | None = None) -> bytes:

@@ -463,9 +463,11 @@ def test_orders_still_get_through_while_cchia_holds_both_ports(
     with rig.session(cluster, target) as session_id, ThreadPoolExecutor(1) as pool:
         bound = ("get", "rolebinding", binding_name(session_id, "observe"), "-n", AGENTS)
         assert cluster.kubectl(*bound, "-o", "name").stdout.strip()
+        # 160 s of the node's clock, which on WSL runs up to 12 % slower than the wall's.
         flood = pool.submit(
-            cluster.exec, "cchia", "python", "-I", "-c", _FLOOD, "160", *hosts, check=False
-        )
+            cluster.exec, "cchia", "python", "-I", "-c", _FLOOD, "160", *hosts, check=False,
+            timeout=240,
+        )  # fmt: skip
         time.sleep(3)  # for the 40 clients to hold every handler
         sent = cluster.exec("engine", "python", "-I", "-c", _ORDERS, str(orders), *hosts)
         served = json.loads(sent.stdout)
