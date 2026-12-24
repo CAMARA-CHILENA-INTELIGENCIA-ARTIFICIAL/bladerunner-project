@@ -1550,6 +1550,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - `README.md`: project status note marking v0.1 as legacy.
 
 ### Fixed
+- The pod sensor gives a process the state of its lowest live thread that is not stopped, by
+  tid, no longer of the first one its `task/` folder lists: ext4 lists it in hash order and NTFS
+  by name, so the same process could read `R` on one and `S` on the other (TASK-016). The sensor
+  image's digest changes with it, in `vap-sensor-attach.yaml` and the controller's config.
 - `PolicyEngine.execute`: an evidence failure while it reads the session state after `authorize`
   (a due abort that cannot be written) is the documented `session_closed` refusal, not a raw
   `EvidenceError`; no actuator runs (TASK-022).

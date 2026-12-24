@@ -188,6 +188,19 @@ def test_the_inventory_lists_live_processes_and_current_connections_bounded(proc
     assert found["truncated"] is True
 
 
+def test_a_process_state_is_its_lowest_live_thread_not_the_folders_listing_order(
+    proc: Proc, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ext4 lists ``task/`` in hash order, NTFS by name: the state must not depend on which."""
+    proc.add(7, uid=1234, state="S", start=111)
+    proc.thread(7, 9, state="R", start=113)
+    proc.thread(7, 11, state="T", start=114)
+    listed = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda self: iter(sorted(listed(self), reverse=True)))
+    (found,) = _inventories(_run(proc))
+    assert [p["state"] for p in found["processes"] if p["pid"] == 7] == ["S"]
+
+
 def test_the_inventory_comes_at_the_first_scan_and_then_at_its_interval(proc: Proc) -> None:
     scans = int(2 * sensor.INVENTORY_S / sensor.INTERVAL_S) + 1
     stamps = [e["ts"] for e in _run(proc, scans) if e["kind"] == "inventory"]

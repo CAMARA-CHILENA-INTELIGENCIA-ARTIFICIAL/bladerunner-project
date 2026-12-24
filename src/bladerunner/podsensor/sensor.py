@@ -674,8 +674,9 @@ def _process(folder: Path, room: int, late: Callable[[], bool]) -> tuple[_Proces
             live.append(thread)
     if start is None:
         raise ProcessLookupError  # its first thread is there for as long as the process is
-    state = next((thread.state for thread in live if thread.state != "T"), "T")
-    process = _Process(int(folder.name), start, state, tuple(sorted(live)))
+    threads = tuple(sorted(live))  # by tid: the listing's order is the filesystem's, not ours
+    state = next((thread.state for thread in threads if thread.state != "T"), "T")
+    process = _Process(int(folder.name), start, state, threads)
     return (process if live else None), read
 
 
