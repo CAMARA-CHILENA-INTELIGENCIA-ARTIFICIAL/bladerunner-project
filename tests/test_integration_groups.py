@@ -108,3 +108,24 @@ def test_the_tests_that_end_the_engine_are_a_group_of_their_own_in_their_order()
     ]
     assert _listed("test_engine_death_kind.py", "-m", "integration") == []
     assert _listed("test_engine_death_kind.py") == []
+
+
+def test_the_cluster_reads_what_kubectl_says_as_utf_8(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not as the locale's code page: on Windows that is cp1252, which cannot read every character
+    of a CRD's text, so the output came back as None (flux_kind.py)."""
+    from pathlib import Path
+
+    from tests.integration import cluster as module
+
+    said = "\u201cquoted\u201d \u2713"
+    seen: dict[str, Any] = {}
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, said, "")
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    made = object.__new__(module.Cluster)
+    made._kubectl, made.kubeconfig = "kubectl", Path("kubeconfig")
+    assert made.kubectl("get", "crd").stdout == said
+    assert seen.get("encoding") == "utf-8"

@@ -110,8 +110,9 @@ class Cluster:
         """``kubectl`` with the isolated kubeconfig and the kind-bladerunner context."""
         argv = [self._kubectl, "--kubeconfig", str(self.kubeconfig), "--context", CONTEXT, *args]
         done = subprocess.run(  # nosec B603 - argv built here, no shell
-            argv, input=input, capture_output=True, text=True, timeout=timeout, check=False
-        )
+            argv, input=input, capture_output=True, text=True, encoding="utf-8", timeout=timeout,
+            check=False,
+        )  # fmt: skip
         if check and done.returncode != 0:
             raise AssertionError(f"kubectl {' '.join(args)} failed: {done.stderr.strip()}")
         return done
@@ -133,7 +134,7 @@ class Cluster:
             f":{port}",
         ]
         proc = subprocess.Popen(  # nosec B603 - argv built here, no shell
-            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8"
         )
         try:
             assert proc.stdout is not None
