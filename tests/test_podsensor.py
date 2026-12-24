@@ -541,7 +541,8 @@ REDACTED = {
     ),
     "shell_string": (
         ["sh", "-c", "curl -H 'Authorization: Bearer " + _FAKE + "' https://bob:" + _FAKE + "@x"],
-        ["sh", "-c", "curl -H 'Authorization: Bearer " + _O + "' https://bob:" + _O + "@x"],
+        # a header's value runs to the end of its line: inside a shell string, the rest goes too
+        ["sh", "-c", "curl -H 'Authorization: Bearer " + _O],
     ),
 }
 

@@ -166,15 +166,19 @@ _SENSITIVE = re.compile(r"pass|secret|token|key|credential|auth|cookie|session",
 # The high-confidence shapes, redacted before anything is written: the kubelet keeps this
 # stdout as the container's log for the pod's life, outside Bladerunner. The controller redacts
 # again before storing (ADR-011).
+# A header's value runs to the end of its line, quotes included (``Cookie: a=b; s="x"``,
+# ``Digest ... response="x"``): what follows it in the item goes too.
 _HEADER = re.compile(
     r"(?i)\b((?:(?:proxy-)?authorization|(?:set-)?cookie|private-token"
-    r"|x-[a-z0-9-]{0,64}(?:key|token|secret))\s*:\s*)((?:bearer|basic)\s+)?[^\"'\r\n]+"
+    r"|x-[a-z0-9-]{0,64}(?:key|token|secret))\s*:\s*)((?:bearer|basic)\s+)?[^\r\n]+"
 )
 _BEARER = re.compile(r"(?i)\b(bearer\s+)[^\s\"',;]+")
 # The scheme starts where no scheme character stands before it: tried at every position of a long
 # item, the pattern scanned to the item's end from each one (quadratic).
-_USERINFO = re.compile(r"((?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@\"']*:)[^/\s@\"']+@")
-_URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:@\"'\[]+@")  # https://TOKEN@host
+# The userinfo ends at the last ``@`` before the host (``https://bob:p@x@host``): the user is kept
+# up to its first ``:``, and the password runs to that ``@``, an ``@`` inside it too.
+_USERINFO = re.compile(r"((?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:\"']*:)[^/\s\"']+@")
+_URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:\"'\[]+@")  # https://TOKEN@host, to its last @
 # A quoted value is taken whole, spaces included: it ends at the first quote of its kind followed
 # by the end of the item, a space or one of ``,;}])&|<>``, or, when there is none, at the end of
 # the item. Inside double quotes a backslash escapes the next character (``\"``). A first quote
@@ -197,9 +201,10 @@ _ASSIGNED = re.compile(
     rf"(?:{_NAME}[\"']?[ \t]*:[ \t]*(?:{_QUOTED}|[^\s&;\"']+{_QUOTED}?)|{_QUOTED}"
     rf"|[^\s&;\"']+{_QUOTED}?)"
 )
-# ``password: x``, ``DB_TOKEN:'x y'`` and ``"password": "x"``: the name, then a colon.
+# ``password: x``, ``DB_TOKEN:'x y'`` and ``"password": "x"``: the name, then a colon. The name's
+# closing quote may be escaped, as JSON written inside a shell string (``{\"password\": \"x\"}``).
 _COLON = re.compile(
-    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)[\"']?\s*:[ \t]*)"
+    r"(?i)\b([a-z0-9_]*(?:key|token|secret|password|passwd|pass|pwd)(?:\\?[\"'])?\s*:[ \t]*)"
     rf"({_QUOTED}|[^\s\"']+{_QUOTED}?)"
 )
 # Well-known token prefixes, each where no letter or digit stands before it.

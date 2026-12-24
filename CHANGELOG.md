@@ -738,6 +738,13 @@ Versioning: [Semantic Versioning](https://semver.org/).
   row (it unmapped its argv) is reported with an empty argv, marked `truncated`: the detectors say
   `no_evidence`. A tcp table that cannot be read is declared DEGRADED (`connections unreadable`)
   (M1-D correction 1, items 1, 2 and 5.4).
+- The pod sensor omits, before it writes to the node's log, three shapes SECURITY.md said it did and
+  that got through: a header value with quotes (`Cookie: a=b; session="x"`, `Authorization: Token
+  token="x"`, `Digest ... response="x"`), which now runs to the end of its line; a URL password with
+  an `@` in it (`https://bob:p@x@host`), which runs to the last `@` before the host, and so does
+  an http(s) URL's token alone; and JSON inside a shell string, whose name ends in an escaped quote
+  (`sh -c 'curl -d "{\"password\": \"x\"}"'`). Each stays linear in the item's length. The
+  sensor image's digest changes with it (M1-D correction 1, item 4).
 - The two folders of a completed CCHIA run are `0750`, no longer `0755`: the engine reads them
   through the pod's `fsGroup` (10000), so other users get nothing (CodeQL
   `py/overly-permissive-file`; TASK-034).
