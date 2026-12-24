@@ -30,6 +30,23 @@ OPTION_BEFORE = {
     "curl_anyauth": ["curl", "--anyauth", "-u", "user:" + _FAKE],
     "wget_auth_no_challenge": ["wget", "--auth-no-challenge", "--password", _FAKE],
 }
+# A single-dash sensitive option whose first two letters are a known tool's glued flag: the
+# flag's rewrite must not take the option's own rule away (review of the additions).
+OPTION_LIKE_A_FLAG = {
+    "password_after_mysql_host": [
+        "java",
+        "-jar",
+        "t.jar",
+        "-host",
+        "mysql-primary",
+        "-password",
+        _FAKE,
+    ],
+    "passphrase_after_sshpass": ["sshpass", "-p", "x", "ssh", "h", "tool", "-passphrase", _FAKE],
+    "auth_token_after_redis": ["redis-cli", "-h", "h", "-auth-token", _FAKE],
+    "pass_after_mysqldump": ["mysqldump", "-u", "r", "-pass", _FAKE],
+}
+OPTION_BEFORE.update(OPTION_LIKE_A_FLAG)
 # Only in the node's log before: the controller covered these.
 SENSOR_ONLY = {
     "basic_glued_to_h": ["curl", "-HAuthorization: Basic " + _FAKE],

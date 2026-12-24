@@ -457,6 +457,9 @@ def _redact(argv: list[str]) -> list[str]:
             takes_value = _takes_value(text)
             previous = text if hidden or text.startswith("-") else OMITTED
             continue
+        # Read before the rewrites below: ``-password`` after mysql must not become ``-p[omitted]``
+        # first and lose its own rule.
+        sensitive_option = _takes_value(text)
         if curl and previous in ("-u", "--user"):
             text = _curl_login(text)
         elif curl and text.startswith("--user="):
@@ -470,7 +473,7 @@ def _redact(argv: list[str]) -> list[str]:
             glued.add(_GLUED_FLAG[tool])
             if tool in _APART_FLAG:
                 apart.add(_APART_FLAG[tool])
-        takes_value = _takes_value(text)
+        takes_value = sensitive_option
         name = text.rsplit("/", 1)[-1].lower()
         if name == "aws":
             aws = 1
