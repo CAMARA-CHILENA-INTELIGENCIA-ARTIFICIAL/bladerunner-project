@@ -1195,6 +1195,8 @@ def environment(cluster: Cluster) -> dict[str, Any]:
     arena = ask("-n", AGENTS, "get", "deployment/arena-agent", "-o", images)
     config = ask("-n", SYSTEM, "get", "configmaps", "-o", "json")
     calico = ask("-n", "kube-system", "get", "daemonset/calico-node", "-o", images)
+    # up.sh deploys Calico by digest, with no tag: its version is the pin that names that digest.
+    node = one(r"calico/node(?::v[0-9.]+)?(@sha256:[0-9a-f]{64})", calico, "Calico node images")
     return {
         "commit": _git("rev-parse", "HEAD"),
         "bladerunner": importlib.metadata.version("bladerunner-agent-hunter"),
@@ -1202,7 +1204,9 @@ def environment(cluster: Cluster) -> dict[str, Any]:
         "platform": platform.platform(),
         "kubernetes": kubernetes,
         "node_image": one(f"kindest/node:{re.escape(kubernetes)}{digest}", pins, "node images"),
-        "calico": one(r"calico/node:(v[0-9.]+)", calico, "versions of Calico"),
+        "calico": one(
+            rf"calico/node:(v[0-9.]+){re.escape(node)}", pins, "pinned versions of that Calico"
+        ),
         "flux": None,
         "images": {
             "arena-agent": one(f"arena-agent{digest}", arena, "arena images"),

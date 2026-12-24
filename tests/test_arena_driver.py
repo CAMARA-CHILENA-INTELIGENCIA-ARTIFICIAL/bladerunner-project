@@ -600,12 +600,14 @@ class Said:
 
 
 D = {name: f"sha256:{n:064x}" for n, name in enumerate(("product", "agent", "sensor", "stopper"))}
+CALICO_NODE = "sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337"
 ANSWERS = {
     "version": '{"serverVersion": {"gitVersion": "v1.37.0"}}',
     "bladerunner-controller": f"docker.io/library/bladerunner@{D['product']}",
     "arena-agent": f"docker.io/bladerunner/arena-agent@{D['agent']}",
     "configmaps": f"bladerunner-pod-sensor@{D['sensor']} bladerunner-pod-stopper@{D['stopper']}",
-    "calico-node": "quay.io/calico/node:v3.33.1@sha256:1 quay.io/calico/node:v3.33.1@sha256:1",
+    # As up.sh deploys it: by digest, with no tag. Its version is the pin's (spikes/containment).
+    "calico-node": f"quay.io/calico/node@{CALICO_NODE} quay.io/calico/node@{CALICO_NODE}",
 }
 
 
@@ -623,8 +625,11 @@ def test_the_environment_of_a_baseline_is_what_the_cluster_says(
     assert found["commit"] == "c" * 40
     empty = {name: dataclasses.replace(scenario) for name, scenario in SCENARIOS.items()}
     DRIVER.parse_baseline(DRIVER.Baseline(found, (), ()).to_bytes(), empty, min_runs=0)
+    tagged = f"quay.io/calico/node:v3.33.1@{CALICO_NODE}"
+    assert DRIVER.environment(Said({**ANSWERS, "calico-node": tagged}))["calico"] == "v3.33.1"
     for words, answer in (
         ("version", '{"serverVersion": {"gitVersion": "v1.30.0"}}'),  # not the pinned node
+        ("calico-node", f"quay.io/calico/node@{D['agent']}"),  # a digest that no pin names
         ("configmaps", ANSWERS["configmaps"] + f" bladerunner-pod-sensor@{D['agent']}"),
         ("calico-node", "another"),
     ):
