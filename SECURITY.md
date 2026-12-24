@@ -1354,10 +1354,11 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
 - **The sensor's log stays on the node.** The kubelet keeps each container's log, the sensor's
   included, for the pod's life. The sensor omits, before it writes: the values, to the end of
   their line and quotes included (`Cookie: a=b; s="X"`, `Digest ... response="X"`), of the
-  `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,
+  headers, also glued to curl's `-H` (`-HAuthorization: Basic X`) and as a quoted JSON key
+  (`{"Authorization": "Basic X"}`), `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,
   `X-*-Token` and `X-*-Secret` headers, `Bearer` and `Basic` values, the password of a URL and an
   http(s) URL's token alone (`https://TOKEN@host`; both run to the last `@` before the host, so an
-  `@` inside the password is omitted too), sensitive `NAME=value` (spaces or tabs around
+  `@` or a `'` inside the password is omitted too), sensitive `NAME=value` (spaces or tabs around
   `=` too) and `NAME: value` assignments whose name ends in `KEY`, `TOKEN`, `SECRET`, `PASSWORD`,
   `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too, `"password":"X"`, and one whose quotes are
   escaped inside a shell string, `{\"password\": \"X\"}`), the value quoted or not: a
@@ -1371,8 +1372,11 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   glued `-p<pw>` of mysql and mariadb (`mysql -p X` takes `X` as the database, so it is kept), the
   `-p` of sshpass and the `-a` of redis-cli, glued or apart (the value after them also when it
   starts with `-`, in both stages), the password of curl's `-u` and `--user`, the value after an
-  option whose name looks sensitive, and `aws configure set <sensitive name> <v>`; each tool is
-  recognised anywhere in the command line, behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and
+  option whose name looks sensitive (when that value starts with `-` it may be the key or the next
+  option, as in `redis-cli --no-auth-warning -a X`: it is omitted, and its own rule still holds for
+  what follows it, so `X` is omitted too), and `aws configure set <sensitive name> <v>`; each tool
+  is recognised anywhere in the command line, each one adding its flags to those of the tools
+  before it in both stages (a host `mysql-primary` after `redis-cli` keeps the `-a` hidden), behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and
   with options before `aws`'s subcommand. Where one of its bounds cuts an argv item (an item over
   4096 characters, or a cmdline over the bytes it reads), the sensor omits the word at the cut whole
   (the run of non-space characters before it), or, when the cut falls inside a quoted value,

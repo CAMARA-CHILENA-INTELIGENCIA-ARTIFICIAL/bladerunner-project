@@ -167,17 +167,20 @@ _SENSITIVE = re.compile(r"pass|secret|token|key|credential|auth|cookie|session",
 # stdout as the container's log for the pod's life, outside Bladerunner. The controller redacts
 # again before storing (ADR-011).
 # A header's value runs to the end of its line, quotes included (``Cookie: a=b; s="x"``,
-# ``Digest ... response="x"``): what follows it in the item goes too.
+# ``Digest ... response="x"``): what follows it in the item goes too. The name may be glued to
+# curl's ``-H`` (``-HAuthorization: ...``) and quoted as a JSON key, with its value quoted too
+# (``{"Authorization": "Basic x"}``, ``\"`` inside a shell string).
 _HEADER = re.compile(
-    r"(?i)\b((?:(?:proxy-)?authorization|(?:set-)?cookie|private-token"
-    r"|x-[a-z0-9-]{0,64}(?:key|token|secret))\s*:\s*)((?:bearer|basic)\s+)?[^\r\n]+"
+    r"(?i)(?:(?<=-H)|\b)((?:(?:proxy-)?authorization|(?:set-)?cookie|private-token"
+    r"|x-[a-z0-9-]{0,64}(?:key|token|secret))(?:\\?[\"'])?\s*:\s*(?:\\?[\"'])?)"
+    r"((?:bearer|basic)\s+)?[^\r\n]+"
 )
 _BEARER = re.compile(r"(?i)\b(bearer\s+)[^\s\"',;]+")
 # The scheme starts where no scheme character stands before it: tried at every position of a long
 # item, the pattern scanned to the item's end from each one (quadratic).
 # The userinfo ends at the last ``@`` before the host (``https://bob:p@x@host``): the user is kept
-# up to its first ``:``, and the password runs to that ``@``, an ``@`` inside it too.
-_USERINFO = re.compile(r"((?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:\"']*:)[^/\s\"']+@")
+# up to its first ``:``, and the password runs to that ``@``, an ``@`` or a ``'`` inside it too.
+_USERINFO = re.compile(r"((?<![a-zA-Z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:\"']*:)[^/\s\"]+@")
 _URL_TOKEN = re.compile(r"(?i)(https?://)[^/\s:\"'\[]+@")  # https://TOKEN@host, to its last @
 # A quoted value is taken whole, spaces included: it ends at the first quote of its kind followed
 # by the end of the item, a space or one of ``,;}])&|<>``, or, when there is none, at the end of
@@ -351,7 +354,6 @@ def _bounded_argv(raw: bytes, cut_tail: bool = False) -> tuple[list[str], bool]:
     items = raw.rstrip(b"\0").split(b"\0")
     truncated = len(items) > MAX_ARGV_ITEMS
     argv: list[str] = []
-    omit_next = False
     for index, item in enumerate(items[:MAX_ARGV_ITEMS]):
         text = item.decode("utf-8", errors="backslashreplace")
         if cut_tail and index == len(items) - 1:
@@ -359,17 +361,10 @@ def _bounded_argv(raw: bytes, cut_tail: bool = False) -> tuple[list[str], bool]:
         if len(text) > MAX_ARG_CHARS:
             text = _hide_cut(text[:MAX_ARG_CHARS]) + TRUNCATED
             truncated = True
-        if omit_next:
-            argv.append(OMITTED)
-            omit_next = False
-            continue
         if text.startswith("-"):
             name, sep, _ = text.partition("=")
-            if _SENSITIVE.search(name):
-                if sep:
-                    text = name + "=" + OMITTED
-                else:
-                    omit_next = True
+            if sep and _SENSITIVE.search(name):
+                text = name + "=" + OMITTED
         argv.append(text)
     return _redact(argv), truncated
 
@@ -430,23 +425,37 @@ def _widen(text: str) -> str:
     return "".join(kept) + text[cursor:]
 
 
+def _takes_value(text: str) -> bool:
+    """Whether ``text`` is a sensitive option with no value of its own (``--password``): the next
+    item is then its value."""
+    return text.startswith("-") and "=" not in text and _SENSITIVE.search(text) is not None
+
+
 def _redact(argv: list[str]) -> list[str]:
     """``argv`` with the high-confidence secret shapes omitted. The tool is recognised at any
     position, as the controller's stage does: a wrapper or the tool's own options
-    before its subcommand never hide it."""
+    before its subcommand never hide it. Each tool adds its flags to those of the tools before it,
+    so a word that starts like another tool (a host ``mysql-primary``) takes none away.
+
+    After a sensitive option with no value, the next item is omitted. When it starts with ``-`` it
+    may be the key or the next option (``--no-auth-warning -a x``): it is omitted, and its own rule
+    still holds for what follows it, so the key is omitted in both readings."""
     out: list[str] = []
-    glued: str | None = None
-    apart: str | None = None
+    glued: set[str] = set()
+    apart: set[str] = set()
     aws = 0  # 1 after ``aws``, 2 after its ``configure``, 3 after ``set``
     curl = False
     previous = ""
+    takes_value = False  # the previous item is a sensitive option with no value
     for text in argv:
-        hidden = (apart is not None and previous == apart) or (
+        is_value, takes_value = takes_value, False
+        hidden = (previous in apart) or (
             aws == 3 and previous != "set" and _SENSITIVE.search(previous) is not None
         )
-        if hidden:
+        if hidden or is_value:
             out.append(OMITTED)
-            previous = text
+            takes_value = _takes_value(text)
+            previous = text if hidden or text.startswith("-") else OMITTED
             continue
         if curl and previous in ("-u", "--user"):
             text = _curl_login(text)
@@ -454,11 +463,14 @@ def _redact(argv: list[str]) -> list[str]:
             text = "--user=" + _curl_login(text.removeprefix("--user="))
         elif curl and text.startswith("-u") and len(text) > 2:
             text = "-u" + _curl_login(text[2:])
-        if glued is not None and len(text) > 2 and text.startswith(glued) and text != OMITTED:
-            text = glued + OMITTED
+        if len(text) > 2 and text[:2] in glued:
+            text = text[:2] + OMITTED
         tool = None if text.startswith("-") else _tool(text)
         if tool is not None:
-            glued, apart = _GLUED_FLAG[tool], _APART_FLAG.get(tool)
+            glued.add(_GLUED_FLAG[tool])
+            if tool in _APART_FLAG:
+                apart.add(_APART_FLAG[tool])
+        takes_value = _takes_value(text)
         name = text.rsplit("/", 1)[-1].lower()
         if name == "aws":
             aws = 1

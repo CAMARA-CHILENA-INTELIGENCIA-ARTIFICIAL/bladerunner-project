@@ -729,6 +729,16 @@ Versioning: [Semantic Versioning](https://semver.org/).
   of a CRD's text, so the CRDs could not be listed.
 
 ### Security
+- Keys that reached the node's log, and the first two the stored evidence too (M1-D correction 1,
+  item 4, additions of 2026-12-24): a word that starts like a second known tool took the first
+  tool's flags away, in the sensor and in the controller's redaction (`redis-cli -h mysql-primary
+  -a x`, `mysql -h redis-cli -px`); each tool now adds its flags to those before it. A sensitive
+  option with no value took the next option as its value and left the key after it in view
+  (`redis-cli --no-auth-warning -a x`, `curl --anyauth -u user:x`, `wget --auth-no-challenge
+  --password x`); the sensor omits an option there and keeps its rule for what follows, so a key
+  that starts with `-` is still omitted. The sensor also omits a header glued to `-H` or written as
+  a quoted JSON key (`-HAuthorization: Basic x`, `{"Authorization": "Basic x"}`) and a URL password
+  with a `'` in it (`https://bob:pa'x@host`).
 - The pod sensor reads each `/proc/<pid>/status` as bytes and splits it at `\n` only. A process
   that named itself with a `\r` or a `\x0b` (`prctl(PR_SET_NAME)` or the name of the file it runs)
   was skipped at every scan, with complete heartbeats, so both detectors said `not_detected`; a
