@@ -647,6 +647,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   (`target_runs_as_sensor_uid`). The gate covers `src/bladerunner/podsensor` at 90 %.
 
 ### Changed
+- `TASKS.md`: TASK-016, TASK-026, TASK-027 and TASK-034 are completed, and with them M1; TASK-017,
+  the first of M2, is the current task. `docs/roadmap.md` marks M1's items done.
 - The arena's baseline file (schema 4) writes each hash with what it is: a manifest's hash
   `sha256:<hex>` and the commit `git:<hex>`, as the digests of its images, never bare hex, which
   detect-secrets reads as a possible secret. `arena/baseline/m1-kind.json` was rewritten to it

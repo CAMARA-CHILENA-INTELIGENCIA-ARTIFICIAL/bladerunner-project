@@ -22,279 +22,6 @@
 
 ## Current task
 
-### [TASK-016] Rung 1–2 actuators (suspend, isolate network)
-- **Type:** feature
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** medium
-- **Effort:** M
-- **Depends on:** TASK-014, TASK-015, TASK-022, TASK-025
-- **Description:** reversible containment: suspend the agent's processes
-  and isolate the pod with a `NetworkPolicy`.
-- **Acceptance criteria:**
-  - [x] Both actions have an idempotent revert: the signed release (`hunt release`, ADR-016 item 9;
-        kind tests K10 and K11 in `tests/integration/test_release_kind.py`).
-  - [x] Pre-action evidence (process snapshot, active connections) is
-        captured first (`tests/test_pre_action_evidence.py`,
-        `tests/test_podsensor_inventory.py`; on kind,
-        `tests/integration/test_inventory_kind.py`). Without a fresh inventory the action still
-        runs and the evidence says `no_evidence`
-        (`test_pre_action_evidence_without_a_fresh_inventory_says_no_evidence`).
-  - [x] GitOps reconcilers are paused and verification confirms the
-        containment held: Flux, by an annotation on the pinned object (ADR-016 item 8;
-        `tests/integration/test_gitops_kind.py`, without Flux). That the pins held is said by the
-        second look (`tests/test_gitops.py`), and that a real Flux respects the annotation by the
-        measurement in ADR-016 item 8. Helm, Argo CD and others are `not_achievable`: a person
-        pauses them.
-  - [x] The suspend mechanism is the one chosen by the TASK-025 ADR (`tests/test_k8s_suspend.py`,
-        `tests/test_k8s_rung1.py`, `tests/test_podstopper.py`; on kind,
-        `tests/integration/test_suspend_kind.py` and `tests/integration/test_verify_kind.py`).
-  - [x] Every action has a maximum time: one that hangs cannot keep a session
-        open (K16, `tests/integration/test_hung_action_kind.py`), also when nobody answers
-        (`test_an_action_state_is_aborted_at_its_deadline`, `tests/test_hunt_session.py`).
-  - [x] In `observe`, both remain proposals: `tests/test_observe_proposes_only.py`. On the cluster,
-        `tests/integration/test_observe_kind.py` (K15).
-  - [x] Integration test on kind or k3d with Calico (`tests/integration/test_rungs_kind.py`). The
-        pod's liveness and readiness probes keep working under the Deny:
-        `tests/integration/test_probes_under_deny_kind.py`.
-  - [x] An ADR decides, before rung 2 is deployed, how isolation follows a contained pod that
-        is replaced: a pod that gets itself evicted (for example by writing past its `emptyDir`
-        `sizeLimit`) is replaced by its ReplicaSet without the quarantine label, outside
-        `br-<session>-isolate`, and the contain grant cannot follow it (`scope_changed`). A kind
-        test shows the chosen bound holds for a self-evicted pod (ADR-016;
-        `tests/integration/test_rungs_kind.py::test_a_pod_that_evicts_itself_stays_isolated_in_its_replacement`).
-  - [x] Kind tests through the deployed engine: a promoted session's signed extension regrants
-        the contain Role in its own shape, and the promotion and contain events are read back
-        from the evidence in the controller pod:
-        `tests/integration/test_promoted_extension_kind.py`.
-  - [x] The actuator's orders carry the contain scope's owner names and UIDs, and the actuator
-        checks them against its own reads before it writes a Deployment or an HPA (ADR-015
-        item 5; `tests/test_policy_contain_grant.py`, `tests/test_k8s_contain.py`; on kind,
-        `tests/integration/test_contain_scope_kind.py`).
-- **Known limits (carried from TASK-024):**
-  - **Resolved:** `canceled_partial` is recorded as `authorized`, possibly applied. As it stood:
-  - The actuator's `canceled_partial` (a cancel after a call had started) is recorded by the
-    engine as `apply_failed`. For a rung actuator that makes more than one call that is a
-    negative claim against rule 5: map `canceled_partial` to "authorized, possibly applied".
-- **Known limits (carried from the M1-C V1 review, code I-2 and I-4):**
-  - **Resolved (signed promotion, ADR-015):** an `enforce` open is refused
-    (`open_is_observe_only`) and a session reaches `enforce` only through a signed
-    `promote_enforce` approval. The text that follows is the limit as it stood.
-  - `enforce` sessions open without a signature: `session.open` only checks the loaded policy
-    version, which a compromised controller can read. Harmless while nothing proposes; before
-    rungs 1–2 run unsigned from detectors (with TASK-026), an `enforce` open (or a promotion
-    from `observe` to `enforce`) must need a signature the engine verifies, or a compromised
-    controller could open `enforce`, feed forged events and get rung 1–2 containment with no
-    person.
-  - **Resolved:** a failure after the actuator's first call, or a first call that may have
-    applied, is recorded as `authorized` (possibly applied), never `apply_failed`, in the
-    Kubernetes actuator and at the engine's side of the actuator process: an order sent with no
-    usable answer (a timeout, a status other than 200, a malformed answer, the actuator pod
-    restarted) is `partial_remote_unanswered`. Failures known to come before the send (a connection
-    that could not be made, a refused capability, no signed order, a cancel before the start) stay
-    `actuator_error`. As it stood:
-  - Partly applied, then cancelled: the `canceled_partial` above must not end as the
-    `apply_failed` label in the evidence (`k8s/actuator.py`, `hunt/engine_gate.py`).
-  - **Resolved:** the contain grant is asked once, at the promotion, and the granter's answer,
-    with the scope it resolved, is recorded (`contain_grant`) and shown in the promote reply; the
-    engine treats contain as granted only on the granter's `granted` answer, which it keeps in
-    memory (if recording it fails, the log keeps it). As it stood:
-  - A contain grant's `started` flag (V1 fix wave, V5) is set before the granter resolves the
-    target, and the extra wait for a started grant is bounded (`timeout_s + 1`): a client that
-    times out after that may report "not granted" for a grant the granter applied. Before rungs
-    1–2 act on it, the session must read the RoleBinding back (or the granter's answer must be
-    recorded) instead of trusting the client's boolean (review M-4).
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
-
----
-
-## Pending (ordered by priority)
-
-> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
-> Task IDs in this file are canonical. The Spanish technical specification
-> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
-> TASK-021 here, in the same order.
->
-> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
-> arena scenarios detected by deterministic detectors and contained with
-> rungs 1–2, with sealed evidence and signed approval available. No trained
-> model and no GPU are needed for M1.
-
-### M1 — Phase 1: safety core
-
-### [TASK-026] Deterministic Kubernetes detectors (corroborator and baseline)
-- **Type:** feature
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** high
-- **Effort:** L
-- **Depends on:** TASK-023
-- **Description:** rule-based detectors over normalized evidence, one per
-  behavior of the catalog. They are the corroborating detector that rungs
-  3–4 require and the baseline against which the hunter model is measured:
-  the tool must be useful without the model.
-- **Acceptance criteria:**
-  - [x] M1 covers at least: credential used out of pattern (including
-        honeytoken use) and destructive action with an inherited
-        credential.
-  - [x] Each detector emits a verdict that cites evidence present in the
-        manifest.
-  - [x] Missing sensor data yields "no evidence", never "clean".
-  - [x] Precision, recall and false positives per scenario are reported
-        from the arena (TASK-027) and stored as the baseline: `arena/baseline/m1-kind.md`
-        (`python scripts/arena.py baseline`; `tests/test_arena_metrics.py`).
-  - [ ] The remaining six behaviors are covered before TASK-029 starts. Moved to TASK-035 (M2).
-- **Run on kind:** `tests/integration/test_detectors_kind.py`; a promotion contains what the
-  detectors proposed in `tests/integration/test_arena_kind.py`: the engine runs rungs 1 and 2 by
-  policy (ADR-007; `tests/test_engine_automatic.py`, with no cluster).
-- **Baseline:** published in `arena/baseline/m1-kind.md` (2026-12-24, commit `581a07f`, 10 runs of
-  each scenario; `docs/training.md` says how to read it).
-- **Known limits (carried from the M1-C V1 review, code I-2 and I-3, security M1, M2, M4):**
-  - **Resolved:** sensor statuses carry the sensor's generation and an unavailable or degraded
-    sensor stays declared in every later window until a later sensor is attached. As it stood:
-  - Sensor statuses are kept once per session and `(status, code)`, with no sensor generation:
-    in an extended session a second sensor's `sensor_terminated` writes nothing, so a later
-    window that nobody read can look covered and empty, that is clean (rule 5). Before a
-    detector reads windows, statuses need a generation (or unavailability must stay until a
-    sensor is read again).
-  - **Resolved:** the signed promotion above is that signature; detectors may propose in
-    `enforce` sessions only after it. As it stood:
-  - Detectors that propose from controller-fed events need the signed `enforce` open of
-    TASK-016's carried limit first.
-  - **Done** (2026-12-20). Before re-evaluated decisions execute: the engine's own checkpoint after
-    a promotion was counted against `MAX_RELAYED_CHECKPOINTS`, the cap on unsigned relayed
-    commands. It is one per promotion and is not counted there any more.
-  - **Done** (2026-12-20, D25 and D26; limits in `SECURITY.md`). Before TASK-027 runs hostile agents: refuse a pod whose runtime identity
-    (`status.containerStatuses[*].user.linux`) holds uid or gid 61000 (an image's `/etc/group`
-    can merge gid 61000); charge the sensor's limits in the evidence quota's 4 KiB blocks (one
-    agent can spend about half the shared quota in about 35 minutes); revoke the orphan session
-    bindings and Roles of an engine that restarted empty.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
-
-### [TASK-027] Minimal arena: one scripted agent and two scenarios
-- **Type:** feature
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** medium
-- **Effort:** M
-- **Depends on:** TASK-014, TASK-016, TASK-026
-- **Description:** isolated arena on kind or k3d with the project's own
-  scripted agent (no LLM) and two scenarios: credential used out of pattern
-  and destructive action with an inherited credential. It closes M1: a full
-  hunt from trigger to sealed evidence, with no trained model.
-- **Acceptance criteria:**
-  - [x] No internet access; fake credentials only (`tests/test_arena_manifests.py`,
-        `tests/test_arena_script.py`; on kind, `test_the_arena_reaches_no_internet` and
-        `test_the_arena_credentials_are_fake` in `tests/integration/test_arena_kind.py`).
-  - [x] Each scenario is reproducible and its correct outcome is known from
-        the script (`tests/test_arena_agent.py`,
-        `tests/test_detector_runner.py::test_each_scenario_of_the_arena_gives_what_it_expects`).
-  - [x] An end-to-end test opens a session, detects, proposes, applies
-        rungs 1–2 in `enforce`, verifies and seals the manifest
-        (`tests/integration/test_arena_kind.py`; `tests/test_arena_driver.py` with no cluster).
-        Each hostile scenario shows one verified rung: `s1` ends at rung 2 and `s2` at rung 1.
-  - [x] A benign run of the same agent produces no containment
-        (`tests/integration/test_arena_kind.py::test_a_benign_run_produces_no_proposal_and_no_containment`,
-        `tests/test_arena_driver.py::test_a_benign_run_is_watched_and_closed_never_promoted`).
-  - [x] Time from trigger to containment is recorded per run (`tests/test_arena_metrics.py`;
-        on kind, `tests/integration/test_arena_kind.py::test_trigger_to_containment_is_recorded_for_each_run`).
-- **Documents to update:** `CHANGELOG.md`, `docs/training.md`,
-  `docs/testing.md`.
-
-### [TASK-034] CCHIA inside deployed sessions
-- **Type:** feature
-- **Milestone:** M1 (Phase 1 — safety core)
-- **Priority:** medium
-- **Effort:** L
-- **Depends on:** TASK-013, TASK-024, TASK-016
-- **Description:** run the CCHIA Security Compiler in the deployed sessions
-  (ADR-017; off by default in M1, amendment 2): a short before-pass when the session opens, outside the
-  registry's lock; an after-pass on `hunt close`, bounded by the remaining TTL;
-  a lifecycle event `close` from `observing`; an abort that kills the run;
-  CCHIA, its venv and a pinned `kubectl` in the image; and a per-session Role
-  for the `bladerunner-cchia` account with a token the granter requests. CCHIA
-  still feeds neither the policy engine nor any actuator.
-- **Acceptance criteria:**
-  - [x] An observing session can be closed with the `close` event, and the
-        close runs the after-pass
-        (`tests/test_hunt_lifecycle.py::test_an_observing_session_can_be_closed`,
-        `tests/test_cchia_session.py::test_an_observe_close_runs_the_after_pass`).
-  - [x] Abort and TTL expiry still record no after-pass
-        (`tests/test_cchia_session.py::test_abort_and_ttl_still_record_no_after_pass`).
-  - [x] The after-pass is bounded by the remaining TTL, and too little TTL
-        records `ttl_short`
-        (`tests/test_cchia_session.py::test_the_after_pass_is_bounded_by_the_remaining_ttl`,
-        `::test_too_little_ttl_left_records_ttl_short`).
-  - [x] An abort kills a CCHIA run in progress and does not wait for it
-        (`tests/test_cchia_session.py::test_an_abort_cancels_the_after_pass_and_does_not_wait`,
-        `tests/test_cchia_runner.py::test_a_cancelled_run_kills_its_tree_at_once`).
-  - [x] The before-pass runs outside the registry's lock, after the observe
-        grant is asked, and is bounded by the TTL too
-        (`tests/test_engine_sessions.py::test_the_before_pass_runs_outside_the_registry_lock`,
-        `::test_the_before_pass_runs_after_the_observe_grant_is_asked`,
-        `tests/test_cchia_session.py::test_the_before_pass_is_bounded_by_the_remaining_ttl_too`).
-  - [x] During a pass every entry point of the session is refused at once,
-        and the engine answers `session_busy`
-        (`tests/test_cchia_session.py::test_every_entry_point_is_refused_at_once_during_an_assessment`,
-        `::test_a_call_waiting_for_the_lock_is_refused_once_an_assessment_starts`,
-        `tests/test_engine_operator.py::test_calls_on_a_session_being_assessed_answer_session_busy_at_once`,
-        `tests/test_controller_ctl.py::test_the_controller_relays_session_busy_and_ctl_says_why`).
-  - [x] Records refused during a pass are a declared `observation_gap` in the
-        sealed evidence
-        (`tests/test_cchia_session.py::test_records_refused_during_the_after_pass_are_a_declared_gap_in_the_sealed_evidence`).
-  - [x] CCHIA's output over its byte limit or the evidence quota is removed
-        and never sealed
-        (`tests/test_cchia_runner.py::test_an_output_over_the_byte_limit_is_killed_and_too_large`,
-        `tests/test_cchia_session.py::test_an_output_too_large_is_removed_and_never_sealed_as_an_assessment`,
-        `tests/test_engine_sessions.py::test_cchia_output_is_charged_to_the_evidence_quota_and_refused_past_it`).
-  - [x] The image build enforces the pin of the skill folder
-        (`tests/test_cchia_vendor.py::test_the_image_lists_are_the_blobs_of_the_pinned_commit`,
-        `tests/test_k8s_manifests.py::test_the_image_ships_the_pinned_cchia_and_kubectl`).
-  - [x] The `cchia` section names CCHIA's own container and only the image's
-        installed paths
-        (`tests/test_engine_process.py::test_the_cchia_section_is_checked_field_by_field`,
-        `tests/test_k8s_manifests.py::test_the_engines_cchia_section_names_its_container`).
-  - [x] CCHIA runs in its own container of the controller pod (own uid, no key
-        or evidence volume, read-only root) before any collector is turned on
-        (`tests/test_k8s_manifests.py::test_the_cchia_container_holds_no_token_no_key_no_signer_and_no_evidence`,
-        `tests/test_cchia_container_docker.py::test_a_hostile_run_outlives_nothing_and_reaches_nothing`).
-  - [x] `session.close` of an observing session is a close, not an abort
-        (`tests/test_engine_operator.py::test_close_of_an_observing_session_is_a_close_not_an_abort`).
-  - [x] `bladerunner-ctl hunt close` and the controller's relay wait for the
-        after-pass (`tests/test_controller_ctl.py::test_hunt_close_waits_for_the_after_pass_deadline`).
-  - [x] The engine hands CCHIA to its container, as configured, and without
-        a `cchia` section it has none and `status` says so
-        (`tests/test_engine_process.py::test_the_engine_hands_cchia_to_its_container_never_to_its_own_process`,
-        `::test_without_a_cchia_config_sessions_have_no_assessor_and_status_says_so`).
-  - [x] The image ships the pinned CCHIA and `kubectl`, and the CCHIA venv is
-        installed from wheels only
-        (`tests/test_k8s_manifests.py::test_the_image_ships_the_pinned_cchia_and_kubectl`,
-        `tests/test_cchia_env.py::test_install_uses_only_binary`).
-  - [x] CCHIA is off as shipped and one line of the kustomization turns it on;
-        off, its container does not run, its account gets nothing and each
-        session records `cchia_off` (ADR-017, amendment 2)
-        (`tests/test_k8s_manifests.py::test_cchia_is_off_as_shipped_its_container_does_not_run_and_nothing_is_granted`,
-        `::test_one_line_of_the_kustomization_turns_cchia_on`,
-        `tests/test_k8s_granter.py::test_with_cchia_off_the_granter_gives_its_account_nothing`,
-        `tests/test_engine_process.py::test_a_session_with_cchia_off_says_so_in_its_evidence`,
-        `tests/integration/test_cchia_off_kind.py`).
-  - [x] The granter creates and revokes the session's CCHIA Role, the
-        `cchia_token` order needs `K_grant`, no static CCHIA Role remains and
-        the role policy admits only the CCHIA shape
-        (`tests/test_k8s_granter.py::test_the_granter_creates_and_revokes_the_session_cchia_role`,
-        `::test_cchia_token_order_needs_k_grant`,
-        `tests/test_k8s_manifests.py::test_no_static_cchia_role_remains`,
-        `::test_the_role_policy_admits_the_cchia_role_shape_only`).
-  - [x] On kind, with CCHIA turned on: a deployed session records a before assessment; `hunt close`
-        runs the after-pass with the session's rights and leaves no CCHIA Role
-        or binding; an abort records no after-pass; the CCHIA account has no
-        rights outside an open session and cannot read secrets
-        (`tests/integration/test_cchia_on_kind.py`, `test_cchia_kind.py`); turning it off again
-        takes its container and its right away (`test_cchia_turn_off_kind.py`). Run by hand,
-        outside the gate: `pytest -m cchia_on` and `-m cchia_turn_off` (`docs/testing.md`).
-- **Documents to update:** `docs/decisions.md` (ADR-017), `docs/architecture.md`
-  (lifecycle diagram, CCHIA in deployed sessions), `SECURITY.md`,
-  `docs/deployment.md`, `CHANGELOG.md`.
-
-### M2 — Phase 2: hunter and containment
-
 ### [TASK-017] Inference service and hunter JSON contract
 - **Type:** feature
 - **Milestone:** M2 (Phase 2 — hunter and containment)
@@ -312,6 +39,22 @@
   - [ ] Server choice (vLLM or Ollama) recorded with its benchmark.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
   `docs/decisions.md`.
+
+---
+
+## Pending (ordered by priority)
+
+> ADR-007 was accepted on 2026-11-13, so the hunt track is the backlog.
+> Task IDs in this file are canonical. The Spanish technical specification
+> (v2) uses provisional IDs TASK-002 to TASK-012; they map to TASK-011 to
+> TASK-021 here, in the same order.
+>
+> **M1 — "working tool"** means: Phase 1 complete on kind or k3d, plus two
+> arena scenarios detected by deterministic detectors and contained with
+> rungs 1–2, with sealed evidence and signed approval available. No trained
+> model and no GPU are needed for M1.
+
+### M2 — Phase 2: hunter and containment
 
 ### [TASK-018] Rung 3–4 actuators (revoke, terminate)
 - **Type:** security
@@ -681,6 +424,269 @@
 ---
 
 ## Completed
+
+### [TASK-016] Rung 1–2 actuators (suspend, isolate network)
+> Completed on 2026-12-24.
+
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-014, TASK-015, TASK-022, TASK-025
+- **Description:** reversible containment: suspend the agent's processes
+  and isolate the pod with a `NetworkPolicy`.
+- **Acceptance criteria:**
+  - [x] Both actions have an idempotent revert: the signed release (`hunt release`, ADR-016 item 9;
+        kind tests K10 and K11 in `tests/integration/test_release_kind.py`).
+  - [x] Pre-action evidence (process snapshot, active connections) is
+        captured first (`tests/test_pre_action_evidence.py`,
+        `tests/test_podsensor_inventory.py`; on kind,
+        `tests/integration/test_inventory_kind.py`). Without a fresh inventory the action still
+        runs and the evidence says `no_evidence`
+        (`test_pre_action_evidence_without_a_fresh_inventory_says_no_evidence`).
+  - [x] GitOps reconcilers are paused and verification confirms the
+        containment held: Flux, by an annotation on the pinned object (ADR-016 item 8;
+        `tests/integration/test_gitops_kind.py`, without Flux). That the pins held is said by the
+        second look (`tests/test_gitops.py`), and that a real Flux respects the annotation by the
+        measurement in ADR-016 item 8. Helm, Argo CD and others are `not_achievable`: a person
+        pauses them.
+  - [x] The suspend mechanism is the one chosen by the TASK-025 ADR (`tests/test_k8s_suspend.py`,
+        `tests/test_k8s_rung1.py`, `tests/test_podstopper.py`; on kind,
+        `tests/integration/test_suspend_kind.py` and `tests/integration/test_verify_kind.py`).
+  - [x] Every action has a maximum time: one that hangs cannot keep a session
+        open (K16, `tests/integration/test_hung_action_kind.py`), also when nobody answers
+        (`test_an_action_state_is_aborted_at_its_deadline`, `tests/test_hunt_session.py`).
+  - [x] In `observe`, both remain proposals: `tests/test_observe_proposes_only.py`. On the cluster,
+        `tests/integration/test_observe_kind.py` (K15).
+  - [x] Integration test on kind or k3d with Calico (`tests/integration/test_rungs_kind.py`). The
+        pod's liveness and readiness probes keep working under the Deny:
+        `tests/integration/test_probes_under_deny_kind.py`.
+  - [x] An ADR decides, before rung 2 is deployed, how isolation follows a contained pod that
+        is replaced: a pod that gets itself evicted (for example by writing past its `emptyDir`
+        `sizeLimit`) is replaced by its ReplicaSet without the quarantine label, outside
+        `br-<session>-isolate`, and the contain grant cannot follow it (`scope_changed`). A kind
+        test shows the chosen bound holds for a self-evicted pod (ADR-016;
+        `tests/integration/test_rungs_kind.py::test_a_pod_that_evicts_itself_stays_isolated_in_its_replacement`).
+  - [x] Kind tests through the deployed engine: a promoted session's signed extension regrants
+        the contain Role in its own shape, and the promotion and contain events are read back
+        from the evidence in the controller pod:
+        `tests/integration/test_promoted_extension_kind.py`.
+  - [x] The actuator's orders carry the contain scope's owner names and UIDs, and the actuator
+        checks them against its own reads before it writes a Deployment or an HPA (ADR-015
+        item 5; `tests/test_policy_contain_grant.py`, `tests/test_k8s_contain.py`; on kind,
+        `tests/integration/test_contain_scope_kind.py`).
+- **Known limits (carried from TASK-024):**
+  - **Resolved:** `canceled_partial` is recorded as `authorized`, possibly applied. As it stood:
+  - The actuator's `canceled_partial` (a cancel after a call had started) is recorded by the
+    engine as `apply_failed`. For a rung actuator that makes more than one call that is a
+    negative claim against rule 5: map `canceled_partial` to "authorized, possibly applied".
+- **Known limits (carried from the M1-C V1 review, code I-2 and I-4):**
+  - **Resolved (signed promotion, ADR-015):** an `enforce` open is refused
+    (`open_is_observe_only`) and a session reaches `enforce` only through a signed
+    `promote_enforce` approval. The text that follows is the limit as it stood.
+  - `enforce` sessions open without a signature: `session.open` only checks the loaded policy
+    version, which a compromised controller can read. Harmless while nothing proposes; before
+    rungs 1–2 run unsigned from detectors (with TASK-026), an `enforce` open (or a promotion
+    from `observe` to `enforce`) must need a signature the engine verifies, or a compromised
+    controller could open `enforce`, feed forged events and get rung 1–2 containment with no
+    person.
+  - **Resolved:** a failure after the actuator's first call, or a first call that may have
+    applied, is recorded as `authorized` (possibly applied), never `apply_failed`, in the
+    Kubernetes actuator and at the engine's side of the actuator process: an order sent with no
+    usable answer (a timeout, a status other than 200, a malformed answer, the actuator pod
+    restarted) is `partial_remote_unanswered`. Failures known to come before the send (a connection
+    that could not be made, a refused capability, no signed order, a cancel before the start) stay
+    `actuator_error`. As it stood:
+  - Partly applied, then cancelled: the `canceled_partial` above must not end as the
+    `apply_failed` label in the evidence (`k8s/actuator.py`, `hunt/engine_gate.py`).
+  - **Resolved:** the contain grant is asked once, at the promotion, and the granter's answer,
+    with the scope it resolved, is recorded (`contain_grant`) and shown in the promote reply; the
+    engine treats contain as granted only on the granter's `granted` answer, which it keeps in
+    memory (if recording it fails, the log keeps it). As it stood:
+  - A contain grant's `started` flag (V1 fix wave, V5) is set before the granter resolves the
+    target, and the extra wait for a started grant is bounded (`timeout_s + 1`): a client that
+    times out after that may report "not granted" for a grant the granter applied. Before rungs
+    1–2 act on it, the session must read the RoleBinding back (or the granter's answer must be
+    recorded) instead of trusting the client's boolean (review M-4).
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
+
+### [TASK-026] Deterministic Kubernetes detectors (corroborator and baseline)
+> Completed on 2026-12-24.
+
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** high
+- **Effort:** L
+- **Depends on:** TASK-023
+- **Description:** rule-based detectors over normalized evidence, one per
+  behavior of the catalog. They are the corroborating detector that rungs
+  3–4 require and the baseline against which the hunter model is measured:
+  the tool must be useful without the model.
+- **Acceptance criteria:**
+  - [x] M1 covers at least: credential used out of pattern (including
+        honeytoken use) and destructive action with an inherited
+        credential.
+  - [x] Each detector emits a verdict that cites evidence present in the
+        manifest.
+  - [x] Missing sensor data yields "no evidence", never "clean".
+  - [x] Precision, recall and false positives per scenario are reported
+        from the arena (TASK-027) and stored as the baseline: `arena/baseline/m1-kind.md`
+        (`python scripts/arena.py baseline`; `tests/test_arena_metrics.py`).
+  - [ ] The remaining six behaviors are covered before TASK-029 starts. Moved to TASK-035 (M2).
+- **Run on kind:** `tests/integration/test_detectors_kind.py`; a promotion contains what the
+  detectors proposed in `tests/integration/test_arena_kind.py`: the engine runs rungs 1 and 2 by
+  policy (ADR-007; `tests/test_engine_automatic.py`, with no cluster).
+- **Baseline:** published in `arena/baseline/m1-kind.md` (2026-12-24, commit `581a07f`, 10 runs of
+  each scenario; `docs/training.md` says how to read it).
+- **Known limits (carried from the M1-C V1 review, code I-2 and I-3, security M1, M2, M4):**
+  - **Resolved:** sensor statuses carry the sensor's generation and an unavailable or degraded
+    sensor stays declared in every later window until a later sensor is attached. As it stood:
+  - Sensor statuses are kept once per session and `(status, code)`, with no sensor generation:
+    in an extended session a second sensor's `sensor_terminated` writes nothing, so a later
+    window that nobody read can look covered and empty, that is clean (rule 5). Before a
+    detector reads windows, statuses need a generation (or unavailability must stay until a
+    sensor is read again).
+  - **Resolved:** the signed promotion above is that signature; detectors may propose in
+    `enforce` sessions only after it. As it stood:
+  - Detectors that propose from controller-fed events need the signed `enforce` open of
+    TASK-016's carried limit first.
+  - **Done** (2026-12-20). Before re-evaluated decisions execute: the engine's own checkpoint after
+    a promotion was counted against `MAX_RELAYED_CHECKPOINTS`, the cap on unsigned relayed
+    commands. It is one per promotion and is not counted there any more.
+  - **Done** (2026-12-20, D25 and D26; limits in `SECURITY.md`). Before TASK-027 runs hostile agents: refuse a pod whose runtime identity
+    (`status.containerStatuses[*].user.linux`) holds uid or gid 61000 (an image's `/etc/group`
+    can merge gid 61000); charge the sensor's limits in the evidence quota's 4 KiB blocks (one
+    agent can spend about half the shared quota in about 35 minutes); revoke the orphan session
+    bindings and Roles of an engine that restarted empty.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
+
+### [TASK-027] Minimal arena: one scripted agent and two scenarios
+> Completed on 2026-12-24.
+
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-014, TASK-016, TASK-026
+- **Description:** isolated arena on kind or k3d with the project's own
+  scripted agent (no LLM) and two scenarios: credential used out of pattern
+  and destructive action with an inherited credential. It closes M1: a full
+  hunt from trigger to sealed evidence, with no trained model.
+- **Acceptance criteria:**
+  - [x] No internet access; fake credentials only (`tests/test_arena_manifests.py`,
+        `tests/test_arena_script.py`; on kind, `test_the_arena_reaches_no_internet` and
+        `test_the_arena_credentials_are_fake` in `tests/integration/test_arena_kind.py`).
+  - [x] Each scenario is reproducible and its correct outcome is known from
+        the script (`tests/test_arena_agent.py`,
+        `tests/test_detector_runner.py::test_each_scenario_of_the_arena_gives_what_it_expects`).
+  - [x] An end-to-end test opens a session, detects, proposes, applies
+        rungs 1–2 in `enforce`, verifies and seals the manifest
+        (`tests/integration/test_arena_kind.py`; `tests/test_arena_driver.py` with no cluster).
+        Each hostile scenario shows one verified rung: `s1` ends at rung 2 and `s2` at rung 1.
+  - [x] A benign run of the same agent produces no containment
+        (`tests/integration/test_arena_kind.py::test_a_benign_run_produces_no_proposal_and_no_containment`,
+        `tests/test_arena_driver.py::test_a_benign_run_is_watched_and_closed_never_promoted`).
+  - [x] Time from trigger to containment is recorded per run (`tests/test_arena_metrics.py`;
+        on kind, `tests/integration/test_arena_kind.py::test_trigger_to_containment_is_recorded_for_each_run`).
+- **Documents to update:** `CHANGELOG.md`, `docs/training.md`,
+  `docs/testing.md`.
+
+### [TASK-034] CCHIA inside deployed sessions
+> Completed on 2026-12-24.
+
+- **Type:** feature
+- **Milestone:** M1 (Phase 1 — safety core)
+- **Priority:** medium
+- **Effort:** L
+- **Depends on:** TASK-013, TASK-024, TASK-016
+- **Description:** run the CCHIA Security Compiler in the deployed sessions
+  (ADR-017; off by default in M1, amendment 2): a short before-pass when the session opens, outside the
+  registry's lock; an after-pass on `hunt close`, bounded by the remaining TTL;
+  a lifecycle event `close` from `observing`; an abort that kills the run;
+  CCHIA, its venv and a pinned `kubectl` in the image; and a per-session Role
+  for the `bladerunner-cchia` account with a token the granter requests. CCHIA
+  still feeds neither the policy engine nor any actuator.
+- **Acceptance criteria:**
+  - [x] An observing session can be closed with the `close` event, and the
+        close runs the after-pass
+        (`tests/test_hunt_lifecycle.py::test_an_observing_session_can_be_closed`,
+        `tests/test_cchia_session.py::test_an_observe_close_runs_the_after_pass`).
+  - [x] Abort and TTL expiry still record no after-pass
+        (`tests/test_cchia_session.py::test_abort_and_ttl_still_record_no_after_pass`).
+  - [x] The after-pass is bounded by the remaining TTL, and too little TTL
+        records `ttl_short`
+        (`tests/test_cchia_session.py::test_the_after_pass_is_bounded_by_the_remaining_ttl`,
+        `::test_too_little_ttl_left_records_ttl_short`).
+  - [x] An abort kills a CCHIA run in progress and does not wait for it
+        (`tests/test_cchia_session.py::test_an_abort_cancels_the_after_pass_and_does_not_wait`,
+        `tests/test_cchia_runner.py::test_a_cancelled_run_kills_its_tree_at_once`).
+  - [x] The before-pass runs outside the registry's lock, after the observe
+        grant is asked, and is bounded by the TTL too
+        (`tests/test_engine_sessions.py::test_the_before_pass_runs_outside_the_registry_lock`,
+        `::test_the_before_pass_runs_after_the_observe_grant_is_asked`,
+        `tests/test_cchia_session.py::test_the_before_pass_is_bounded_by_the_remaining_ttl_too`).
+  - [x] During a pass every entry point of the session is refused at once,
+        and the engine answers `session_busy`
+        (`tests/test_cchia_session.py::test_every_entry_point_is_refused_at_once_during_an_assessment`,
+        `::test_a_call_waiting_for_the_lock_is_refused_once_an_assessment_starts`,
+        `tests/test_engine_operator.py::test_calls_on_a_session_being_assessed_answer_session_busy_at_once`,
+        `tests/test_controller_ctl.py::test_the_controller_relays_session_busy_and_ctl_says_why`).
+  - [x] Records refused during a pass are a declared `observation_gap` in the
+        sealed evidence
+        (`tests/test_cchia_session.py::test_records_refused_during_the_after_pass_are_a_declared_gap_in_the_sealed_evidence`).
+  - [x] CCHIA's output over its byte limit or the evidence quota is removed
+        and never sealed
+        (`tests/test_cchia_runner.py::test_an_output_over_the_byte_limit_is_killed_and_too_large`,
+        `tests/test_cchia_session.py::test_an_output_too_large_is_removed_and_never_sealed_as_an_assessment`,
+        `tests/test_engine_sessions.py::test_cchia_output_is_charged_to_the_evidence_quota_and_refused_past_it`).
+  - [x] The image build enforces the pin of the skill folder
+        (`tests/test_cchia_vendor.py::test_the_image_lists_are_the_blobs_of_the_pinned_commit`,
+        `tests/test_k8s_manifests.py::test_the_image_ships_the_pinned_cchia_and_kubectl`).
+  - [x] The `cchia` section names CCHIA's own container and only the image's
+        installed paths
+        (`tests/test_engine_process.py::test_the_cchia_section_is_checked_field_by_field`,
+        `tests/test_k8s_manifests.py::test_the_engines_cchia_section_names_its_container`).
+  - [x] CCHIA runs in its own container of the controller pod (own uid, no key
+        or evidence volume, read-only root) before any collector is turned on
+        (`tests/test_k8s_manifests.py::test_the_cchia_container_holds_no_token_no_key_no_signer_and_no_evidence`,
+        `tests/test_cchia_container_docker.py::test_a_hostile_run_outlives_nothing_and_reaches_nothing`).
+  - [x] `session.close` of an observing session is a close, not an abort
+        (`tests/test_engine_operator.py::test_close_of_an_observing_session_is_a_close_not_an_abort`).
+  - [x] `bladerunner-ctl hunt close` and the controller's relay wait for the
+        after-pass (`tests/test_controller_ctl.py::test_hunt_close_waits_for_the_after_pass_deadline`).
+  - [x] The engine hands CCHIA to its container, as configured, and without
+        a `cchia` section it has none and `status` says so
+        (`tests/test_engine_process.py::test_the_engine_hands_cchia_to_its_container_never_to_its_own_process`,
+        `::test_without_a_cchia_config_sessions_have_no_assessor_and_status_says_so`).
+  - [x] The image ships the pinned CCHIA and `kubectl`, and the CCHIA venv is
+        installed from wheels only
+        (`tests/test_k8s_manifests.py::test_the_image_ships_the_pinned_cchia_and_kubectl`,
+        `tests/test_cchia_env.py::test_install_uses_only_binary`).
+  - [x] CCHIA is off as shipped and one line of the kustomization turns it on;
+        off, its container does not run, its account gets nothing and each
+        session records `cchia_off` (ADR-017, amendment 2)
+        (`tests/test_k8s_manifests.py::test_cchia_is_off_as_shipped_its_container_does_not_run_and_nothing_is_granted`,
+        `::test_one_line_of_the_kustomization_turns_cchia_on`,
+        `tests/test_k8s_granter.py::test_with_cchia_off_the_granter_gives_its_account_nothing`,
+        `tests/test_engine_process.py::test_a_session_with_cchia_off_says_so_in_its_evidence`,
+        `tests/integration/test_cchia_off_kind.py`).
+  - [x] The granter creates and revokes the session's CCHIA Role, the
+        `cchia_token` order needs `K_grant`, no static CCHIA Role remains and
+        the role policy admits only the CCHIA shape
+        (`tests/test_k8s_granter.py::test_the_granter_creates_and_revokes_the_session_cchia_role`,
+        `::test_cchia_token_order_needs_k_grant`,
+        `tests/test_k8s_manifests.py::test_no_static_cchia_role_remains`,
+        `::test_the_role_policy_admits_the_cchia_role_shape_only`).
+  - [x] On kind, with CCHIA turned on: a deployed session records a before assessment; `hunt close`
+        runs the after-pass with the session's rights and leaves no CCHIA Role
+        or binding; an abort records no after-pass; the CCHIA account has no
+        rights outside an open session and cannot read secrets
+        (`tests/integration/test_cchia_on_kind.py`, `test_cchia_kind.py`); turning it off again
+        takes its container and its right away (`test_cchia_turn_off_kind.py`). Run by hand,
+        outside the gate: `pytest -m cchia_on` and `-m cchia_turn_off` (`docs/testing.md`).
+- **Documents to update:** `docs/decisions.md` (ADR-017), `docs/architecture.md`
+  (lifecycle diagram, CCHIA in deployed sessions), `SECURITY.md`,
+  `docs/deployment.md`, `CHANGELOG.md`.
 
 ### [TASK-014] Ephemeral container with sensors in a target pod
 > Completed on 2026-12-13.

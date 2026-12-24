@@ -30,9 +30,10 @@ Runs on kind or k3d. Needs no GPU and no trained model.
 - [x] Controller, just-in-time RBAC, emergency shutdown (TASK-024)
 - [x] CCHIA Security Compiler ingestion (TASK-013)
 - [x] Ephemeral container with sensors (TASK-014)
-- [ ] Rungs 1–2: suspend, isolate network (TASK-016)
-- [ ] Deterministic Kubernetes detectors (TASK-026)
-- [ ] Minimal arena: one scripted agent, two scenarios (TASK-027)
+- [x] Rungs 1–2: suspend, isolate network (TASK-016)
+- [x] Deterministic Kubernetes detectors (TASK-026)
+- [x] Minimal arena: one scripted agent, two scenarios (TASK-027)
+- [x] CCHIA inside deployed sessions (TASK-034)
 
 **Exit criteria:** a full hunt, from trigger to sealed evidence, on both
 scenarios; containment holds against ReplicaSet and GitOps reconciliation;
