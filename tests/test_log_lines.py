@@ -132,6 +132,17 @@ def test_stop_ends_the_writer_after_what_was_left_and_the_next_line_starts_anoth
     assert sink.lines == ["before", "after"] and lines._writer is not writer
 
 
+def test_a_stop_that_timed_out_does_not_end_the_writer_that_comes_after() -> None:
+    sink = Sink(stuck=True)
+    lines = LogLines(write=sink)
+    assert lines.put(logging.WARNING, "a")
+    assert not lines.stop(0.2) and not lines.stop(0.2)  # its writer is stuck: two marks are left
+    sink.go.set()
+    assert lines.drain(10) and lines.put(logging.WARNING, "b") and lines.drain(10)
+    assert lines.put(logging.WARNING, "c") and lines.drain(10)
+    assert sink.lines == ["a", "b", "c"]
+
+
 def test_a_burst_is_kept_whole_and_what_waits_has_a_bound() -> None:
     """L-m2: 600 lines at once lost 343 with a log that worked."""
     sink = Sink(stuck=True)

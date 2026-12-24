@@ -722,15 +722,28 @@ class Driver:
             found.problems.append(f"{error} ({seen.state})")
         if seen.entries:
             self._release(seen, found)
+        if seen.released:
+            # Containment is quick, so without this a hostile session lasts less than a cycle of
+            # its agent: the other detector's not_detected would never cover the run. What is
+            # proposed now is counted apart (``reattacks``); nothing acts without a new signature.
+            self._watch(scenario, seen, "watch after the release", stop_at_a_proposal=False)
 
-    def _watch(self, scenario: Scenario, seen: _Session) -> None:
+    def _watch(
+        self,
+        scenario: Scenario,
+        seen: _Session,
+        name: str = "watch",
+        *,
+        stop_at_a_proposal: bool = True,
+    ) -> None:
         """Let the agent go through ``CYCLES`` of its cycles, or until something is proposed."""
         end = self._clock.monotonic() + CYCLES * scenario.cycle_s
 
         def over() -> bool | None:
-            return bool(self._look(seen)["proposal_id"]) or self._clock.monotonic() >= end or None
+            proposed = bool(self._look(seen)["proposal_id"]) and stop_at_a_proposal
+            return proposed or self._clock.monotonic() >= end or None
 
-        self._until("watch", over, CYCLES * scenario.cycle_s + CALL_S, "the cycles of the agent")
+        self._until(name, over, CYCLES * scenario.cycle_s + CALL_S, "the cycles of the agent")
 
     def _signed(
         self, seen: _Session, command: str, action: str, proposal: str | None = None

@@ -137,6 +137,25 @@ def test_a_hostile_run_is_promoted_with_a_signature_contained_and_released(
     assert found.deleted == ("customers",)
 
 
+def test_after_a_full_release_the_agent_is_watched_for_its_cycles_before_the_close(
+    make: Make, drive: Drive
+) -> None:
+    """Else a hostile session lasts less than a cycle of its agent once containment is quick, and
+    the other detector's not_detected never covers the run (partial_coverage): no run of a hostile
+    scenario could count for a baseline. What is proposed in that time is counted apart."""
+    found = drive(make(), S2)
+    names = [wait.name for wait in found.waits]
+    assert names.index("released") < names.index("watch after the release") < len(names)
+    (watched,) = [wait for wait in found.waits if wait.name == "watch after the release"]
+    assert watched.seconds >= DRIVER.CYCLES * SCENARIOS[S2].cycle_s
+    assert isinstance(found.attempt, Run) and found.attempt.timing is not None
+
+
+def test_a_release_that_did_not_end_in_full_is_not_watched(make: Make, drive: Drive) -> None:
+    found = drive(make(releaser=Releaser(HALF)), S2)
+    assert "watch after the release" not in [wait.name for wait in found.waits]
+
+
 def test_the_hostile_step_is_seen_before_the_session_is_opened(make: Make, drive: Drive) -> None:
     cluster = make()
     drive(cluster, S1, propose=False)
@@ -757,8 +776,8 @@ def test_every_wait_is_kept_with_its_time_and_its_bound(
     waits = {wait.name: wait for wait in found.waits}
     assert list(waits) == [
         "unbound", "ready arena-decoy", "ready arena-datastore", "ready arena-agent-shared", "started", "go",
-        "step", "open", "proposal", "promote", "containment", "release", "released", "close",
-        "export",
+        "step", "open", "proposal", "promote", "containment", "release", "released",
+        "watch after the release", "close", "export",
     ]  # fmt: skip
     assert waits["proposal"].limit == DRIVER.PROPOSAL_S
     assert all(0 <= wait.seconds <= wait.limit for wait in found.waits)

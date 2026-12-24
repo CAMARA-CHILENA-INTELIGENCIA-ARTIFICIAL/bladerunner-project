@@ -40,10 +40,11 @@ Write = Callable[[int, str], None]  # a level and a line
 
 
 class _Stop:
-    """In the queue: the writer ends there."""
+    """In the queue: ``writer`` ends there. Any other writer goes past it: one left by a stop that
+    timed out must not end the writer that came after."""
 
-
-_STOP: Final = _Stop()
+    def __init__(self, writer: threading.Thread) -> None:
+        self.writer = writer
 
 
 def _to_logging(level: int, line: str) -> None:
@@ -131,7 +132,7 @@ class LogLines:
             writer = self._writer
             if writer is None or not writer.is_alive():
                 return True
-            self._waiting.put(_STOP)
+            self._waiting.put(_Stop(writer))
         writer.join(timeout_s)
         return not writer.is_alive()
 
@@ -139,6 +140,13 @@ class LogLines:
         while True:
             item = self._waiting.get()
             if isinstance(item, _Stop):
+                if item.writer is not threading.current_thread():
+                    continue
+                with self._lock:
+                    self._writer = None
+                    left = not self._waiting.empty()
+                if left:  # what was left while it stopped has another writer
+                    self._has_writer()
                 return
             if isinstance(item, threading.Event):
                 item.set()
