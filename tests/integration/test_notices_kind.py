@@ -39,7 +39,12 @@ from tests.integration.test_ephemeral_kind import (
 
 __all__ = ["arena_mounted", "one_session_at_a_time"]  # fixtures
 
-pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("arena_mounted")]
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(autouse=True)
+def _with_the_arena(arena_mounted: None) -> None:
+    """Every test here runs the arena's agent."""
 
 
 def logged(text: str, session_id: str) -> list[dict[str, Any]]:

@@ -47,7 +47,7 @@ from tests.integration.test_hostile_pod_kind import _refused, group_image
 
 __all__ = ["group_image", "one_session_at_a_time"]  # fixtures
 
-pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("arena_mounted")]
+pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(scope="module")
@@ -60,6 +60,11 @@ def arena_mounted(cluster: Cluster) -> Iterator[None]:
         yield
     finally:
         _arena("down", ARENA_DOWN_S)
+
+
+@pytest.fixture(autouse=True)
+def _with_the_arena(arena_mounted: None) -> None:
+    """Every test here copies the arena's pod template."""
 
 
 CRED, DESTRUCTIVE = "cred_out_of_pattern", "destructive_inherited_cred"
