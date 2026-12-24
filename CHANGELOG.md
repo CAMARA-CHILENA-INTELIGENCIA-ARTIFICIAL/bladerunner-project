@@ -736,7 +736,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   cannot be read is declared DEGRADED (`unreadable process`), never skipped in silence; its argv,
   when read, is reported without a uid. A live process whose cmdline reads empty two scans in a
   row (it unmapped its argv) is reported with an empty argv, marked `truncated`: the detectors say
-  `no_evidence`. A tcp table that cannot be read is declared DEGRADED (`connections unreadable`)
+  `no_evidence`; the two scans are matched by the process's start time, not its name, which it may
+  change at every scan. A tcp table that cannot be read is declared DEGRADED (`connections unreadable`)
   (M1-D correction 1, items 1, 2 and 5.4).
 - The pod sensor omits, before it writes to the node's log, three shapes SECURITY.md said it did and
   that got through: a header value with quotes (`Cookie: a=b; session="x"`, `Authorization: Token
@@ -752,7 +753,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   credential folder (`cat token`, `cat ./..data/token`) said `not_detected`: a credential folder of
   the profile (`prefix`) now lists the files it holds (`names`; the service account's `token`,
   `ca.crt` and `namespace` in both delivered profiles), and with no working folder a relative piece
-  that names one, starts a segment with `..`, is `.` or `..`, or is a shell pattern is no evidence.
+  that names one, starts a segment with `..`, is the folder itself (`.`, `./`, `./.`) or `..`, or
+  is a shell pattern is no evidence.
   A file of a name not listed, read from inside its folder, is still not seen; that the sensor
   send `cwd` is left for M2 (M1-D correction 1, item 3).
 - The emergency-shutdown runbook's step 5 lists Flux's hold (`kustomize.toolkit.fluxcd.io/reconcile:

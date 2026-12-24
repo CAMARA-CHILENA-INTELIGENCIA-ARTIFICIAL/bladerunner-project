@@ -281,3 +281,17 @@ def test_a_kernel_without_ipv6_is_not_declared(tmp_path: Path) -> None:
     proc = _proc(tmp_path)  # it has no tcp6
     _process(proc, 40, [b"sleep", b"60"])
     assert _degraded(_run(proc, tmp_path, ticks=3)) == []
+
+
+def test_an_empty_cmdline_is_reported_however_often_the_process_renames_itself(
+    tmp_path: Path,
+) -> None:
+    """Review I1: ``comm`` is the process's to set, so it cannot tell two scans of one process
+    apart; the start time does."""
+    proc = _proc(tmp_path)
+    folder = _process(proc, 40, [])
+    seen, empty, found = sensor._Seen(), {}, []
+    for scan in range(1, 7):
+        (folder / "stat").write_bytes(_stat(40).replace(b"(x)", f"(n{scan})".encode()))
+        found += sensor._processes(proc, "", seen, {}, scan, empty).execs
+    assert found == [{"argv": [], "pid": 40, "uid": 1000, "truncated": True}]

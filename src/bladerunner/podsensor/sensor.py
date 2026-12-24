@@ -571,7 +571,8 @@ def _processes(
         if head:
             listed.append((int(folder.name), folder, identity.key, head))
         elif identity.state not in _ENDED and not identity.kernel:
-            blank[int(folder.name)] = identity.key
+            # by its start time alone: ``comm`` is the process's to change at every scan
+            blank[int(folder.name)] = identity.key.partition(b"\0")[0]
     keys: dict[int, bytes] = {}
     full = []
     for pid, folder, key, head in listed:

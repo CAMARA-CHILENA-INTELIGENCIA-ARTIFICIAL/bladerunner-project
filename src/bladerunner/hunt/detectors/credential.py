@@ -208,13 +208,16 @@ class _Folder:
 
     def could_be_inside(self, piece: str) -> bool:
         """With no working folder, whether a relative ``piece`` could be read inside a credential
-        folder: ``.`` or ``..``, a shell pattern, a segment that starts with ``..`` (``..data``,
+        folder: the folder itself (``.``, ``./``), ``..``, a shell pattern, a segment that starts with ``..`` (``..data``,
         the projected volume's) or one that names a file a credential folder holds."""
         if self.path is not None or not self.relative or not self.folders:
             return False
-        if piece in (".", "..") or _WILD.search(piece) is not None:
+        if _WILD.search(piece) is not None:
             return True
-        return any(part.startswith("..") or part in self.files for part in piece.split("/"))
+        parts = [part for part in piece.split("/") if part not in ("", ".")]
+        if not parts:
+            return True  # the folder itself: ``.``, ``./``, ``.//``, ``./.``
+        return any(part.startswith("..") or part in self.files for part in parts)
 
 
 def _could_end_in_known(piece: str, profile: DetectorProfile) -> bool:
