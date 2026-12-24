@@ -1059,7 +1059,10 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   23 MiB (`VmRSS` 23528 kB, of which 12620 kB anonymous and 10908 kB file-backed, `VmHWM` the
   same, read from `/proc/<pid>/status` in the kind node with `docker exec`; `crictl stats` gave
   13.26 MB for the sensor container against 16.78 MB for the agent; `kubectl top` was not
-  available, no metrics API). So a pod holds **one sensor at a time**: the admission policy
+  available, no metrics API). Measured again with the sensor of M1-D (2026-12-24 UTC, the same
+  agent and limit, 10 minutes after the attach): `VmRSS` 25560 kB (14428 kB anonymous, 11132 kB
+  file-backed), `VmHWM` the same; `crictl stats` 15.13 MB for the sensor container against
+  16.51 MB for the agent. So a pod holds **one sensor at a time**: the admission policy
   refuses a new `br-sensor-*` while the pod's old object shows another one not terminated
   (running, waiting or with no status yet), and the controller refuses the open the same way,
   with a code that names that sensor's state (`sensor_running`, `sensor_waiting`,

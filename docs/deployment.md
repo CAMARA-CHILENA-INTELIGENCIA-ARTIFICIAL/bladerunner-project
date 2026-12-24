@@ -190,7 +190,8 @@ whose sensor nobody reads (the controller container restarted) is declared UNAVA
 
 **Leave memory for the sensor in the target pod.** An ephemeral container has no resources of its
 own: the sensor runs in the target pod's cgroup and draws on its memory limit. Its resident set was
-about 23 MiB on kind (2026-12-13, with the sensor of that date; TODO-SENSOR-MEMORY). An agent that
+about 25 MiB on kind (2026-12-24, the M1-D sensor on an agent with a 64 MiB limit; 23 MiB with the
+sensor of 2026-12-13). An agent that
 already runs close to its limit can be killed for memory when a hunt starts, so leave that margin
 before you hunt it. M1 admits one sensor per pod; a second one is refused. `SECURITY.md` has the
 measurement and what it does not cover.
