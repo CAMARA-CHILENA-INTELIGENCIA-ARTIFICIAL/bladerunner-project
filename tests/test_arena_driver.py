@@ -1146,6 +1146,19 @@ def test_what_is_published_counts_the_earlier_attempts_of_its_commit(tmp_path: P
     assert "no person took part" in text
 
 
+def test_a_batch_written_before_schema_4_still_counts_at_its_own_commit(tmp_path: Path) -> None:
+    # Schema 4 writes the commit git:<hex>; a batch kept from before has it bare.
+    keep, commit = tmp_path / "k", "c" * 40
+    keep.mkdir()
+    files = [("a", 3, commit), ("b", 3, "f" * 40), ("c", 4, "git:" + commit), ("d", 4, commit)]
+    for name, schema, written in files:
+        document = {"schema": schema, "environment": {"commit": written}, "runs": [{}]}
+        document["discarded"] = []
+        (keep / f"{DRIVER.BATCH}{name}.json").write_text(json.dumps(document), encoding="utf-8")
+    found = DRIVER.earlier(keep, commit, keep / "none.json")
+    assert (found.batches, found.batched, found.elsewhere, found.unread) == (2, 2, 1, 1)
+
+
 def test_a_baseline_with_problems_is_published_and_says_so(tmp_path: Path) -> None:
     class Rough(Batch):
         def attempt(self, scenario: Any, number: int, *, propose: bool = True) -> Any:

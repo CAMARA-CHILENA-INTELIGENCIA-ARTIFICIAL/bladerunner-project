@@ -651,7 +651,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `sha256:<hex>` and the commit `git:<hex>`, as the digests of its images, never bare hex, which
   detect-secrets reads as a possible secret. `arena/baseline/m1-kind.json` was rewritten to it
   mechanically: read back, it is the same baseline, with the same figures (TASK-027).
-- Tests: an extension header with a negative size is refused either as a header larger than the
+- Tests: in `tests/test_cli_evidence.py` an extension header with a negative size is refused either as a header larger than the
   export writes or, by a `tarfile` with CPython's fix for negative sizes (Python 3.11.18 has it),
   as bytes after the end of the archive; either way `TAMPERED`, nothing unpacked. On kind the
   flood test's exec waits 240 s for its 160 s on the node's clock (TASK-027, TASK-034).

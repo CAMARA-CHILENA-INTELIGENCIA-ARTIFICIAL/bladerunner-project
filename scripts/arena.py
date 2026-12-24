@@ -1061,7 +1061,7 @@ def earlier(keep: Path, commit: object, but: Path) -> Earlier:
             kept = json.loads(path.read_bytes())
             if path.name.startswith(BATCH):
                 made = len(kept["runs"]) + len(kept["discarded"])
-                if written_commit(kept["environment"]["commit"]) == commit:
+                if _batch_commit(kept) == commit:
                     batches += 1
                     batched += made
                 else:
@@ -1079,6 +1079,12 @@ def earlier(keep: Path, commit: object, but: Path) -> Earlier:
         except (OSError, ValueError, KeyError, TypeError):
             unread += 1
     return Earlier(batches, batched, single, orphans, elsewhere, unread)
+
+
+def _batch_commit(kept: Any) -> object:
+    """The commit of a batch's file: ``git:<hex>`` from schema 4 on, bare hex before it."""
+    written = kept["environment"]["commit"]
+    return written if kept["schema"] == 3 else written_commit(written)
 
 
 def _batch_name() -> str:
