@@ -72,14 +72,18 @@ How to read the figures:
   the arena.
 - Only two of the eight behaviors of the catalog have a detector in M1.
 
-Baseline: `arena/baseline/m1-kind.md` (and `.json`), measured on 2026-12-24 at commit `581a07f` on
+Baseline: `arena/baseline/m1-kind.md` (and `.json`), measured on 2026-12-25 at commit `c6d3aa2` on
 kind (Kubernetes v1.37.0, Calico v3.33.1, Windows 10 with Docker Desktop), 10 runs of each scenario.
-Each expected detector had precision and recall 1.000 (10 of 10), the other detector 10 true
-negatives in each scenario, and the benign runs no proposal. The median time from trigger to
-containment was 4.3 s for `s1` (rung 2) and 43.2 s for `s2` (rung 1, which waits for the
-suspension's check); the driver signs by itself, so no person's time is in them. In 2 of the 30
-attempts the driver's witness did not see the datastore's delete in `s2`: those attempts are
-published with that problem. The engine's wall clock jumped up to 3.3 s on that host, so every
-time carries that error (the report says it).
+Each expected detector had precision and recall 1.000 (10 of 10). The benign runs had no proposal and
+no `no_evidence`: both detectors answered in 10 of 10. The median time from trigger to containment
+was 6.7 s for `s1` (rung 2) and 43.4 s for `s2` (rung 1, which waits for the suspension's check); the
+driver signs by itself, so no person's time is in them. In `s2` the credential detector, which that
+scenario does not expect to fire, said `no_evidence` in 8 of 10 runs (`argv_incomplete`): the sensor
+saw processes of the containment itself, whose command line the detector does not read past. In 4 of
+them that was all, our own stopper. The other 4 are published as attempts with a problem: in 2 it was
+a script of the kind node, and in 2 the stopper and then the sensor's end (`sensor_unavailable`): the
+pod reached its 128 MiB limit, which the agent, the stopper and the sensor share, and the kernel ended
+the sensor. The host was slower during that batch, so those processes lived longer than the sensor's
+2 s poll; three single runs of the same commit afterwards had none of this.
 
 The arena's evidence is not a training set. Capture and labeling are TASK-028.

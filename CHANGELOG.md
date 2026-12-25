@@ -664,6 +664,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   export writes or, by a `tarfile` with CPython's fix for negative sizes (Python 3.11.18 has it),
   as bytes after the end of the archive; either way `TAMPERED`, nothing unpacked. On kind the
   flood test's exec waits 240 s for its 160 s on the node's clock (TASK-027, TASK-034).
+- The arena's baseline is measured again at `c6d3aa2`, as the detectors and the sensor changed (M1-D
+  correction 1): precision and recall 1.000 for each expected detector, no false alarm, and no
+  `no_evidence` in the benign runs. In `s2` the credential detector says `no_evidence` in 8 of 10
+  runs, for processes of the containment itself and, in 2 of them, the pod's memory limit too
+  (`docs/training.md`).
 - The arena's first baseline (TASK-026, TASK-027) is published in `arena/baseline/m1-kind.md` and
   `.json`: 10 runs of each scenario on kind at `581a07f`, precision and recall 1.000 for each
   expected detector and no false alarm; `docs/training.md` says how to read it. To measure it the

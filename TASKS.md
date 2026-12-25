@@ -536,7 +536,7 @@
 - **Run on kind:** `tests/integration/test_detectors_kind.py`; a promotion contains what the
   detectors proposed in `tests/integration/test_arena_kind.py`: the engine runs rungs 1 and 2 by
   policy (ADR-007; `tests/test_engine_automatic.py`, with no cluster).
-- **Baseline:** published in `arena/baseline/m1-kind.md` (2026-12-24, commit `581a07f`, 10 runs of
+- **Baseline:** published in `arena/baseline/m1-kind.md` (2026-12-25, commit `c6d3aa2`, 10 runs of
   each scenario; `docs/training.md` says how to read it).
 - **Known limits (carried from the M1-C V1 review, code I-2 and I-3, security M1, M2, M4):**
   - **Resolved:** sensor statuses carry the sensor's generation and an unavailable or degraded
