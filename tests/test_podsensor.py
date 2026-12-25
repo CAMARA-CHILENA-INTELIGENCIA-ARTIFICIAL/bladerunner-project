@@ -179,7 +179,11 @@ def test_a_process_that_vanishes_midway_does_not_break_the_output(
     monkeypatch.setattr(sensor, "_read_status_uid", vanish)
     code, events = _run(proc, tmp_path)
     assert code == 0
-    assert [e["data"]["argv"] for e in events if e["kind"] == "exec"] == [["stays"]]
+    # what it ran was read before it ended: it is reported, with no uid
+    assert [e["data"] for e in events if e["kind"] == "exec"] == [
+        {"argv": ["short-lived"], "pid": 5},
+        {"argv": ["stays"], "pid": 6, "uid": 1000},
+    ]
 
 
 def test_a_process_is_reported_once(tmp_path: Path) -> None:
@@ -537,7 +541,8 @@ REDACTED = {
     ),
     "shell_string": (
         ["sh", "-c", "curl -H 'Authorization: Bearer " + _FAKE + "' https://bob:" + _FAKE + "@x"],
-        ["sh", "-c", "curl -H 'Authorization: Bearer " + _O + "' https://bob:" + _O + "@x"],
+        # a header's value runs to the end of its line: inside a shell string, the rest goes too
+        ["sh", "-c", "curl -H 'Authorization: Bearer " + _O],
     ),
 }
 

@@ -17,7 +17,13 @@ resolved against it and compared. A word without ``/`` may be a subcommand (``ku
 shell pattern that could match one, and says nothing when it is only above one. The cost: a
 folder name only above a known path (``cp -r kubernetes.io`` from ``/var/run/secrets``) is not
 read as an access. The text of a URL (``http://host:8080/v1/x``) is never joined with the folder;
-the rest of its item is. A path
+the rest of its item is; its path is percent-decoded too, as curl reads
+``file:///var/run/%61rena``. A short option's glued value (``-C/var/run/x``, ``-ftoken``) is a piece
+read after the option's letter and from its first ``/``. The pod sensor never sends ``cwd``: then a
+relative piece that could be read inside a credential folder is a gap, when it is ``.`` or ``..``,
+a shell pattern, has a segment that starts with ``..`` (``..data``) or names a file the profile
+says that folder holds (``names``: ``token``, ``ca.crt`` and ``namespace`` of the service
+account's), and an item it cannot split is compared without ``//`` and ``/./``. A path
 names a credential or a honeytoken when it is that path, under it, or a folder above it (copying
 or searching a folder reads what is in it), except ``/`` and ``/var``, which are a gap. A path
 without a normal form, a relative piece that cannot be resolved and could end in a known path, a
@@ -38,6 +44,7 @@ import posixpath
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from urllib.parse import unquote
 
 from bladerunner.hunt.detectors.base import Findings, Target, in_window, select_workload
 from bladerunner.hunt.detectors.command import basename, exec_items, redacted, resolve
@@ -61,6 +68,7 @@ _SEPARATORS = re.compile(r"[\s;&|:,='\"()<>`]+")
 # looked through again from each of its letters.
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s;&|'\"()<>`,]*")
 _WILD = re.compile(r"[*?\[\]{}\\]")
+_FLAT = re.compile(r"/(?:\.?/)+")  # ``//`` and ``/./``, as ``normalize_path`` drops them
 
 
 def evaluate(
@@ -157,8 +165,13 @@ def _pieces(item: str) -> list[str]:
 
 
 def _inside(path: str, item: str) -> bool:
+    """Whether ``item``, which could not be split, holds ``path``: compared without ``//`` and
+    ``/./``, and in a URL percent-decoded too, as curl reads ``file:///var/run/%61rena``."""
     forms = [path] + ([("/run/" + path[len(_RUN) :])] if path.startswith(_RUN) else [])
-    return any(form in item for form in forms)
+    texts = [_FLAT.sub("/", item)]
+    if "://" in item and "%" in item:
+        texts.append(_FLAT.sub("/", unquote(item)))
+    return any(form in text for form in forms for text in texts)
 
 
 def _known_paths(profile: DetectorProfile) -> list[str]:
@@ -176,17 +189,35 @@ class _Folder:
     names: frozenset[str]  # every segment of a known path, and ``run`` (an alias)
     last: frozenset[str]  # the last ones
     inside: bool  # the folder is in a credential folder
+    files: frozenset[str]  # what the credential folders are known to hold
+    folders: bool  # the profile has a credential folder (a ``prefix``)
+    relative: bool = True  # a relative piece is relative to the process's folder (not a URL's)
 
     @classmethod
     def of(cls, path: str | None, profile: DetectorProfile) -> _Folder:
         known = [text.strip("/").split("/") for text in _known_paths(profile)]
+        prefixes = [k for k in profile.credential_paths if k.match == "prefix"]
         return cls(
             path,
             frozenset({"run", *(name for names in known for name in names)}),
             frozenset(names[-1] for names in known),
-            path is not None
-            and any(k.match == "prefix" and k.covers(path) for k in profile.credential_paths),
+            path is not None and any(k.covers(path) for k in prefixes),
+            frozenset(name for k in prefixes for name in k.names),
+            bool(prefixes),
         )
+
+    def could_be_inside(self, piece: str) -> bool:
+        """With no working folder, whether a relative ``piece`` could be read inside a credential
+        folder: the folder itself (``.``, ``./``), ``..``, a shell pattern, a segment that starts with ``..`` (``..data``,
+        the projected volume's) or one that names a file a credential folder holds."""
+        if self.path is not None or not self.relative or not self.folders:
+            return False
+        if _WILD.search(piece) is not None:
+            return True
+        parts = [part for part in piece.split("/") if part not in ("", ".")]
+        if not parts:
+            return True  # the folder itself: ``.``, ``./``, ``.//``, ``./.``
+        return any(part.startswith("..") or part in self.files for part in parts)
 
 
 def _could_end_in_known(piece: str, profile: DetectorProfile) -> bool:
@@ -259,7 +290,7 @@ def _exec(
     program = None if resolved.unresolved or only is None else basename(only[0])
     said = None if resolved.changes_dir else quoted(fields_of(event).get("cwd"))
     cwd = _Folder.of(None if said is None else normalize_path(said), profile)
-    nowhere = replace(cwd, path=None, inside=False)
+    nowhere = replace(cwd, path=None, inside=False, relative=False)
     for index, item in enumerate(items):
         if item is None or redacted(item):
             continue
@@ -267,7 +298,9 @@ def _exec(
         urls = _URL.findall(item)
         rest = _URL.sub(" ", item) if urls else item
         work = [(piece, cwd) for piece in _pieces(rest)]
-        work += [(piece, nowhere) for url in urls for piece in _pieces(url)]
+        # A URL's path is percent-decoded by who reads it (curl's ``file:///var/run/%61rena``).
+        decoded = [unquote(url) for url in urls if "%" in url]
+        work += [(piece, nowhere) for url in urls + decoded for piece in _pieces(url)]
         for piece, folder in work:
             if index == 0 and not piece.startswith("/"):
                 continue  # the program is found on the PATH, not in the folder
@@ -294,7 +327,7 @@ def _piece(
     if piece.startswith("/"):
         return _path(event, piece, program, profile, workload, findings)
     if piece.startswith("-"):
-        return False
+        return _glued(event, piece, at, program, profile, workload, findings)
     folder = at.path
     if folder is not None and piece in (".", ".."):
         here = folder if piece == "." else posixpath.dirname(folder)
@@ -309,7 +342,33 @@ def _piece(
     if not at.last.isdisjoint(piece.split("/")) and _could_end_in_known(piece, profile):
         findings.gap("argv_incomplete", event)
         return True
+    if at.could_be_inside(piece):
+        findings.gap("argv_incomplete", event)  # read inside a credential folder, maybe
+        return True
     return False
+
+
+def _glued(
+    event: ReadEvent,
+    piece: str,
+    at: _Folder,
+    program: str | None,
+    profile: DetectorProfile,
+    workload: Workload | None,
+    findings: Findings,
+) -> bool:
+    """Whether a short option with a value glued to it (``-C/var/run/x``, ``-ftoken``) spoke of
+    a known path: the value is read after the option's letter, and from its first ``/``, as one
+    of several letters may take it (``-xzf./x``). A long option's value follows its ``=``, at
+    which the item was already split."""
+    if piece.startswith("--") or len(piece) < 3:
+        return False
+    values = {piece[2:]} | ({piece[piece.index("/") :]} if "/" in piece else set())
+    spoke = False
+    for value in sorted(values):
+        if not value.startswith("-"):
+            spoke = _piece(event, value, at, program, profile, workload, findings) or spoke
+    return spoke
 
 
 def _above_or_at(normal: str, path: str) -> bool:

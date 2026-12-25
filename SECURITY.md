@@ -761,8 +761,15 @@ and never decide, promote or execute.
   by value. A path is compared after removing `//` and `/./` and resolving `/run` as `/var/run`
   and `/proc/<pid>/root`; a path with `..`, a shell pattern, or one that goes through
   `/proc/<pid>/cwd`, `fd` or `map_files` or `/dev/fd` is no evidence. Symbolic links the suspect
-  creates are not followed. A relative path is resolved against the process's working folder
-  unless the command line changes it; one that cannot be resolved and could name a credential is
+  creates are not followed. A path glued to a short option (`-C/var/run/x`) is read as a path, and
+  a URL's path is compared percent-decoded too (`file:///var/run/%61rena/...`, as curl reads it).
+  The pod sensor sends no working folder: without one, a relative path that is `.` or `..`, a
+  shell pattern, has a segment that starts with `..` (`..data`) or names a file a credential folder
+  of the profile is said to hold (`names`; the service account's `token`, `ca.crt` and
+  `namespace`) is no evidence, since it could be read inside that folder. A file whose name the
+  profile does not list, read by its bare name from inside its folder, gives `not_detected`: list
+  every file a credential folder holds. A relative path is resolved against the process's working
+  folder, when there is one, unless the command line changes it; one that cannot be resolved and could name a credential is
   no evidence (with no working folder, even `kubectl get serviceaccount/default`, which could be
   `serviceaccount/token` read inside `/var/run/secrets/kubernetes.io`). A word without `/` may
   be a subcommand (`kubectl run` from `/` is not `/run`): joined with the working folder, it is no
@@ -804,7 +811,14 @@ and never decide, promote or execute.
   `explain`, `api-resources`, `api-versions`, `version`, `top`, `cluster-info`, `auth can-i`,
   `config view`), or a rule's verb with every option the rule names.
 - **Remaining risks.** (1) The process can rewrite its own command line or run a renamed binary,
-  and the executable path is not compared with it. (2) The process environment is not read:
+  and the executable path is not compared with it. A command line it empties (unmapping its argv)
+  is not silence: a live process whose command line reads empty at two scans in a row is reported
+  with an empty argv, marked cut, and both detectors say no evidence. The name a process gives
+  itself (`prctl(PR_SET_NAME)` or the name of the file it runs) hides nothing either: the sensor
+  splits `/proc/<pid>/status` at `\n` only, which the kernel escapes there, so a `\r` or `\x0b` in
+  the name cannot skip the process or set its uid or tracer. A live process the sensor cannot read
+  is declared DEGRADED (`unreadable process`), and so is a TCP table it cannot read
+  (`connections unreadable`). (2) The process environment is not read:
   `PATH`, `HOME`, `BASH_ENV`, `ENV`, `PS4`, `SHLVL`, `KUBECONFIG`, `KUBERC`, `PYTHON*` or `LD_*`
   inherited rather than set on the line are not seen. (3) With a writable root, or a writable
   folder of a rule script (with `-s` it stays on the import path), the suspect can rewrite the
@@ -1338,12 +1352,16 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   The inventory comes through the controller (`origin: controller`): a compromised one can forge
   it, as it can the heartbeats.
 - **The sensor's log stays on the node.** The kubelet keeps each container's log, the sensor's
-  included, for the pod's life. The sensor omits, before it writes: the values of the
-  `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,
+  included, for the pod's life. The sensor omits, before it writes: the values, to the end of
+  their line and quotes included (`Cookie: a=b; s="X"`, `Digest ... response="X"`), of the
+  headers, also glued to curl's `-H` (`-HAuthorization: Basic X`) and as a quoted JSON key
+  (`{"Authorization": "Basic X"}`), `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,
   `X-*-Token` and `X-*-Secret` headers, `Bearer` and `Basic` values, the password of a URL and an
-  http(s) URL's token alone (`https://TOKEN@host`), sensitive `NAME=value` (spaces or tabs around
+  http(s) URL's token alone (`https://TOKEN@host`; both run to the last `@` before the host, so an
+  `@` or a `'` inside the password is omitted too), sensitive `NAME=value` (spaces or tabs around
   `=` too) and `NAME: value` assignments whose name ends in `KEY`, `TOKEN`, `SECRET`, `PASSWORD`,
-  `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too, `"password":"X"`), the value quoted or not: a
+  `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too, `"password":"X"`, and one whose quotes are
+  escaped inside a shell string, `{\"password\": \"X\"}`), the value quoted or not: a
   value in `'` or `"` is omitted whole, spaces included, up to its closing quote (one followed by
   the end, a space or one of `,;}])&|<>`; inside double quotes a backslash escapes the next
   character, so `"a\" b"` is one value; a first quote of its kind glued to more text, or a
@@ -1354,8 +1372,11 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   glued `-p<pw>` of mysql and mariadb (`mysql -p X` takes `X` as the database, so it is kept), the
   `-p` of sshpass and the `-a` of redis-cli, glued or apart (the value after them also when it
   starts with `-`, in both stages), the password of curl's `-u` and `--user`, the value after an
-  option whose name looks sensitive, and `aws configure set <sensitive name> <v>`; each tool is
-  recognised anywhere in the command line, behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and
+  option whose name looks sensitive (when that value starts with `-` it may be the key or the next
+  option, as in `redis-cli --no-auth-warning -a X`: it is omitted, and its own rule still holds for
+  what follows it, so `X` is omitted too), and `aws configure set <sensitive name> <v>`; each tool
+  is recognised anywhere in the command line, each one adding its flags to those of the tools
+  before it in both stages (a host `mysql-primary` after `redis-cli` keeps the `-a` hidden), behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and
   with options before `aws`'s subcommand. Where one of its bounds cuts an argv item (an item over
   4096 characters, or a cmdline over the bytes it reads), the sensor omits the word at the cut whole
   (the run of non-space characters before it), or, when the cut falls inside a quoted value,

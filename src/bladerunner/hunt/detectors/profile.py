@@ -49,6 +49,8 @@ MAX_VERBS = 16
 MAX_VERB_ITEMS = 8
 MAX_OPTIONS = 32
 MAX_PATH = 255
+MAX_NAMES = 32  # of the files a credential folder holds
+MAX_NAME = 255
 MAX_SEGMENTS = 32
 MAX_ADDRESS = 45
 MAX_ARGV_ITEMS = 256  # as many argv items as the pod sensor keeps
@@ -272,10 +274,14 @@ def normalize_path(text: str) -> str | None:
 
 @dataclass(frozen=True)
 class PathMatch:
-    """A credential path: the path itself, or (``prefix``) anything under it."""
+    """A credential path: the path itself, or (``prefix``) anything under it. ``names`` are the
+    files a ``prefix`` folder is known to hold (``token``, ``ca.crt`` and ``namespace`` of a
+    service account's): with no working folder, a relative path that names one could be read
+    inside it, and detector 1 reads it as no evidence."""
 
     path: str
     match: str
+    names: frozenset[str] = frozenset()
 
     def matches(self, path: str) -> bool | None:
         """Whether ``path``, normalized (``normalize_path``), is this one or under it.
@@ -465,13 +471,28 @@ def _endpoints(value: Any, high: int, what: str, low: int = 0) -> tuple[Endpoint
 
 
 def _path_match(value: Any, what: str) -> PathMatch:
-    item = _object(value, ("path", "match"), what)
+    keys = ("path", "match", "names") if type(value) is dict and "names" in value else ()
+    item = _object(value, keys or ("path", "match"), what)
     if item["match"] not in ("exact", "prefix") or type(item["match"]) is not str:
         raise ProfileError(f"{what}.match must be exact or prefix")
     path = _path(item["path"], f"{what}.path")
     if item["match"] == "prefix" and path.count("/") < 2:
         raise ProfileError(f"{what}: a prefix names at least two segments")
-    return PathMatch(path, item["match"])
+    if keys and item["match"] != "prefix":
+        raise ProfileError(f"{what}.names: only a prefix holds files of its own")
+    names = _names(item["names"], f"{what}.names") if keys else frozenset()
+    return PathMatch(path, item["match"], names)
+
+
+def _names(value: Any, what: str) -> frozenset[str]:
+    """File names: no ``/``, not ``.`` or ``..``, no NUL and no shell pattern."""
+    items = _list(value, 1, MAX_NAMES, what)
+    for n, item in enumerate(items):
+        if type(item) is not str or not 1 <= len(item) <= MAX_NAME or item in (".", ".."):
+            raise ProfileError(f"{what}[{n}] must be a file name of 1 to {MAX_NAME} characters")
+        if any(char in item for char in "/\x00*?[]{}\\"):
+            raise ProfileError(f"{what}[{n}] holds a /, a NUL or a shell pattern")
+    return frozenset(items)
 
 
 def _distinct(values: tuple[Any, ...], what: str) -> None:
@@ -482,7 +503,7 @@ def _distinct(values: tuple[Any, ...], what: str) -> None:
 def _path_matches(value: Any, high: int, what: str) -> tuple[PathMatch, ...]:
     items = _list(value, 0, high, what)
     matches = tuple(_path_match(item, f"{what}[{n}]") for n, item in enumerate(items))
-    _distinct(matches, what)
+    _distinct(tuple((m.path, m.match) for m in matches), what)  # whatever names each one gives
     return matches
 
 

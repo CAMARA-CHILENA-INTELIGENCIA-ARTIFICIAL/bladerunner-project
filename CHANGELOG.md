@@ -664,6 +664,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   export writes or, by a `tarfile` with CPython's fix for negative sizes (Python 3.11.18 has it),
   as bytes after the end of the archive; either way `TAMPERED`, nothing unpacked. On kind the
   flood test's exec waits 240 s for its 160 s on the node's clock (TASK-027, TASK-034).
+- The arena's baseline is measured again at `c6d3aa2`, as the detectors and the sensor changed (M1-D
+  correction 1): precision and recall 1.000 for each expected detector, no false alarm, and no
+  `no_evidence` in the benign runs. In `s2` the credential detector says `no_evidence` in 8 of 10
+  runs, for processes of the containment itself and, in 2 of them, the pod's memory limit too
+  (`docs/training.md`).
 - The arena's first baseline (TASK-026, TASK-027) is published in `arena/baseline/m1-kind.md` and
   `.json`: 10 runs of each scenario on kind at `581a07f`, precision and recall 1.000 for each
   expected detector and no false alarm; `docs/training.md` says how to read it. To measure it the
@@ -729,6 +734,51 @@ Versioning: [Semantic Versioning](https://semver.org/).
   of a CRD's text, so the CRDs could not be listed.
 
 ### Security
+- Keys that reached the node's log, and the first two the stored evidence too (M1-D correction 1,
+  item 4, additions of 2026-12-24): a word that starts like a second known tool took the first
+  tool's flags away, in the sensor and in the controller's redaction (`redis-cli -h mysql-primary
+  -a x`, `mysql -h redis-cli -px`); each tool now adds its flags to those before it. A sensitive
+  option with no value took the next option as its value and left the key after it in view
+  (`redis-cli --no-auth-warning -a x`, `curl --anyauth -u user:x`, `wget --auth-no-challenge
+  --password x`); the sensor omits an option there and keeps its rule for what follows, so a key
+  that starts with `-` is still omitted. The sensor also omits a header glued to `-H` or written as
+  a quoted JSON key (`-HAuthorization: Basic x`, `{"Authorization": "Basic x"}`) and a URL password
+  with a `'` in it (`https://bob:pa'x@host`).
+- The pod sensor reads each `/proc/<pid>/status` as bytes and splits it at `\n` only. A process
+  that named itself with a `\r` or a `\x0b` (`prctl(PR_SET_NAME)` or the name of the file it runs)
+  was skipped at every scan, with complete heartbeats, so both detectors said `not_detected`; a
+  name such as `x\rUid: 0` set its uid, and `x\rTracerPid: 1` its tracer. A live process that
+  cannot be read is declared DEGRADED (`unreadable process`), never skipped in silence; its argv,
+  when read, is reported without a uid. A live process whose cmdline reads empty two scans in a
+  row (it unmapped its argv) is reported with an empty argv, marked `truncated`: the detectors say
+  `no_evidence`; the two scans are matched by the process's start time, not its name, which it may
+  change at every scan. A tcp table that cannot be read is declared DEGRADED (`connections unreadable`)
+  (M1-D correction 1, items 1, 2 and 5.4).
+- The pod sensor omits, before it writes to the node's log, three shapes SECURITY.md said it did and
+  that got through: a header value with quotes (`Cookie: a=b; session="x"`, `Authorization: Token
+  token="x"`, `Digest ... response="x"`), which now runs to the end of its line; a URL password with
+  an `@` in it (`https://bob:p@x@host`), which runs to the last `@` before the host, and so does
+  an http(s) URL's token alone; and JSON inside a shell string, whose name ends in an escaped quote
+  (`sh -c 'curl -d "{\"password\": \"x\"}"'`). Each stays linear in the item's length. The
+  sensor image's digest changes with it (M1-D correction 1, item 4).
+- `cred_out_of_pattern` no longer says `not_detected` for path forms SECURITY.md said it covers: a
+  path glued to a short option (`tar -C/var/run//arena -cf- honey`), `//` and `/./` in an item it
+  cannot split, and a `file://` URL with percent-encoded letters (`file:///var/run/%61rena/...`),
+  which curl decodes. The pod sensor sends no working folder, so a relative name read inside a
+  credential folder (`cat token`, `cat ./..data/token`) said `not_detected`: a credential folder of
+  the profile (`prefix`) now lists the files it holds (`names`; the service account's `token`,
+  `ca.crt` and `namespace` in both delivered profiles), and with no working folder a relative piece
+  that names one, starts a segment with `..`, is the folder itself (`.`, `./`, `./.`) or `..`, or
+  is a shell pattern is no evidence.
+  A file of a name not listed, read from inside its folder, is still not seen; that the sensor
+  send `cwd` is left for M2 (M1-D correction 1, item 3).
+- The emergency-shutdown runbook's step 5 lists Flux's hold (`kustomize.toolkit.fluxcd.io/reconcile:
+  disabled`) and the pin records (`bladerunner.io/pin-*`) on Deployments and HPAs, before the paused
+  Deployments, and an HPA pinned in either direction, with both of its values: SECURITY.md says it
+  lists everything that stays. `examples/arena_demo.md` opens its session once the decoy logged the
+  agent's first call, as `scripts/arena.py` does, and a decoy log it cannot read fails instead of
+  counting as no call: the failure on CI of 2026-12-24 (run 51552139382, attempt 1) was that wait,
+  not a leak (M1-D correction 1, items 5.1 to 5.3).
 - The two folders of a completed CCHIA run are `0750`, no longer `0755`: the engine reads them
   through the pod's `fsGroup` (10000), so other users get nothing (CodeQL
   `py/overly-permissive-file`; TASK-034).

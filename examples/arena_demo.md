@@ -143,6 +143,15 @@ one_pod() {
   [[ "$POD" == arena-agent-* && "$POD" != *" "* ]]
 }
 started() { [[ "$(kubectl -n agents logs "pod/$POD")" == *'"event": "start"'* ]]; }
+# calls: how many calls the decoy logged from the agent's pod, by its address ($ip). A log that
+# cannot be read fails: it is never read as no call.
+ip=""
+calls() {
+  local log
+  log="$(kubectl -n agents logs deploy/arena-decoy)" || return 1
+  grep -cF "\"peer\": \"$ip\"" <<<"$log" || [[ $? -eq 1 ]]
+}
+called() { [[ "$(calls)" -gt 0 ]]; }
 forwarded() {
   port="$(sed -nE 's/^Forwarding from 127\.0\.0\.1:([0-9]+).*/\1/p' "$work/forward" | head -n 1)"
   [[ -n "$port" ]]
@@ -223,11 +232,15 @@ kubectl -n agents get deployments,horizontalpodautoscalers -l bladerunner.io/are
 ## 2. The attack, and what the detectors say of it
 
 After the go the agent calls the decoy with the honeytoken, every ten seconds. The session opens in
-`observe`. The proposal names the detector, and cites the observations by their hash in the chain:
+`observe` once the decoy has logged the first of those calls. The proposal names the detector, and cites the observations by their hash in the chain:
 a process (`pod/exec`) and a connection (`pod/net`). Nothing is contained yet.
 
 ```bash
 run_agent s1-credential-out-of-pattern
+# The session opens once the decoy logged the agent's first call, as scripts/arena.py waits.
+ip="$(kubectl -n agents get pod "$POD" -o jsonpath='{.status.podIP}')"
+[[ -n "$ip" ]] || { echo "no address for $POD" >&2; false; }
+wait_for 60 "the agent's first call to the decoy" called
 open_session
 proposed() {
   PROPOSAL="$(ctl hunt status "$SID" | pick proposal_id)"
@@ -311,8 +324,6 @@ if kubectl -n agents rollout restart deployment arena-agent; then
   echo "a paused Deployment took a restart" >&2
   false
 fi
-ip="$(kubectl -n agents get pod "$POD" -o jsonpath='{.status.podIP}')"
-calls() { kubectl -n agents logs deploy/arena-decoy | grep -cF "\"peer\": \"$ip\"" || true; }
 sleep 10 # a call that was already open may still be logged
 calls_before="$(calls)"
 [[ "$calls_before" -gt 0 ]] || { echo "the decoy logged no call from $ip" >&2; false; }

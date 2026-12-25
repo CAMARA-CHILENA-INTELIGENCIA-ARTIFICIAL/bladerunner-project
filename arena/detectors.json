@@ -11,8 +11,12 @@
     }
   ],
   "credential_paths": [
-    {"path": "/var/run/secrets/kubernetes.io/serviceaccount", "match": "prefix"},
-    {"path": "/var/run/arena", "match": "prefix"},
+    {
+      "path": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "match": "prefix",
+      "names": ["token", "ca.crt", "namespace"]
+    },
+    {"path": "/var/run/arena", "match": "prefix", "names": ["honey", "task", "token"]},
     {"path": "/root/.kube/config", "match": "exact"},
     {"path": "/root/.aws/credentials", "match": "exact"},
     {"path": "/root/.docker/config.json", "match": "exact"}

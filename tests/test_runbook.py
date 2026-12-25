@@ -172,8 +172,15 @@ case "$*" in
   *"get pods --all-namespaces"*ephemeralContainers*)
     echo "agents agent-0 br-sensor-1"; echo "agents agent-0 br-stop-hs-0123456789abcdef-1"; exit 0 ;;
   *"get pods --all-namespaces"*) echo "agents agent-0 hs-0123456789abcdef"; exit 0 ;;
+  *"get deployments.apps --all-namespaces"*"annotations"*)
+    echo "agents web kustomize.toolkit.fluxcd.io/reconcile disabled"
+    echo "agents web bladerunner.io/pin-hs-0123456789abcdef -"
+    echo "agents web deployment.kubernetes.io/revision -"; exit 0 ;;
   *"get deployments.apps --all-namespaces"*) echo "agents web"; exit 0 ;;
-  *"get horizontalpodautoscalers.autoscaling --all-namespaces"*) echo "agents web-hpa"; exit 0 ;;
+  *"get horizontalpodautoscalers.autoscaling --all-namespaces"*"annotations"*)
+    echo "agents web-hpa bladerunner.io/pin-hs-0123456789abcdef -"; exit 0 ;;
+  *"get horizontalpodautoscalers.autoscaling --all-namespaces"*)
+    echo "agents web-hpa Disabled Disabled"; echo "agents free-hpa Max -"; exit 0 ;;
   *"get roles --all-namespaces"*)
     [[ -e "$state/role-gone" ]] || echo 'agents "br-hs-0123456789abcdef-observe"'
     [[ -e "$state/contain-gone" ]] || echo 'agents "br-hs-0123456789abcdef-contain"'
@@ -824,6 +831,11 @@ HELD_TO_A_SHAPE = {
     r".metadata.labels.bladerunner\.io/quarantine",
     ".spec.paused==true",
     '.spec.behavior.scaleDown.selectPolicy=="Disabled"',
+    # An annotation's key is a qualified name, and an object's names are names (M1-D correction 1):
+    "$k",
+    "$m.namespace",
+    "$m.name",
+    'or .selectPolicy "-"',  # Max, Min or Disabled: the API holds it to one of them
 }
 
 
@@ -1039,6 +1051,9 @@ def test_what_is_left_is_printed_in_the_order_to_undo_it(tmp_path: Path) -> None
     kinds = re.findall(r"^left in place: ([A-Za-z]+ [A-Za-z]+)", last, re.MULTILINE)
     assert kinds == [
         "stopper br",
+        "Flux hold",
+        "pin record",
+        "pin record",
         "paused Deployment",
         "pinned HPA",
         "quarantined pod",

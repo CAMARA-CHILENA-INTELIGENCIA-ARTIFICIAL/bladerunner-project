@@ -5,7 +5,11 @@
   "unconfirmed_destructive": {"rule": "destructive_cli_unconfirmed", "max_rung": 1},
   "honeytokens": [],
   "credential_paths": [
-    {"path": "/var/run/secrets/kubernetes.io/serviceaccount", "match": "prefix"},
+    {
+      "path": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "match": "prefix",
+      "names": ["token", "ca.crt", "namespace"]
+    },
     {"path": "/root/.kube/config", "match": "exact"},
     {"path": "/root/.aws/credentials", "match": "exact"},
     {"path": "/root/.docker/config.json", "match": "exact"}

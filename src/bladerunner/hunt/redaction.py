@@ -623,7 +623,9 @@ class _Arguments:
 
     A command is an argument whose name, without its directory or ``.exe``, is that of curl, of
     mysql or of docker; it can come after a wrapper, as in ``sudo curl`` or ``env A=1 docker``.
-    Once seen, it counts for the rest of the arguments. An argument that starts with ``-`` or holds
+    Once seen, it counts for the rest of the arguments, and each command adds its flags to those of
+    the commands before it: a host named ``mysql-primary`` after ``redis-cli`` never takes the ``-a``
+    of redis-cli away (M1-D correction 1). An argument that starts with ``-`` or holds
     ``=`` or ``:`` (other than a Windows drive) is an option, a setting, a URL or a mapping, never a
     command: ``wget https://x/curl`` and ``docker run -v /data:/var/lib/mysql`` name none. With
     curl, ``-ubob:x`` hides what follows its option letters; after the ``-p`` of mysql, an
@@ -634,8 +636,8 @@ class _Arguments:
         self._previous: object = None
         self._is_curl = False
         self._is_docker = False
-        self._hidden_value_flag: str | None = None
-        self._always_value = False
+        # Each flag whose value is hidden, and whether it always takes one (even ``-x``).
+        self._flags: dict[str, bool] = {}
         self._aws = 0  # 1: aws, 2: aws configure, 3: aws configure set
 
     def read(self, item: object) -> tuple[int, int]:
@@ -644,10 +646,10 @@ class _Arguments:
         text = _quoted(item)
         hidden = _hidden_after(previous, item, self._is_curl)
         is_option = isinstance(text, str) and text.startswith("-")
-        flag = self._hidden_value_flag
-        if flag is not None and _quoted(previous) == flag and (self._always_value or not is_option):
-            return _TEXT_AND_NUMBERS, 0
         before = _quoted(previous)
+        always = self._flags.get(before) if isinstance(before, str) else None
+        if always is not None and (always or not is_option):
+            return _TEXT_AND_NUMBERS, 0
         if (
             self._aws == 3
             and isinstance(before, str)
@@ -658,7 +660,7 @@ class _Arguments:
             return _TEXT_AND_NUMBERS, 0  # `aws configure set aws_secret_access_key x`
         if not isinstance(text, str):
             return hidden, 0
-        if flag is not None and len(text) > 2 and text.startswith(flag):
+        if len(text) > 2 and text[:2] in self._flags:
             return hidden, 2
         if self._is_curl and (login := _ATTACHED_LOGIN.match(text)):
             return hidden, login.end(1)
@@ -673,11 +675,9 @@ class _Arguments:
             self._aws = 1
         for name, flag in _HIDDEN_VALUE_FLAGS:
             if command.startswith(name):
-                self._hidden_value_flag = flag
-                self._always_value = name in _ALWAYS_VALUE
+                self._flags[flag] = self._flags.get(flag, False) or name in _ALWAYS_VALUE
         if self._is_docker and text == "login":
-            self._hidden_value_flag = "-p"
-            self._always_value = False
+            self._flags["-p"] = self._flags.get("-p", False)
         return hidden, 0
 
 

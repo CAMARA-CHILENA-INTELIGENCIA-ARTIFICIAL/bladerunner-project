@@ -667,8 +667,16 @@ def test_the_runbook_removes_contain_rights_and_lists_the_manual_revert(
             and "to undo" in line
             and f" {name} in {AGENTS}" in line
         }
-        order = ["paused Deployment", "pinned HPA", "quarantined pod", "isolation policy"]
-        assert list(undo) == order, last  # printed in the order to run them
+        pins = [
+            f"pin record bladerunner.io/pin-{session_id} on {kind}"
+            for kind in ("deployments.apps", "horizontalpodautoscalers.autoscaling")
+        ]
+        held = ["paused Deployment", "pinned HPA"]
+        # The pin records come before what they pinned (M1-D correction 1, item 5.1); each is
+        # undone once the value it records is restored, so after the Deployment and the HPA.
+        assert list(undo) == [*pins, *held, "quarantined pod", "isolation policy"], last
+        assert "Flux hold" not in last
+        order = [*held, *pins, "quarantined pod", "isolation policy"]
         # By hand, as "What stays in place" says: the agent wakes while its network is closed.
         plain = tmp_path / "plain"
         plain.mkdir()

@@ -168,7 +168,25 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["path", "match"],
-      "properties": {"path": {"$ref": "#/$defs/path"}, "match": {"enum": ["exact", "prefix"]}}
+      "properties": {
+        "path": {"$ref": "#/$defs/path"},
+        "match": {"enum": ["exact", "prefix"]},
+        "names": {
+          "description": "Only with prefix: the files the folder is known to hold. With no working folder of the process, a relative path naming one of them could be read inside it, and detector 1 says no evidence. The loader also refuses . and .. and a NUL.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "^[^/*?\\[\\]{}\\\\]+$"
+          }
+        }
+      },
+      "if": {"required": ["names"]},
+      "then": {"properties": {"match": {"const": "prefix"}}}
     },
     "endpoint": {
       "type": "object",
