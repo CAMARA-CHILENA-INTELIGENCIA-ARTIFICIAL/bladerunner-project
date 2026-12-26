@@ -832,6 +832,25 @@ def test_the_legacy_pod_name_is_cleared_by_any_later_attach(ev: Evidence) -> Non
     assert second.sensors_unavailable == ()
 
 
+def test_a_new_sensor_does_not_lift_the_sources_own_degraded(ev: Evidence) -> None:
+    """``pod`` in a DEGRADED is the source that went over its limits, not a sensor."""
+    sensor = "br-sensor-hs-0123456789abcdef"
+    _status(ev, "pod", "DEGRADED")
+    _status(ev, sensor, "DEGRADED", at=1)
+    _status(ev, f"{sensor}-1", "AVAILABLE", at=2)  # lifts what the earlier sensor said, only
+    ev.exec(at=3)
+    _status(ev, "pod", "AVAILABLE", at=4)  # no attach lifts it, whatever its name
+    ev.exec(at=5)
+    first, second, third = evidence_windows(ev.path, max_events=2)
+    assert first.sensors_degraded == (sensor, "pod")
+    assert second.sensors_degraded == (sensor, "pod")
+    assert third.sensors_degraded == ("pod",)
+    ev.exec(at=6)
+    ev.exec(at=7)
+    *_, last = evidence_windows(ev.path, max_events=2)
+    assert last.sensors_degraded == ("pod",)
+
+
 def test_degraded_is_listed_in_every_later_window_until_attached(ev: Evidence) -> None:
     _status(ev, "br-sensor-s", "DEGRADED")
     ev.exec(at=1)

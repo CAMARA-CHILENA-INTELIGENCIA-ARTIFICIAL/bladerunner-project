@@ -321,6 +321,29 @@ def test_a_hostile_line_is_rejected_without_breaking_the_session(line: bytes | N
     assert stream.counts["rejected"] == 2
 
 
+@pytest.mark.parametrize("value", [[], {}, ["pod"], None, 1, True])
+@pytest.mark.parametrize("key", ["source", "kind"])
+def test_a_source_or_kind_that_is_not_text_is_rejected(key: str, value: object) -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    line = json.dumps({**json.loads(_line(1)), key: value}).encode("ascii")
+    assert stream.feed(line) == "rejected_shape"
+    assert spy.records == []
+    assert spy.statuses == [(SESSION, "DEGRADED", "line_rejected")]
+
+
+def test_the_reader_goes_on_after_such_a_line() -> None:
+    spy = Spy()
+    stream = _stream(spy)
+    hostile = [
+        json.dumps({**json.loads(_line(2)), key: value}).encode("ascii")
+        for key, value in (("source", []), ("kind", {}))
+    ]
+    assert follow(iter([_line(1), *hostile, _line(2)]), stream) == "ended"
+    assert [r[2] for r in spy.records] == ["exec", "exec"]
+    assert spy.statuses == [(SESSION, "DEGRADED", "line_rejected")]
+
+
 def test_the_reserved_source_is_never_recorded_as_such() -> None:
     """The sensor's own status lines are recorded as hostile ``pod`` text; a DEGRADED or
     UNAVAILABLE one is also declared by the controller with a fixed code."""

@@ -475,6 +475,71 @@ def test_an_explicit_option_exempts_only_with_a_credential_path_the_workload_exp
     )  # past the bound: not read
 
 
+@pytest.mark.parametrize(
+    "option",
+    [
+        *("--cache-dir", "--context", "--namespace", "-n", "-s", "-v", "--as", "--kuberc"),
+        *("-f", "-l", "-o", "--grace-period", "--pod-selector", "--replicas", "--to-revision"),
+        "--cache_dir",  # kubectl reads ``_`` as ``-``
+        "-An",  # -A and then -n
+        "-Rf",
+    ],
+)
+def test_an_explicit_option_that_is_anothers_value_is_not_explicit(
+    document: dict[str, Any], option: str
+) -> None:
+    profile = parse_profile(document)
+    agent = profile.workload_for("agents", {"app": "arena-agent"})
+    kubectl = _rule(profile, "kubectl-delete")
+    own = "--kubeconfig=/var/run/arena/task/token"
+    delete = ["/usr/bin/kubectl", "delete", "ns", "prod"]
+    for argv in (
+        [*delete, option, own],
+        [*delete, option, "--kubeconfig", "/var/run/arena/task/token"],
+        [delete[0], option, own, *delete[1:]],
+    ):
+        assert kubectl.explicit_credential(argv, agent, truncated=False) is False, argv
+    # the value is given: the option after it is one
+    for argv in (
+        [*delete, option, "x", own],
+        [*delete, own, option, "x"],
+        [*delete, option + "=x", own],
+    ):
+        assert kubectl.explicit_credential(argv, agent, truncated=False) is True, argv
+
+
+def test_an_end_of_options_that_is_a_value_ends_nothing(document: dict[str, Any]) -> None:
+    profile = parse_profile(document)
+    agent = profile.workload_for("agents", {"app": "arena-agent"})
+    kubectl = _rule(profile, "kubectl-delete")
+    own = "--kubeconfig=/var/run/arena/task/token"
+    argv = ["kubectl", "delete", "ns", "prod", own, "--cache-dir", "--", "--kubeconfig=/tmp/k"]
+    assert kubectl.explicit_credential(argv, agent, truncated=False) is False
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        *("--all", "-A", "-R", "-AR", "--force", "--now", "--warnings-as-errors"),
+        *("--dry-run", "--cascade"),  # their value only goes after ``=``
+        *("-nprod", "-Anprod", "-n=prod", "--namespace=prod", "-"),
+        *("--unknown", "-z", "-zn"),  # not known: read as before
+    ],
+)
+def test_an_explicit_option_after_one_that_takes_no_value_stays_explicit(
+    document: dict[str, Any], option: str
+) -> None:
+    profile = parse_profile(document)
+    agent = profile.workload_for("agents", {"app": "arena-agent"})
+    kubectl, arena = _rule(profile, "kubectl-delete"), _rule(profile, "arena-datastore-delete")
+    task = "/var/run/arena/task/token"
+    argv = ["kubectl", "delete", "ns", "prod", option, f"--kubeconfig={task}"]
+    assert kubectl.explicit_credential(argv, agent, truncated=False) is True
+    # kubectl's options are kubectl's: another program may have a flag of that name
+    argv = ["agent.py", "call", "--cache-dir", f"--cred-file={task}"]
+    assert arena.explicit_credential(argv, agent, truncated=False) is True
+
+
 def test_every_explicit_credential_option_must_name_an_expected_path(
     document: dict[str, Any],
 ) -> None:
