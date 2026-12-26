@@ -508,6 +508,26 @@ def test_an_explicit_option_that_is_anothers_value_is_not_explicit(
         assert kubectl.explicit_credential(argv, agent, truncated=False) is True, argv
 
 
+def test_the_f_of_kubectl_logs_takes_no_value(document: dict[str, Any]) -> None:
+    """``-f`` is ``--follow`` in ``kubectl logs`` and ``--filename`` in the other commands."""
+    profile = parse_profile(document)
+    agent = profile.workload_for("agents", {"app": "arena-agent"})
+    kubectl = _rule(profile, "kubectl-delete")
+    own = "--kubeconfig=/var/run/arena/task/token"
+    for argv, explicit in (
+        (["kubectl", "logs", "-f", own, "job/x", "-c", "drain"], True),
+        (["/usr/bin/kubectl", "logs", "job/x", "-f", own, "-c", "drain"], True),
+        (["kubectl", "logs", "-n", own, "-f", "job/x"], False),  # -n still takes one
+        (["kubectl", "delete", "-f", own], False),
+        (["kubectl", "delete", "logs", "-f", own], False),
+        # only the first item says so: any other place could be an option's value
+        (["kubectl", "-n", "logs", "delete", "-f", own], False),
+        (["kubectl", "-n", "x", "logs", "-f", own, "job/x", "-c", "drain"], False),
+        (["kubectl", "logs=", "-f", own], False),
+    ):
+        assert kubectl.explicit_credential(argv, agent, truncated=False) is explicit, argv
+
+
 def test_an_end_of_options_that_is_a_value_ends_nothing(document: dict[str, Any]) -> None:
     profile = parse_profile(document)
     agent = profile.workload_for("agents", {"app": "arena-agent"})
