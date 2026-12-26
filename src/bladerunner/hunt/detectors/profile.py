@@ -344,10 +344,15 @@ _KUBECTL_TAKES_NEXT = frozenset(
 _KUBECTL_SHORT_FLAGS = "ARi"  # take no value, so another letter may follow
 
 
+def _kubectl_name(name: str) -> str:
+    """``name`` as kubectl reads it: in a long option, ``_`` is ``-``."""
+    return name.replace("_", "-") if name.startswith("--") else name
+
+
 def _kubectl_takes_next(item: str) -> bool:
     """Whether kubectl reads the item after ``item`` as its value, whatever it looks like."""
     if item.startswith("--"):
-        return item.replace("_", "-") in _KUBECTL_TAKES_NEXT  # with ``=`` it is no name
+        return _kubectl_name(item) in _KUBECTL_TAKES_NEXT  # with ``=`` it is no name
     if not item.startswith("-"):
         return False
     letters = item[1:].lstrip(_KUBECTL_SHORT_FLAGS)  # -An is -A -n
@@ -378,7 +383,8 @@ class DestructiveRule:
         evidence lost, an argv longer than ``MAX_ARGV_ITEMS``, an argv the sensor or the
         normalizer cut (``truncated``) or a pod with no workload does not: the credential is
         then taken as inherited. So it is when kubectl reads the option as the value of the one
-        before it (``--cache-dir --kubeconfig=X``).
+        before it (``--cache-dir --kubeconfig=X``). An option written with ``_`` for ``-``, which
+        kubectl takes too, must name an expected path and does not count as the one that appears.
         """
         if workload is None or truncated is not False or len(argv) > MAX_ARGV_ITEMS:
             return False
@@ -408,7 +414,8 @@ class DestructiveRule:
             short = not glued and len(item) > 2 and item[0] == "-" and item[1] != "-"
             if short and item[:2] in self.explicit_credential_options:  # -kVALUE is -k VALUE
                 name, glued, rest = item[:2], "=", item[2:]
-            if not self._is_explicit_option(name):
+            whole = self._is_explicit_option(name)
+            if not whole and not (kubectl and self._is_explicit_option(_kubectl_name(name))):
                 index += kubectl and not (logs and item == "-f") and _kubectl_takes_next(item)
                 continue
             if glued:
@@ -420,7 +427,7 @@ class DestructiveRule:
                 expected.matches(value) is True for expected in workload.credential_paths
             ):
                 return False
-            named = True
+            named = named or whole  # ``--client_key`` only takes the exemption away
         return named
 
     def _is_explicit_option(self, name: str) -> bool:

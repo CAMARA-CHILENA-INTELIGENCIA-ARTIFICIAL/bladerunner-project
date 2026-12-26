@@ -744,6 +744,10 @@ Versioning: [Semantic Versioning](https://semver.org/).
   `no_evidence`. The options that take a value are kubectl's own, short ones included; after one that
   is not known the verdict is still `no_evidence`. The `-f` of `kubectl logs` takes none: it is
   `--follow` when `logs` is the first word after `kubectl`, and `--filename` anywhere else.
+- A credential option of `kubectl` written with `_` is read as with `-` by detector 2 (TASK-026), as
+  kubectl does: beside an expected `--kubeconfig`, `--client_key=X` with the service account's token
+  gave `no_evidence` where `--client-key=X` gives `detected`. Written so, the option can only take
+  away the exemption of an explicit credential, never give it.
 - A new sensor no longer lifts the `pod` of `sensors_degraded` in the evidence windows (TASK-023): it is
   the source that went over its limits, said once per session, and the windows after the next sensor
   read as whole. Old evidence where a sensor was called `pod` stays degraded to its end.
