@@ -42,7 +42,7 @@ from bladerunner.k8s.session_rbac import binding_name
 from bladerunner.policy.models import Rung
 from tests.integration.cluster import AGENTS, CLUSTER, SYSTEM, Cluster, agent_pod, tool
 from tests.integration.conftest import Pods
-from tests.integration.contain import present, remove_session
+from tests.integration.contain import between_runs, present, remove_session, until
 from tests.integration.test_ephemeral_kind import (
     SIGKILL,
     _abort,
@@ -309,31 +309,47 @@ def test_a_group_61000_that_only_the_image_gives_is_refused(
 def test_who_runs_is_known_or_refused_between_two_runs_of_a_container(
     cluster: Cluster, pods: Pods
 ) -> None:
-    """In ``CrashLoopBackOff`` the kubelet says nothing of who will run, or what ran. With nothing
-    the hunt is refused; with what ran it is who the spec fixes, and the hunt opens."""
+    """In its back-off the kubelet says nothing of who will run, or what ran. With nothing the hunt
+    is refused; with what ran it is who the spec fixes, and the hunt opens. All of it in one
+    back-off, the one after the third restart: 40 s at least, and seen from its start."""
     name = f"it-k3-{secrets.token_hex(3)}"
     pod = agent_pod(name, cluster.image())
     pod["spec"]["containers"][0]["command"] = ["python", "-c", "raise SystemExit(1)"]
     made = cluster.create(pod)
     assert made.returncode == 0, made.stderr
+    status: dict[str, Any] = {}
+
+    def read() -> dict[str, Any]:
+        (found,) = pods.get(name)["status"].get("containerStatuses") or [{}]
+        return dict(found)
+
+    def backing_off() -> bool:
+        nonlocal status
+        status = read()
+        return between_runs(status) and status["restartCount"] >= 3
+
+    def same_back_off() -> None:
+        now = read()
+        assert between_runs(now) and now["restartCount"] == status["restartCount"], (status, now)
+
     try:
-
-        def backing_off() -> bool:
-            (status,) = pods.get(name)["status"].get("containerStatuses") or [{}]
-            reason = status.get("state", {}).get("waiting", {}).get("reason")
-            return bool(reason == "CrashLoopBackOff")
-
-        _until(backing_off, 120, "the container to back off")
-        (status,) = pods.get(name)["status"]["containerStatuses"]
-        print("user in CrashLoopBackOff:", status.get("user"))  # K3: what this kubelet reports
+        until(backing_off, 120, "the container to back off", lambda: status)
+        began = time.monotonic()
+        print("user between two runs:", status.get("user"))  # K3: what this kubelet reports
         if "user" not in status:
             assert "refused: target_identity_unknown" in _refused(cluster, name)
+            same_back_off()
             assert "ephemeralContainers" not in pods.get(name)["spec"]
             return
         linux = status["user"]["linux"]
         assert (linux["uid"], linux["gid"]) == (10010, 10010)
         assert 61000 not in linux.get("supplementalGroups", [])
-        _abort(cluster, _start(cluster, name))
+        session_id = _start(cluster, name)
+        try:
+            print(f"hunt opened {time.monotonic() - began:.1f} s into the back-off")
+            same_back_off()
+        finally:
+            _abort(cluster, session_id)
     finally:
         pods.delete(name)
 
