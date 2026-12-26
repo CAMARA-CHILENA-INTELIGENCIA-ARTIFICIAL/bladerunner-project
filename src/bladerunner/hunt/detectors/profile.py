@@ -395,6 +395,7 @@ class DestructiveRule:
     ) -> bool:
         """``explicit_credential`` in one reading; ``kubectl`` skips the values of its options."""
         named = False
+        logs = len(items) > 1 and items[1] == "logs"  # its -f is --follow and takes no value
         index = 0
         while index < len(items):
             item = items[index]
@@ -408,7 +409,7 @@ class DestructiveRule:
             if short and item[:2] in self.explicit_credential_options:  # -kVALUE is -k VALUE
                 name, glued, rest = item[:2], "=", item[2:]
             if not self._is_explicit_option(name):
-                index += kubectl and _kubectl_takes_next(item)
+                index += kubectl and not (logs and item == "-f") and _kubectl_takes_next(item)
                 continue
             if glued:
                 value: str | None = rest

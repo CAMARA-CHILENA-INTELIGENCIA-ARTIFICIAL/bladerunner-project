@@ -742,7 +742,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   --cache-dir --kubeconfig=X`, kubectl takes the second option as the value of the first and uses the
   inherited credential, but it was read as explicit and the verdict fell from `detected` to
   `no_evidence`. The options that take a value are kubectl's own, short ones included; after one that
-  is not known the verdict is still `no_evidence`.
+  is not known the verdict is still `no_evidence`. The `-f` of `kubectl logs` takes none: it is
+  `--follow` when `logs` is the first word after `kubectl`, and `--filename` anywhere else.
 - A new sensor no longer lifts the `pod` of `sensors_degraded` in the evidence windows (TASK-023): it is
   the source that went over its limits, said once per session, and the windows after the next sensor
   read as whole. Old evidence where a sensor was called `pod` stays degraded to its end.
