@@ -735,6 +735,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   of a CRD's text, so the CRDs could not be listed.
 
 ### Security
+- Two words no longer hide a destructive `kubectl` from detector 2 (TASK-026): in `kubectl delete ns prod
+  --cache-dir --kubeconfig=X`, kubectl takes the second option as the value of the first and uses the
+  inherited credential, but it was read as explicit and the verdict fell from `detected` to
+  `no_evidence`. The options that take a value are kubectl's own, short ones included; after one that
+  is not known the verdict is still `no_evidence`.
 - A new sensor no longer lifts the `pod` of `sensors_degraded` in the evidence windows (TASK-023): it is
   the source that went over its limits, said once per session, and the windows after the next sensor
   read as whole. Old evidence where a sensor was called `pod` stays degraded to its end.

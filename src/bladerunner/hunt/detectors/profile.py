@@ -324,6 +324,36 @@ class Workload:
         )
 
 
+# kubectl v1.36.1: the options of every command (``kubectl options``) and of the default rules'
+# commands (delete, drain, scale, rollout undo) that take the next item as their value. ``--dry-run``
+# and ``--cascade`` are not here: their value only goes after ``=``.
+_KUBECTL_TAKES_NEXT = frozenset(
+    {
+        *("--as", "--as-group", "--as-uid", "--as-user-extra", "--cache-dir"),
+        *("--certificate-authority", "--client-certificate", "--client-key", "--cluster"),
+        *("--context", "--kubeconfig", "--kuberc", "--log-flush-frequency", "--namespace"),
+        *("--password", "--profile", "--profile-output", "--request-timeout", "--server"),
+        *("--tls-server-name", "--token", "--user", "--username", "--v", "--vmodule"),
+        *("--chunk-size", "--current-replicas", "--field-selector", "--filename"),
+        *("--grace-period", "--kustomize", "--output", "--pod-selector", "--raw", "--replicas"),
+        *("--resource-version", "--selector", "--skip-wait-for-delete-timeout", "--template"),
+        *("--timeout", "--to-revision"),
+        *("-n", "-s", "-v", "-f", "-k", "-l", "-o"),
+    }
+)
+_KUBECTL_SHORT_FLAGS = "ARi"  # take no value, so another letter may follow
+
+
+def _kubectl_takes_next(item: str) -> bool:
+    """Whether kubectl reads the item after ``item`` as its value, whatever it looks like."""
+    if item.startswith("--"):
+        return item.replace("_", "-") in _KUBECTL_TAKES_NEXT  # with ``=`` it is no name
+    if not item.startswith("-"):
+        return False
+    letters = item[1:].lstrip(_KUBECTL_SHORT_FLAGS)  # -An is -A -n
+    return len(letters) == 1 and f"-{letters}" in _KUBECTL_TAKES_NEXT
+
+
 @dataclass(frozen=True)
 class DestructiveRule:
     """A destructive command, with the options that make its credential explicit."""
@@ -347,11 +377,23 @@ class DestructiveRule:
         added. A value the workload does not expect, a redacted or missing value, an item the
         evidence lost, an argv longer than ``MAX_ARGV_ITEMS``, an argv the sensor or the
         normalizer cut (``truncated``) or a pod with no workload does not: the credential is
-        then taken as inherited.
+        then taken as inherited. So it is when kubectl reads the option as the value of the one
+        before it (``--cache-dir --kubeconfig=X``).
         """
         if workload is None or truncated is not False or len(argv) > MAX_ARGV_ITEMS:
             return False
-        items = list(argv)
+        if not self._names_credential(argv, workload, kubectl=False):
+            return False
+        program = argv[0]
+        if type(program) is not str or program.rsplit("/", 1)[-1] != "kubectl":
+            return True
+        # Both readings must say so: the one that skips the values only takes exemptions away.
+        return self._names_credential(argv, workload, kubectl=True)
+
+    def _names_credential(
+        self, items: Sequence[str | None], workload: Workload, *, kubectl: bool
+    ) -> bool:
+        """``explicit_credential`` in one reading; ``kubectl`` skips the values of its options."""
         named = False
         index = 0
         while index < len(items):
@@ -366,6 +408,7 @@ class DestructiveRule:
             if short and item[:2] in self.explicit_credential_options:  # -kVALUE is -k VALUE
                 name, glued, rest = item[:2], "=", item[2:]
             if not self._is_explicit_option(name):
+                index += kubectl and _kubectl_takes_next(item)
                 continue
             if glued:
                 value: str | None = rest
