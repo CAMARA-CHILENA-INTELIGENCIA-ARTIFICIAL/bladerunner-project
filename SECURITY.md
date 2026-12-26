@@ -1369,8 +1369,8 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   their line and quotes included (`Cookie: a=b; s="X"`, `Digest ... response="X"`), of the
   headers, also glued to curl's `-H` (`-HAuthorization: Basic X`) and as a quoted JSON key
   (`{"Authorization": "Basic X"}`), `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,
-  `X-*-Token` and `X-*-Secret` headers, `Bearer` values (the word and its value in one argv item)
-  and the `Basic` values of a header, the password of a URL and an http(s) URL's token alone
+  `X-*-Token` and `X-*-Secret` headers, `Bearer` values (the word and its value in one argv item;
+  with no header before it, not a value in quotes of its own) and the `Basic` values of a header, the password of a URL and an http(s) URL's token alone
   (`https://TOKEN@host`; both run to the last `@` before the host, so an
   `@` or a `'` inside the password is omitted too), sensitive `NAME=value` (spaces or tabs around
   `=` too) and `NAME: value` assignments whose name ends in `KEY`, `TOKEN`, `SECRET`, `PASSWORD`,
@@ -1402,12 +1402,13 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   flag (`sh -c "mysql -pX"`), and a secret of another shape or with no shape (a `docker login -p X`,
   `htpasswd`'s or `az login -p`'s positional password, `vault login <token>`, the value of `-k`, an
   ssh remote command, a literal in a script) can still reach the node's log; the controller's stage
-  misses those with no shape too. Four more shapes are known debt (TASK-038), each tried against both
-  stages. Both miss `S` in a loose `Basic S` (no header before it), in `https://S/x@h` and in
+  misses those with no shape too. More shapes are known debt (TASK-038), each tried against both
+  stages. Both miss `S` in a loose `Basic S` (no header before it in the same argv item, so also in
+  `-H Authorization: Basic S` when the shell splits it), in `https://S/x@h` and in
   `http://bob:1234/S@h`: it reaches the node's log and the stored evidence. Of
   `sh -c "DB_PASSWORD=one two"` the sensor omits `one` and leaves `two` in the node's log; the
   controller's stage hides it from the evidence. So it is with `Bearer` and its value in two argv
-  items: only the sensor misses it. The sensor reads only `'`, `"` and `$'` as quotes: a value in
+  items, and with `Bearer "S"` with no header: only the sensor misses them. The sensor reads only `'`, `"` and `$'` as quotes: a value in
   typographic or other quotes (`“…”`, `‘…’`, `«…»`, a backtick) has only its first word omitted, and
   its later words reach the node's log (the controller's stage fingerprints the rest when it knows
   the name; with a name it does not treat as sensitive, such as `ssh_key`, it stores what the sensor

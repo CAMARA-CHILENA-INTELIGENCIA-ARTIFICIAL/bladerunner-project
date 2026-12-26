@@ -201,7 +201,8 @@ measurement and what it does not cover.
 The sensor's log stays on the node: the kubelet keeps each container's log, `br-sensor-*`
 included, for the pod's life. The sensor omits, before it writes: the values of the
 `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,
-`X-*-Token` and `X-*-Secret` headers, `Bearer` values and the `Basic` values of a header, the
+`X-*-Token` and `X-*-Secret` headers, `Bearer` values (in one argv item, and not
+in quotes of their own unless a header precedes them) and the `Basic` values of a header, the
 password of a URL and an http(s) URL's token alone (`https://TOKEN@host`), sensitive
 `NAME=value` and `NAME: value` assignments, quoted or not, whose name ends in `KEY`, `TOKEN`,
 `SECRET`, `PASSWORD`, `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too), the well-known token
@@ -215,7 +216,8 @@ in the command line, behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and wit
 `aws`'s subcommand. The
 controller redacts these shapes again, and more, but a secret of another shape can still be
 written to the node's log (`SECURITY.md` lists the known ones).
-**Exclude `br-sensor-*` containers from log shippers** (Fluent Bit, Vector, Promtail, a cloud agent): the evidence is the session's record, not the node's logs. A signed extension only moves the deadline
+**Exclude `br-sensor-*` containers from log shippers** (Fluent Bit, Vector, Promtail, a cloud
+agent): the evidence is the session's record, not the node's logs. A signed extension only moves the deadline
 the sensor is read to: the next sensor, `br-sensor-<session>-<n>`, is attached when the current
 one terminates (its fixed lifetime ends, or it is killed) while the session is still live, if
 the session was extended and fewer than 4 sensors followed, named

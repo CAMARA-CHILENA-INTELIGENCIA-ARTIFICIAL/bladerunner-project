@@ -383,12 +383,13 @@ Known debt, accepted and declared.
 - **Effort:** M
 - **Depends on:** TASK-014, TASK-023
 - **Description:** the pod sensor omits secrets before it writes, because its log stays on the node.
-  Four shapes are left out as known debt, each hard to tell from ordinary text: a loose `Basic S` with
-  no header; `https://S/x@h`, which reads as a path with an `@`; `http://bob:1234/S@h`, which reads as
+  Some shapes are left out as known debt, most of them hard to tell from ordinary text: a loose
+  `Basic S` with no header in the same argv item; `https://S/x@h`, which reads as a path with an `@`; `http://bob:1234/S@h`, which reads as
   `host:port/path@`; and the rest of `sh -c "DB_PASSWORD=one two"`, which the sensor leaves in the
-  node's log and the controller omits from the evidence. It does not block the end of M2.
+  node's log and the controller omits from the evidence, as it does with `Bearer` and its value in two
+  argv items and with `Bearer "S"` with no header. It does not block the end of M2.
 - **Acceptance criteria:**
-  - [ ] Each of the four shapes is omitted by the sensor and by the controller, or `SECURITY.md`
+  - [ ] Each of these shapes is omitted by the sensor and by the controller, or `SECURITY.md`
         says that it is not and why.
   - [ ] Ordinary text that looks like them (`host:port/path@x`, a path with an `@`, the word "Basic")
         is kept, with a test for each.
