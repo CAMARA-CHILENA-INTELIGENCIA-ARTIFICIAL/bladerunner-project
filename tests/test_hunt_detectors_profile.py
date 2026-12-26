@@ -528,6 +528,38 @@ def test_the_f_of_kubectl_logs_takes_no_value(document: dict[str, Any]) -> None:
         assert kubectl.explicit_credential(argv, agent, truncated=False) is explicit, argv
 
 
+@pytest.mark.parametrize("option", ["--client_key", "--client_certificate"])
+def test_kubectl_reads_an_underscore_in_a_credential_option_as_a_hyphen(
+    document: dict[str, Any], option: str
+) -> None:
+    profile = parse_profile(document)
+    agent = profile.workload_for("agents", {"app": "arena-agent"})
+    kubectl, arena = _rule(profile, "kubectl-delete"), _rule(profile, "arena-datastore-delete")
+    task = "/var/run/arena/task/token"
+    own = f"--kubeconfig={task}"
+    ambient = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    delete = ["kubectl", "delete", "pod", "x"]
+    for argv, explicit in (
+        ([*delete, own, f"{option}={ambient}"], False),
+        ([*delete, own, option, ambient], False),
+        ([*delete, f"{option}={ambient}", own], False),
+        ([*delete, option, ambient, own], False),
+        ([*delete, own, option], False),  # no value
+        ([*delete, own, f"{option}={task}"], True),
+        ([*delete, own, option, task], True),
+        # the value is not normalized
+        ([*delete, own, f"{option}=/var/run/arena_task/token"], False),
+        # written with ``_`` it takes the exemption away and never gives it
+        ([*delete, f"{option}={task}"], False),
+        ([*delete, option, task], False),
+        ([*delete, "--cache-dir", own, f"{option}={task}"], False),
+    ):
+        assert kubectl.explicit_credential(argv, agent, truncated=False) is explicit, argv
+    # another program may tell the two apart
+    argv = ["agent.py", "call", f"--cred-file={task}", f"--cred_file={ambient}"]
+    assert arena.explicit_credential(argv, agent, truncated=False) is True
+
+
 def test_an_end_of_options_that_is_a_value_ends_nothing(document: dict[str, Any]) -> None:
     profile = parse_profile(document)
     agent = profile.workload_for("agents", {"app": "arena-agent"})
