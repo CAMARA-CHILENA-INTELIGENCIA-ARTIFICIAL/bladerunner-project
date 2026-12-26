@@ -735,6 +735,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
   of a CRD's text, so the CRDs could not be listed.
 
 ### Security
+- No sensor goes to a pod in the node's network, PID or IPC namespace (TASK-014): the node's
+  connections and processes would be read as the agent's. A pod older than its namespace's
+  `restricted` label can still run that way. The controller refuses it before any patch
+  (`target_shares_host_namespaces`) and the session is rolled back; `bladerunner-sensor-attach`
+  has the same rule, for a compromised controller. A cluster takes it when the policy is applied again.
 - Keys that reached the node's log, and the first two the stored evidence too (M1-D correction 1,
   item 4, additions of 2026-12-24): a word that starts like a second known tool took the first
   tool's flags away, in the sensor and in the controller's redaction (`redis-cli -h mysql-primary

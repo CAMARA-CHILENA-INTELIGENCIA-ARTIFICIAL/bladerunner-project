@@ -165,7 +165,9 @@ group 61000, declared or reported by the kubelet in `user.linux`), `target_ident
 container's `user.linux` is not reported, the pod has yet to run or a container is between two
 runs: start the hunt again once every container runs), `sensor_left_attached` (the same, another
 image or the sensor's identity, found once the sensor was attached: it stays in the pod;
-`docs/operators.md`), `target_uid_unsafe` (the namespace does not enforce restricted, or an identity
+`docs/operators.md`), `target_shares_host_namespaces` (the pod has `hostNetwork`, `hostPID` or
+`hostIPC`: the sensor would read the node's connections and processes as the agent's; such a pod
+cannot be hunted), `target_uid_unsafe` (the namespace does not enforce restricted, or an identity
 is undeclared, root, privileged or capable, or a non-sensor ephemeral container's is, or
 `supplementalGroups` or `fsGroup` hold 61000), `sensor_running`, `sensor_waiting` or
 `sensor_starting` (an earlier sensor of the pod has not terminated, in that state: a closed
