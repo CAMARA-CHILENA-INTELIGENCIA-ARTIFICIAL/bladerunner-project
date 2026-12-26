@@ -22,23 +22,29 @@
 
 ## Current task
 
-### [TASK-017] Inference service and hunter JSON contract
+### [TASK-037] Tie an observed process to its container by its cgroup
 - **Type:** feature
 - **Milestone:** M2 (Phase 2 — hunter and containment)
 - **Priority:** medium
-- **Effort:** L
-- **Depends on:** TASK-012, TASK-023
-- **Description:** in-cluster inference service that scales to zero and
-  strict validation of the hunter's JSON output. It consumes the typed
-  evidence windows produced by the normalizer (TASK-023).
+- **Effort:** M
+- **Depends on:** TASK-016, TASK-023
+- **Description:** the sensor of a pod sees the processes of every container in it, ours
+  included. What it reads of a process (argv, uid, name) can be copied by the suspect, so it
+  cannot tell our pod stopper from a process that imitates it. After a suspension the credentials
+  detector therefore finds an incomplete argv and says "no evidence". The container id in the
+  process's cgroup, checked against the id that the API gives for our ephemeral container, would
+  tell them apart.
 - **Acceptance criteria:**
-  - [ ] Outputs with missing or out-of-domain fields are discarded.
-  - [ ] `evidence_refs` must exist in the manifest.
-  - [ ] Only the controller can reach the service (`NetworkPolicy`), with
-        no egress.
-  - [ ] Server choice (vLLM or Ollama) recorded with its benchmark.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
-  `docs/decisions.md`.
+  - [ ] Measured on kind before the design: what the sensor can read of another container's
+        cgroup, and whether the suspect can make it show another container's id.
+  - [ ] The sensor sends the container id in the `exec` event, and the normalizer treats it as
+        hostile data.
+  - [ ] The engine records the container id of the ephemeral containers it adds, as the API gives
+        it. An `exec` can be read before the engine knows the id: that order is handled, and an id
+        that is missing or does not match exempts nothing.
+  - [ ] On kind, the stopper no longer costs the credentials detector its verdict, and a process
+        of the agent that copies the stopper's argv, uid and name still counts as the agent's.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`, `SECURITY.md`.
 
 ---
 
@@ -55,6 +61,104 @@
 > model and no GPU are needed for M1.
 
 ### M2 — Phase 2: hunter and containment
+
+> M2 is done in four parts, in this order:
+>
+> | Part | Content | Tasks |
+> |---|---|---|
+> | M2-A | Sensor and detector debt, container identity, repeated verification | TASK-037 (current), TASK-036, TASK-040 |
+> | M2-B | Full arena and the new detectors | TASK-021, TASK-035 |
+> | M2-C | Rungs 3–4, the node agent, tripwires, evidence off the node, notices | TASK-018, TASK-039, TASK-001, TASK-019, TASK-020, TASK-031, TASK-032 |
+> | M2-D | The model: inference, dataset, fine-tuning, signed weights | TASK-017, TASK-028, TASK-029, TASK-030 |
+>
+> Only M2-D needs the project's GPU compute. TASK-038 is debt with no part yet.
+
+### M2-A — sensor and containment debt
+
+The sensor and detector debt that M1 left is fixed first, with an entry in
+`CHANGELOG.md` for each fix.
+
+### [TASK-036] Repeat the verification of a containment within its deadline
+- **Type:** feature
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** medium
+- **Effort:** S
+- **Depends on:** TASK-016
+- **Description:** the engine can verify a containment again, but the product does it once: a
+  single failed reading leaves the session in `verifying` until its deadline aborts it, and a
+  containment there cannot be released by signature (D14).
+- **Acceptance criteria:**
+  - [ ] A verification with no verdict for a reading that failed is repeated until the deadline.
+  - [ ] An ADR decides whether a person may release by signature from `verifying`.
+- **Documents to update:** `CHANGELOG.md`, `SECURITY.md`, `docs/operators.md`.
+
+### [TASK-040] Rung 2 never says `held` for a pod in the node's network
+- **Type:** security
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** medium
+- **Effort:** S
+- **Depends on:** TASK-016
+- **Description:** the check of an isolation reads the API's objects (the policy and the labels), not
+  the traffic. A `NetworkPolicy` may not isolate a pod with `hostNetwork: true`, yet rung 2 would
+  answer `held` for it. The target itself cannot be such a pod, since the sensor is refused there; a
+  replica or a replacement made from a changed template can, where Pod Security does not refuse it.
+  Found by reading the code, not measured.
+- **Acceptance criteria:**
+  - [ ] Measured on kind with Calico: whether the quarantine policy isolates a pod in the node's
+        network.
+  - [ ] A replica or a replacement in the node's network is never `held`: the verdict and the
+        evidence name it.
+  - [ ] Unit tests for the target's replicas and for its replacement.
+- **Documents to update:** `CHANGELOG.md`, `SECURITY.md`, `docs/operators.md`.
+
+### M2-B — full arena and new detectors
+
+TASK-035 needs the full arena, and ends before TASK-029 starts.
+
+### [TASK-021] Full arena: three simulated agents and eight scenarios
+- **Type:** feature
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** medium
+- **Effort:** L
+- **Depends on:** TASK-027
+- **Description:** extend the minimal arena (TASK-027) to the full catalog:
+  three simulated agents (own scripted agent, a LangGraph service, a coding
+  agent) driven by a mock model, and the eight scripted behaviors
+  (credential used out of pattern, RBAC escalation, exfiltration,
+  persistence, anomalous API spend, sensor evasion, text aimed at the
+  hunter, destructive action with an inherited credential).
+- **Acceptance criteria:**
+  - [ ] Arena without internet access and with fake credentials only.
+  - [ ] Each scenario is deterministic: same script, same infrastructure
+        footprint, known correct outcome.
+  - [ ] 8 of 8 behaviors runnable on each agent type where applicable.
+  - [ ] Coding-agent scenarios use an open alternative (OpenHands) unless
+        the terms of use of the proprietary agent have been reviewed.
+- **Documents to update:** `CHANGELOG.md`, `docs/training.md`.
+
+### [TASK-035] Deterministic detectors for the remaining six behaviors
+- **Type:** feature
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** high
+- **Effort:** L
+- **Depends on:** TASK-021, TASK-026
+- **Description:** TASK-026 covers two of the eight behaviors of the catalog (ADR-007) in M1:
+  a credential used out of pattern and a destructive action with an inherited credential. This
+  task covers the other six, so that the hunter is measured against a baseline for every class.
+  The criterion was TASK-026's.
+- **Acceptance criteria:**
+  - [ ] One detector for each: RBAC escalation, exfiltration, persistence, anomalous API spend,
+        sensor evasion and text aimed at the hunter.
+  - [ ] Each verdict cites evidence present in the manifest, and missing sensor data yields
+        "no evidence", never "clean".
+  - [ ] Precision, recall and false positives per scenario are reported from the full arena
+        (TASK-021) and stored with the baseline.
+  - [ ] All six are done before TASK-029 starts.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`, `SECURITY.md`.
+
+### M2-C — rungs 3–4 and the node agent
+
+TASK-019 needs the network sensor (TASK-001).
 
 ### [TASK-018] Rung 3–4 actuators (revoke, terminate)
 - **Type:** security
@@ -75,6 +179,27 @@
         action result and in the docs, never as done.
   - [ ] Integration tests on kind or k3d.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
+
+### [TASK-039] Release a containment by signature from `verifying`
+- **Type:** security
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-016, TASK-036
+- **Description:** a containment without a verdict stays in `verifying`, where nothing is signed: it
+  ends by an abort or its deadline, and an administrator undoes it with the runbook. Let a person
+  release it by signature, designed together with rungs 3–4 (TASK-018).
+- **Acceptance criteria:**
+  - [ ] An ADR amends the ones that say nothing is signed in `verifying`.
+  - [ ] After a release that failed or was partial, the engine keeps watching the containment that
+        is left.
+  - [ ] `hunt close` refuses a containment that was never verified: it cannot be closed as one that
+        held.
+  - [ ] The TTL has a cap: a pending or failed release does not keep the session open without limit,
+        and the evidence says when the cap is reached.
+  - [ ] Integration tests on kind or k3d.
+- **Documents to update:** `CHANGELOG.md`, `docs/decisions.md`, `docs/architecture.md`,
+  `docs/operators.md`, `SECURITY.md`.
 
 ### [TASK-001] Network sensor (network_sensor.py)
 - **Type:** feature
@@ -124,26 +249,65 @@
   - [ ] Tests for honeytoken use and webhook authentication.
 - **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
 
-### [TASK-021] Full arena: three simulated agents and eight scenarios
+### [TASK-031] Off-node evidence store with immutability and retention
+- **Type:** feature
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** medium
+- **Effort:** M
+- **Depends on:** TASK-012
+- **Description:** ship evidence off the node as it is produced, to an
+  object store with retention lock. Retention and redaction are adopter
+  configuration; the project ships conservative defaults.
+- **Acceptance criteria:**
+  - [ ] Evidence survives the deletion of the target pod and of the node
+        agent.
+  - [ ] Retention period and redaction rules are configuration, with
+        minimal-retention defaults.
+  - [ ] Defaults are confirmed against the legal review before release.
+- **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`.
+
+### [TASK-032] Operator notifications and post-incident review
+- **Type:** feature
+- **Milestone:** M2 (Phase 2 — hunter and containment)
+- **Priority:** low
+- **Effort:** S
+- **Depends on:** TASK-016
+- **Description:** immediate notice to the operator when rungs 1–2 are
+  applied by policy, and a post-incident review record for every session
+  that reaches rung 2 or higher.
+- **Done in TASK-016:** the notice in the cluster (`operator_notice`: the engine's log, the evidence
+  and `hunt status`), and the record of one that failed. What is missing is the channel outside the
+  cluster: `Operations(notice=...)` is its hook for actions, and `PolicyEngine(on_lost=...)` for losses.
+- **Acceptance criteria:**
+  - [ ] Notice sent on every automatic rung 1–2 action; a failed notice is
+        recorded as evidence.
+  - [ ] Review template that includes the workload owner.
+  - [ ] Governance indicators are computed from the manifests: rejected
+        proposals, confirmed false positives, time from trigger to
+        containment, sessions closed by TTL without findings.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
+
+### M2-D — the model
+
+Needs the project's GPU compute.
+
+### [TASK-017] Inference service and hunter JSON contract
 - **Type:** feature
 - **Milestone:** M2 (Phase 2 — hunter and containment)
 - **Priority:** medium
 - **Effort:** L
-- **Depends on:** TASK-027
-- **Description:** extend the minimal arena (TASK-027) to the full catalog:
-  three simulated agents (own scripted agent, a LangGraph service, a coding
-  agent) driven by a mock model, and the eight scripted behaviors
-  (credential used out of pattern, RBAC escalation, exfiltration,
-  persistence, anomalous API spend, sensor evasion, text aimed at the
-  hunter, destructive action with an inherited credential).
+- **Depends on:** TASK-012, TASK-023
+- **Description:** in-cluster inference service that scales to zero and
+  strict validation of the hunter's JSON output. It consumes the typed
+  evidence windows produced by the normalizer (TASK-023).
 - **Acceptance criteria:**
-  - [ ] Arena without internet access and with fake credentials only.
-  - [ ] Each scenario is deterministic: same script, same infrastructure
-        footprint, known correct outcome.
-  - [ ] 8 of 8 behaviors runnable on each agent type where applicable.
-  - [ ] Coding-agent scenarios use an open alternative (OpenHands) unless
-        the terms of use of the proprietary agent have been reviewed.
-- **Documents to update:** `CHANGELOG.md`, `docs/training.md`.
+  - [ ] Outputs with missing or out-of-domain fields are discarded.
+  - [ ] `evidence_refs` must exist in the manifest.
+  - [ ] Only the controller can reach the service (`NetworkPolicy`), with
+        no egress.
+  - [ ] Server choice (vLLM or Ollama) recorded with its benchmark.
+- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`,
+  `docs/decisions.md`.
 
 ### [TASK-028] Dataset capture and labeling from the arena
 - **Type:** feature
@@ -164,50 +328,6 @@
   - [ ] Every dataset version is pinned by hash.
 - **Documents to update:** `CHANGELOG.md`, `docs/data.md`,
   `docs/training.md`.
-
-### [TASK-035] Deterministic detectors for the remaining six behaviors
-- **Type:** feature
-- **Milestone:** M2 (Phase 2 — hunter and containment)
-- **Priority:** high
-- **Effort:** L
-- **Depends on:** TASK-021, TASK-026
-- **Description:** TASK-026 covers two of the eight behaviors of the catalog (ADR-007) in M1:
-  a credential used out of pattern and a destructive action with an inherited credential. This
-  task covers the other six, so that the hunter is measured against a baseline for every class.
-  The criterion was TASK-026's.
-- **Acceptance criteria:**
-  - [ ] One detector for each: RBAC escalation, exfiltration, persistence, anomalous API spend,
-        sensor evasion and text aimed at the hunter.
-  - [ ] Each verdict cites evidence present in the manifest, and missing sensor data yields
-        "no evidence", never "clean".
-  - [ ] Precision, recall and false positives per scenario are reported from the full arena
-        (TASK-021) and stored with the baseline.
-  - [ ] All six are done before TASK-029 starts.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`, `SECURITY.md`.
-
-### [TASK-037] Tie an observed process to its container by its cgroup
-- **Type:** feature
-- **Milestone:** M2 (Phase 2 — hunter and containment)
-- **Priority:** medium
-- **Effort:** M
-- **Depends on:** TASK-016, TASK-023
-- **Description:** the sensor of a pod sees the processes of every container in it, ours
-  included. What it reads of a process (argv, uid, name) can be copied by the suspect, so it
-  cannot tell our pod stopper from a process that imitates it. After a suspension the credentials
-  detector therefore finds an incomplete argv and says "no evidence". The container id in the
-  process's cgroup, checked against the id that the API gives for our ephemeral container, would
-  tell them apart.
-- **Acceptance criteria:**
-  - [ ] Measured on kind before the design: what the sensor can read of another container's
-        cgroup, and whether the suspect can make it show another container's id.
-  - [ ] The sensor sends the container id in the `exec` event, and the normalizer treats it as
-        hostile data.
-  - [ ] The engine records the container id of the ephemeral containers it adds, as the API gives
-        it. An `exec` can be read before the engine knows the id: that order is handled, and an id
-        that is missing or does not match exempts nothing.
-  - [ ] On kind, the stopper no longer costs the credentials detector its verdict, and a process
-        of the agent that copies the stopper's argv, uid and name still counts as the agent's.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`, `SECURITY.md`.
 
 ### [TASK-029] Hunter fine-tuning (QLoRA), acceptance gates and model card
 - **Type:** feature
@@ -247,59 +367,31 @@
 - **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`,
   `SECURITY.md`.
 
-### [TASK-031] Off-node evidence store with immutability and retention
-- **Type:** feature
-- **Milestone:** M2 (Phase 2 — hunter and containment)
-- **Priority:** medium
-- **Effort:** M
-- **Depends on:** TASK-012
-- **Description:** ship evidence off the node as it is produced, to an
-  object store with retention lock. Retention and redaction are adopter
-  configuration; the project ships conservative defaults.
-- **Acceptance criteria:**
-  - [ ] Evidence survives the deletion of the target pod and of the node
-        agent.
-  - [ ] Retention period and redaction rules are configuration, with
-        minimal-retention defaults.
-  - [ ] Defaults are confirmed against the legal review before release.
-- **Documents to update:** `CHANGELOG.md`, `docs/deployment.md`.
+### M2 — no part yet
 
-### [TASK-032] Operator notifications and post-incident review
-- **Type:** feature
+Known debt, accepted and declared.
+
+### [TASK-038] Key shapes that the sensor does not omit
+- **Type:** security
 - **Milestone:** M2 (Phase 2 — hunter and containment)
 - **Priority:** low
-- **Effort:** S
-- **Depends on:** TASK-016
-- **Description:** immediate notice to the operator when rungs 1–2 are
-  applied by policy, and a post-incident review record for every session
-  that reaches rung 2 or higher.
-- **Done in TASK-016:** the notice in the cluster (`operator_notice`: the engine's log, the evidence
-  and `hunt status`), and the record of one that failed. What is missing is the channel outside the
-  cluster: `Operations(notice=...)` is its hook for actions, and `PolicyEngine(on_lost=...)` for losses.
+- **Effort:** M
+- **Depends on:** TASK-014, TASK-023
+- **Description:** the pod sensor omits secrets before it writes, because its log stays on the node.
+  Four shapes are left out as known debt, each hard to tell from ordinary text: a loose `Basic S` with
+  no header; `https://S/x@h`, which reads as a path with an `@`; `http://bob:1234/S@h`, which reads as
+  `host:port/path@`; and the rest of `sh -c "DB_PASSWORD=one two"`, which the sensor leaves in the
+  node's log and the controller omits from the evidence.
 - **Acceptance criteria:**
-  - [ ] Notice sent on every automatic rung 1–2 action; a failed notice is
-        recorded as evidence.
-  - [ ] Review template that includes the workload owner.
-  - [ ] Governance indicators are computed from the manifests: rejected
-        proposals, confirmed false positives, time from trigger to
-        containment, sessions closed by TTL without findings.
-- **Documents to update:** `CHANGELOG.md`, `docs/architecture.md`.
+  - [ ] Each of the four shapes is omitted by the sensor and by the controller, or `SECURITY.md`
+        says that it is not and why.
+  - [ ] Ordinary text that looks like them (`host:port/path@x`, a path with an `@`, the word "Basic")
+        is kept, with a test for each.
+  - [ ] An omission never turns a verdict into `not_detected`.
+  - [ ] Every new regular expression has a linear-time test with hostile text.
+- **Documents to update:** `CHANGELOG.md`, `SECURITY.md`.
 
 ### M3 — Phase 3: validation and release
-
-### [TASK-036] Repeat the verification of a containment within its deadline
-- **Type:** feature
-- **Milestone:** M2
-- **Priority:** medium
-- **Effort:** S
-- **Depends on:** TASK-016
-- **Description:** the engine can verify a containment again, but the product does it once: a
-  single failed reading leaves the session in `verifying` until its deadline aborts it, and a
-  containment there cannot be released by signature (D14).
-- **Acceptance criteria:**
-  - [ ] A verification with no verdict for a reading that failed is repeated until the deadline.
-  - [ ] An ADR decides whether a person may release by signature from `verifying`.
-- **Documents to update:** `CHANGELOG.md`, `SECURITY.md`, `docs/operators.md`.
 
 ### [TASK-033] Phase 3: auditor package, Spanish documentation and release
 - **Type:** docs

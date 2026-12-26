@@ -8,6 +8,10 @@ first what makes the tool safe and only then what makes it powerful.
 Each phase ends with progress documentation delivered to the Security and
 Governance commission, which validates the move to the next one.
 
+> **M1 to M2:** the project's direction authorized the start of M2 on 2026-12-25. The audit by the
+> Security and Governance commission is still pending, and must happen before the tool is used or a
+> final version is released.
+
 ## v0.1 — host-level MVP (done, legacy)
 
 - [x] ProcessSensor, RuleBasedDetector, AnomalyDetector
@@ -42,18 +46,40 @@ without a valid signature.
 
 ## M2 — Phase 2: hunter and containment
 
-Needs the project's compute (cluster and a 24 GB GPU).
+Done in four parts, in order. Only M2-D needs the project's compute (cluster
+and a 24 GB GPU); the others run on kind or k3d.
 
-- [ ] Inference service and hunter JSON contract (TASK-017)
+### M2-A — sensor and containment debt
+
+- [ ] Sensor and detector debt left by M1
+- [ ] Container identity of an observed process (TASK-037)
+- [ ] Repeated verification of a containment (TASK-036)
+- [ ] Rung 2 never `held` for a pod in the node's network (TASK-040)
+
+### M2-B — full arena and new detectors
+
+- [ ] Full arena: three agents, eight scenarios (TASK-021)
+- [ ] Deterministic detectors for the other six behaviors (TASK-035)
+
+### M2-C — rungs 3–4 and the node agent
+
 - [ ] Rungs 3–4: revoke, terminate (TASK-018)
+- [ ] Release by signature from `verifying` (TASK-039)
 - [ ] Network sensor (TASK-001) and per-session node agent (TASK-019)
 - [ ] Tripwires: honeytokens and trigger webhook (TASK-020)
-- [ ] Full arena: three agents, eight scenarios (TASK-021)
+- [ ] Off-node evidence store (TASK-031)
+- [ ] Operator notifications and post-incident review (TASK-032)
+
+### M2-D — the model
+
+- [ ] Inference service and hunter JSON contract (TASK-017)
 - [ ] Dataset capture and labeling (TASK-028)
 - [ ] Hunter fine-tuning, acceptance gates, model card (TASK-029)
 - [ ] Signed images and weights (TASK-030)
-- [ ] Off-node evidence store (TASK-031)
-- [ ] Operator notifications and post-incident review (TASK-032)
+
+### M2 — no part yet
+
+- [ ] Key shapes that the sensor does not omit (TASK-038)
 
 **Exit criteria:** 8 of 8 scenarios covered; 100% of hunter outputs valid
 against the contract; hunter metrics reported against the deterministic

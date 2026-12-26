@@ -1020,7 +1020,9 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   an effective `runAsUser` and `runAsGroup` that are set and not 61000 (the uid not 0),
   `runAsNonRoot: true`, is not privileged and adds no capability; anything else is refused with
   `target_uid_unsafe`, and the admission policy refuses a sensor in a namespace that does not
-  enforce restricted. The residual: a
+  enforce restricted. The controller (`target_shares_host_namespaces`) and the admission policy also
+  refuse a pod in the node's network, PID or IPC namespace; where Pod Security enforces `restricted`,
+  it already refuses the sensor there. The residual: a
   process that switches to uid 61000 after start needs `setuid`, which restricted forbids
   (`allowPrivilegeEscalation: false`, every capability dropped), so it is not expected, but the
   controller does not prove it. A supplementary group is not visible in the pod spec:
