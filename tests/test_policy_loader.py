@@ -8,6 +8,7 @@ import base64
 import dataclasses
 import inspect
 import json
+import logging
 import math
 import re
 import shutil
@@ -1023,3 +1024,34 @@ def test_suspend_and_isolate_network_keep_their_rungs(
     rules already there keep it so (a rung is never empty, an action never moves down)."""
     edit(policy_dir, "policy.json", lambda d: d["rung_actions"].update(rungs))
     refused(policy_dir, "policy.json")
+
+
+# ---- a credential prefix with no names --------------------------------------------------------
+
+
+def test_a_credential_prefix_with_no_names_is_warned_about(
+    policy_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    bare = [{"path": path, "match": "prefix"} for path in ("/var/run/arena/honey", "/srv/keys")]
+    edit(policy_dir, "detectors.json", lambda d: d["credential_paths"].extend(bare))
+    with caplog.at_level(logging.WARNING, logger=loader_module.__name__):
+        policy = load_policy(policy_dir)
+    assert policy.detectors.unnamed_prefixes == ("/var/run/arena/honey", "/srv/keys")
+    (record,) = caplog.records
+    assert record.levelno == logging.WARNING
+    said = record.getMessage()
+    assert "'/var/run/arena/honey', '/srv/keys'" in said
+    assert "not_detected" in said
+    assert "serviceaccount" not in said  # it has names; an exact path needs none
+
+
+def test_the_delivered_profiles_give_no_warning(
+    policy_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    arena = REPO_POLICIES.parent / "arena" / "detectors.json"
+    with caplog.at_level(logging.WARNING, logger=loader_module.__name__):
+        product = load_policy(policy_dir)
+        shutil.copy(arena, policy_dir / "detectors.json")
+        in_arena = load_policy(policy_dir)
+    assert product.detectors.unnamed_prefixes == in_arena.detectors.unnamed_prefixes == ()
+    assert not caplog.records

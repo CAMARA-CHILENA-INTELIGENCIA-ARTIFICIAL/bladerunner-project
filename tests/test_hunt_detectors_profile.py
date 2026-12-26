@@ -605,3 +605,9 @@ def test_every_explicit_credential_option_must_name_an_expected_path(
         )
         is True
     )
+
+
+def test_a_workloads_prefix_needs_no_names(document: dict[str, Any]) -> None:
+    (own,) = document["workloads"][0]["credential_paths"]
+    assert own["match"] == "prefix" and "names" not in own
+    assert parse_profile(document).unnamed_prefixes == ()
