@@ -6,6 +6,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- A warning when the detector profile declares a `prefix` credential path with no `names`: the engine
+  and the controller name those paths in their log as they load the policy. With no working folder, a
+  bare file name under such a path can be `not_detected`. No verdict changes.
 - Two test Deployments for rungs 1 and 2 (`deploy/k8s/test-agent/workloads`, TASK-016), outside what
   `up.sh` deploys: one that can be suspended, with an HPA, and one that cannot, because it has probes.
 - The emergency-shutdown runbook reads what the contain Roles name before each pass that deletes them,

@@ -482,6 +482,12 @@ class DetectorProfile:
         path, the links beside it would say the same token unseen."""
         return any(k.match == "prefix" and k.covers(SERVICE_ACCOUNT) for k in self.credential_paths)
 
+    @property
+    def unnamed_prefixes(self) -> tuple[str, ...]:
+        """The ``prefix`` credential paths with no ``names``: with no working folder, detector 1
+        does not know a bare file name of theirs. A workload's own paths need none."""
+        return tuple(k.path for k in self.credential_paths if k.match == "prefix" and not k.names)
+
     def in_cluster(self, env: Mapping[str, str]) -> DetectorProfile:
         """This profile in the cluster whose ``kubernetes`` Service ``env`` names, as the kubelet
         gives it to every container. An address or port that cannot be read is not a declared one;

@@ -279,6 +279,11 @@ again when the control plane changes. An address left out is `no_evidence` if it
 and not the Service's, and `not_detected` if not. `deploy/kind/up.sh` does all this for the kind
 cluster each time it runs, with every address of the node where the API server answers.
 `credential_paths` must keep `/var/run/secrets/kubernetes.io/serviceaccount` as a `prefix`.
+Give each `prefix` its `names`, the files the folder holds. When the process has no working folder in
+the evidence, detector 1 reads a relative path that names one of them as `no_evidence`; without
+`names`, a bare file name under that prefix (`cat ca.crt`) can be `not_detected`. The engine and the
+controller warn in their log when they load such a path. A workload's own `credential_paths` need no
+`names`.
 
 The file comes without honeytokens or workloads: declare yours there too. A pod that matches no
 workload has `no_evidence` for the rules that need its expected behavior. Those of the arena are in
