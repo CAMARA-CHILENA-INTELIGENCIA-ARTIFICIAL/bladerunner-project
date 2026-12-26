@@ -42,8 +42,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   containment stays through its reconciliations, and in the control, without the annotation, Flux
   undoes the HPA's pin where Git declares `behavior`.
 - The arena's demo (`examples/arena_demo.md`, TASK-027), judged by its sealed evidence, and
-  `scripts/verify.py --arena-only`. The integration tests' row
-  has up to 120 min, and the `integration` CI job 240 min.
+  `scripts/verify.py --arena-only`. The integration tests' row has up to 120 min, and the
+  `integration` CI job 240 min.
 - Flux does not undo a containment (TASK-016, ADR-016 item 8). On a Deployment or an HPA with both
   labels of a Flux Kustomization, the patch that pins it also sets
   `kustomize.toolkit.fluxcd.io/reconcile: disabled`; the grant declares it before any action
@@ -742,8 +742,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   --cache-dir --kubeconfig=X`, kubectl takes the second option as the value of the first and uses the
   inherited credential, but it was read as explicit and the verdict fell from `detected` to
   `no_evidence`. The options that take a value are kubectl's own, short ones included; after one that
-  is not known the verdict is still `no_evidence`. The `-f` of `kubectl logs` takes none: it is
-  `--follow` when `logs` is the first word after `kubectl`, and `--filename` anywhere else.
+  is not known the verdict is still `no_evidence`. The `-f` of `kubectl logs` takes none,
+  but the detector knows it only when `logs` is the first word after `kubectl`. Everywhere else,
+  `kubectl -n x logs -f` included, it still reads `-f` as an option that takes a value.
 - A credential option of `kubectl` written with `_` is read as with `-` by detector 2 (TASK-026), as
   kubectl does: beside an expected `--kubeconfig`, `--client_key=X` with the service account's token
   gave `no_evidence` where `--client-key=X` gives `detected`. Written so, the option can only take

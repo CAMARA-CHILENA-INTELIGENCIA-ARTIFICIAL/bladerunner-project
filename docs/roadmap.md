@@ -8,9 +8,9 @@ first what makes the tool safe and only then what makes it powerful.
 Each phase ends with progress documentation delivered to the Security and
 Governance commission, which validates the move to the next one.
 
-> **M1 to M2:** the project's direction authorized the start of M2 on 2026-12-25. The audit by the
-> Security and Governance commission is still pending, and must happen before the tool is used or a
-> final version is released.
+> **Exception to the rule above:** the project's direction authorized the start of M2 on 2026-12-25.
+> The audit by the Security and Governance commission is still pending, and must happen before the
+> tool is used or a final version is released.
 
 ## v0.1 — host-level MVP (done, legacy)
 

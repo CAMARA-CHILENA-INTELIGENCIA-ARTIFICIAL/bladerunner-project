@@ -22,6 +22,8 @@
 
 ## Current task
 
+> The sensor and detector debt that M1 left goes before the task named here (see M2-A below).
+
 ### [TASK-037] Tie an observed process to its container by its cgroup
 - **Type:** feature
 - **Milestone:** M2 (Phase 2 — hunter and containment)
@@ -75,7 +77,7 @@
 
 ### M2-A — sensor and containment debt
 
-The sensor and detector debt that M1 left is fixed first, with an entry in
+The sensor and detector debt that M1 left is fixed first, before TASK-037, with an entry in
 `CHANGELOG.md` for each fix.
 
 ### [TASK-036] Repeat the verification of a containment within its deadline
@@ -188,7 +190,8 @@ TASK-019 needs the network sensor (TASK-001).
 - **Depends on:** TASK-016, TASK-036
 - **Description:** a containment without a verdict stays in `verifying`, where nothing is signed: it
   ends by an abort or its deadline, and an administrator undoes it with the runbook. Let a person
-  release it by signature, designed together with rungs 3–4 (TASK-018).
+  release it by signature, designed together with rungs 3–4 (TASK-018). Conditional on what the ADR
+  of TASK-036 decides: if a person may not release from `verifying`, this task is not done.
 - **Acceptance criteria:**
   - [ ] An ADR amends the ones that say nothing is signed in `verifying`.
   - [ ] After a release that failed or was partial, the engine keeps watching the containment that
@@ -228,7 +231,9 @@ TASK-019 needs the network sensor (TASK-001).
 - **Effort:** M
 - **Depends on:** TASK-001, TASK-014
 - **Description:** privileged pod pinned to the target's node, created when
-  the session opens and removed when it closes, feeding the network sensor.
+  the session opens and removed when it closes, feeding the network sensor. Its signed image needs
+  the image half of TASK-030 (images built in CI, signed and referenced by digest), which can be
+  done earlier; TASK-030 stays in M2-D.
 - **Acceptance criteria:**
   - [ ] Not a permanent DaemonSet; exists only during the session.
   - [ ] Minimal signed image, no shell, no egress.
@@ -381,7 +386,7 @@ Known debt, accepted and declared.
   Four shapes are left out as known debt, each hard to tell from ordinary text: a loose `Basic S` with
   no header; `https://S/x@h`, which reads as a path with an `@`; `http://bob:1234/S@h`, which reads as
   `host:port/path@`; and the rest of `sh -c "DB_PASSWORD=one two"`, which the sensor leaves in the
-  node's log and the controller omits from the evidence.
+  node's log and the controller omits from the evidence. It does not block the end of M2.
 - **Acceptance criteria:**
   - [ ] Each of the four shapes is omitted by the sensor and by the controller, or `SECURITY.md`
         says that it is not and why.
