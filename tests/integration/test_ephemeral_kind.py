@@ -936,7 +936,9 @@ def test_a_host_network_pod_made_before_the_label_is_refused_by_the_policy(
         for name in fields:
             said = refusal(name)
             assert "bladerunner-sensor-attach" in said and rule in said, (name, said)
-        assert rule not in refusal("own")  # refused for its namespace, which has no label yet
+        own = refusal("own")  # refused for its namespace, which has no label yet
+        assert "a sensor goes to a namespace that enforces the restricted Pod Security" in own, own
+        assert rule not in own, own
 
         cluster.kubectl(
             "label", "namespace", namespace, "pod-security.kubernetes.io/enforce=restricted"
