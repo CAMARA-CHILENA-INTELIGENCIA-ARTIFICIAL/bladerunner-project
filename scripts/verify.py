@@ -1491,12 +1491,13 @@ def judge_integration(proc: Proc, junit_xml: str, name: str = "integration") -> 
     return replace(judge_pytest(proc, junit_xml), name=name)
 
 
-# The kind tests' row: 1712 s measured with 145 tests, before the release's, and the arena's module
-# (two contained attacks and a benign run, about a quarter of an hour by its waits; not measured).
+# The kind tests' row, measured on a workstation: 215 of its 240 tests took the whole 4800 s it
+# had then, and the other 25 took 672 s. The limit leaves room for the suite to grow.
 # The CI job's limit (.github/workflows/ci.yml) adds this, the engine's deaths and both demos:
-# 4800 + 2400 + 1800 + 2100 = 11100 s, and 900 s for the cluster and the tools: 200 minutes.
-INTEGRATION_TIMEOUT_S = 4800
+# 7200 + 2400 + 1800 + 2100 = 13500 s, and 900 s for the cluster and the tools: 240 minutes.
+INTEGRATION_TIMEOUT_S = 7200
 # Eight deaths of the engine, each with a longer back-off of the kubelet (up to 5 minutes).
+# The four tests took 935 s on a workstation.
 ENGINE_DEATH_TIMEOUT_S = 2400
 
 

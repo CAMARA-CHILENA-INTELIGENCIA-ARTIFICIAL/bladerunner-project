@@ -57,8 +57,8 @@ tests against `kind-bladerunner`, judged as the gate judges them, then those tha
 an `engine death` row of their own (`tests/integration/test_engine_death_kind.py`: one after the
 other, up to 40 minutes, since the kubelet waits longer after each death), and then the cluster demo
 (`scripts/cluster_demo.py --require-cluster`) and the arena's (`examples/arena_demo.md`, judged by
-its sealed evidence; alone with `--arena-only`) in the `demo` row. The integration row has up to 80
-minutes, and the CI job 200. The demo runs last, in the whole gate with `--require-integration` too,
+its sealed evidence; alone with `--arena-only`) in the `demo` row. The integration row has up to 120
+minutes, and the CI job 240. The demo runs last, in the whole gate with `--require-integration` too,
 because its emergency-shutdown runbook scales the control plane to 0 and back, and the arena's demo
 takes the arena down. The detectors' tests mount the arena themselves (`deploy/kind/arena.sh up`,
 and down when their module ends): `test_arena_kind.py` runs before them and takes it down. A `NOT RUN` row in either

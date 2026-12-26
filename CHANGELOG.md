@@ -39,7 +39,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   containment stays through its reconciliations, and in the control, without the annotation, Flux
   undoes the HPA's pin where Git declares `behavior`.
 - The arena's demo (`examples/arena_demo.md`, TASK-027), judged by its sealed evidence, and
-  `scripts/verify.py --arena-only`. The `integration` CI job has 200 min.
+  `scripts/verify.py --arena-only`. The integration tests' row
+  has up to 120 min, and the `integration` CI job 240 min.
 - Flux does not undo a containment (TASK-016, ADR-016 item 8). On a Deployment or an HPA with both
   labels of a Flux Kustomization, the patch that pins it also sets
   `kustomize.toolkit.fluxcd.io/reconcile: disabled`; the grant declares it before any action
