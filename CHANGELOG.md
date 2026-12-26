@@ -735,6 +735,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   of a CRD's text, so the CRDs could not be listed.
 
 ### Security
+- A line of the sensor's log whose `source` or `kind` is a list or an object is rejected like any other
+  that is not the sensor's (TASK-014). It ended the thread that reads the log: the session was blind
+  from there, declared only by `heartbeat_missing` 90 s later.
 - No sensor goes to a pod in the node's network, PID or IPC namespace (TASK-014): the node's
   connections and processes would be read as the agent's. A pod older than its namespace's
   `restricted` label can still run that way. The controller refuses it before any patch
