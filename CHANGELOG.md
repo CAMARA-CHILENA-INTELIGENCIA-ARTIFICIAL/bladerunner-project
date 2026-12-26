@@ -735,6 +735,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   of a CRD's text, so the CRDs could not be listed.
 
 ### Security
+- A new sensor no longer lifts the `pod` of `sensors_degraded` in the evidence windows (TASK-023): it is
+  the source that went over its limits, said once per session, and the windows after the next sensor
+  read as whole. Old evidence where a sensor was called `pod` stays degraded to its end.
 - A line of the sensor's log whose `source` or `kind` is a list or an object is rejected like any other
   that is not the sensor's (TASK-014). It ended the thread that reads the log: the session was blind
   from there, declared only by `heartbeat_missing` 90 s later.
