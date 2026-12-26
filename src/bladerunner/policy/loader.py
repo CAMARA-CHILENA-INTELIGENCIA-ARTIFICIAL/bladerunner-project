@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 import stat
@@ -59,6 +60,8 @@ from bladerunner.policy.remote import (
     CONNECT_TIMEOUT_S,
     SUSPEND_WAIT_S,
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_REPORTED_ERRORS = 3
@@ -398,7 +401,7 @@ def load_policy(directory: Path) -> Policy:
         detectors = parse_profile(detectors_json)
     except ProfileError as error:
         raise PolicyError(f"detectors.json: {error}") from None
-    return Policy(
+    policy = Policy(
         version=version,
         sha256=_digest(files),
         rung_actions=MappingProxyType(_rung_actions(policy_json, name)),
@@ -425,3 +428,10 @@ def load_policy(directory: Path) -> Policy:
         signers_path=directory / SIGNERS_FILE,
         detectors=detectors,
     )
+    if detectors.unnamed_prefixes:
+        logger.warning(
+            "detectors.json: credential_paths with prefix and no names: %s; with no working folder,"
+            " a bare file name of theirs can be not_detected (docs/deployment.md)",
+            ", ".join(map(ascii, detectors.unnamed_prefixes)),
+        )
+    return policy

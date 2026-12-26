@@ -165,7 +165,9 @@ group 61000, declared or reported by the kubelet in `user.linux`), `target_ident
 container's `user.linux` is not reported, the pod has yet to run or a container is between two
 runs: start the hunt again once every container runs), `sensor_left_attached` (the same, another
 image or the sensor's identity, found once the sensor was attached: it stays in the pod;
-`docs/operators.md`), `target_uid_unsafe` (the namespace does not enforce restricted, or an identity
+`docs/operators.md`), `target_shares_host_namespaces` (the pod has `hostNetwork`, `hostPID` or
+`hostIPC`: the sensor would read the node's connections and processes as the agent's; such a pod
+cannot be hunted), `target_uid_unsafe` (the namespace does not enforce restricted, or an identity
 is undeclared, root, privileged or capable, or a non-sensor ephemeral container's is, or
 `supplementalGroups` or `fsGroup` hold 61000), `sensor_running`, `sensor_waiting` or
 `sensor_starting` (an earlier sensor of the pod has not terminated, in that state: a closed
@@ -199,7 +201,8 @@ measurement and what it does not cover.
 The sensor's log stays on the node: the kubelet keeps each container's log, `br-sensor-*`
 included, for the pod's life. The sensor omits, before it writes: the values of the
 `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,
-`X-*-Token` and `X-*-Secret` headers, `Bearer` and `Basic` values, the
+`X-*-Token` and `X-*-Secret` headers, `Bearer` values (in one argv item, and not
+in quotes of their own unless a header precedes them) and the `Basic` values of a header, the
 password of a URL and an http(s) URL's token alone (`https://TOKEN@host`), sensitive
 `NAME=value` and `NAME: value` assignments, quoted or not, whose name ends in `KEY`, `TOKEN`,
 `SECRET`, `PASSWORD`, `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too), the well-known token
@@ -212,8 +215,9 @@ looks sensitive, and `aws configure set <sensitive name> <v>`; each tool is reco
 in the command line, behind `sudo`, `env`, `timeout`, `nice` or `nohup`, and with options before
 `aws`'s subcommand. The
 controller redacts these shapes again, and more, but a secret of another shape can still be
-written to the node's log. **Exclude `br-sensor-*` containers from log shippers** (Fluent Bit,
-Vector, Promtail, a cloud agent): the evidence is the session's record, not the node's logs. A signed extension only moves the deadline
+written to the node's log (`SECURITY.md` lists the known ones).
+**Exclude `br-sensor-*` containers from log shippers** (Fluent Bit, Vector, Promtail, a cloud
+agent): the evidence is the session's record, not the node's logs. A signed extension only moves the deadline
 the sensor is read to: the next sensor, `br-sensor-<session>-<n>`, is attached when the current
 one terminates (its fixed lifetime ends, or it is killed) while the session is still live, if
 the session was extended and fewer than 4 sensors followed, named
@@ -277,6 +281,11 @@ again when the control plane changes. An address left out is `no_evidence` if it
 and not the Service's, and `not_detected` if not. `deploy/kind/up.sh` does all this for the kind
 cluster each time it runs, with every address of the node where the API server answers.
 `credential_paths` must keep `/var/run/secrets/kubernetes.io/serviceaccount` as a `prefix`.
+Give each `prefix` its `names`, the files the folder holds. When the process has no working folder in
+the evidence, detector 1 reads a relative path that names one of them as `no_evidence`; without
+`names`, a bare file name under that prefix (`cat ca.crt`) can be `not_detected`. The engine and the
+controller warn in their log when they load such a path. A workload's own `credential_paths` need no
+`names`.
 
 The file comes without honeytokens or workloads: declare yours there too. A pod that matches no
 workload has `no_evidence` for the rules that need its expected behavior. Those of the arena are in

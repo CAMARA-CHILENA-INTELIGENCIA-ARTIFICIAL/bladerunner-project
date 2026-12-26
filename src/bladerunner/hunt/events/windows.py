@@ -474,8 +474,8 @@ def _later(attached: str, name: str) -> bool:
 
 def _track(down: set[str], weak: set[str], entry: _Entry) -> bool:
     """Carry what a status says to the windows that follow: a sensor stays down or degraded
-    until a later sensor is attached; the absence of data is never "covered". True when a name did
-    not fit the carry."""
+    until a later sensor is attached, and a source over its limits stays degraded to the end; the
+    absence of data is never "covered". True when a name did not fit the carry."""
     lost = False
     if entry.sensor is not None:
         lost = entry.sensor not in down and len(down) >= MAX_SENSORS
@@ -488,8 +488,9 @@ def _track(down: set[str], weak: set[str], entry: _Entry) -> bool:
     elif entry.degraded is not None and entry.degraded not in weak and len(weak) < MAX_SENSORS:
         weak.add(entry.degraded)
     if entry.attached is not None:
-        for names in (down, weak):
-            names.difference_update({n for n in names if _later(entry.attached, n)})
+        down.difference_update({n for n in down if _later(entry.attached, n)})
+        # In a DEGRADED, ``pod`` is the source that went over its limits: no sensor ends that.
+        weak.difference_update({n for n in weak - {_LEGACY_SENSOR} if _later(entry.attached, n)})
     return lost
 
 

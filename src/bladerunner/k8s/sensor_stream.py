@@ -483,6 +483,8 @@ class SensorStream:
         if type(value) is not dict or set(value) != _KEYS:
             raise _Rejected("shape")
         seq, stamp, source, kind, data = (value[k] for k in ("seq", "ts", "source", "kind", "data"))
+        if type(source) is not str or type(kind) is not str:
+            raise _Rejected("shape")  # a list or an object cannot be looked up below
         if type(seq) is not int or not 0 < seq <= _SEQ_MAX:
             raise _Rejected("seq")
         if self._last_seq is not None and seq <= self._last_seq:
@@ -505,7 +507,7 @@ class SensorStream:
                 raise _Rejected("heartbeat")
         elif (source, kind) not in _RECORDED:
             raise _Rejected("source")
-        return seq, str(source), str(kind), data, repr(stamp)
+        return seq, source, kind, data, repr(stamp)
 
     def _send(self, source: str, kind: str, payload: Mapping[str, object], stamp: str) -> str:
         if self._quota_spent:

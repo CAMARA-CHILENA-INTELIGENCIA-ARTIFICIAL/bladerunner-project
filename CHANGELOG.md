@@ -6,6 +6,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- A warning when the detector profile declares a `prefix` credential path with no `names`: the engine
+  and the controller name those paths in their log as they load the policy. With no working folder, a
+  bare file name under such a path can be `not_detected`. No verdict changes.
 - Two test Deployments for rungs 1 and 2 (`deploy/k8s/test-agent/workloads`, TASK-016), outside what
   `up.sh` deploys: one that can be suspended, with an HPA, and one that cannot, because it has probes.
 - The emergency-shutdown runbook reads what the contain Roles name before each pass that deletes them,
@@ -39,7 +42,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
   containment stays through its reconciliations, and in the control, without the annotation, Flux
   undoes the HPA's pin where Git declares `behavior`.
 - The arena's demo (`examples/arena_demo.md`, TASK-027), judged by its sealed evidence, and
-  `scripts/verify.py --arena-only`. The `integration` CI job has 200 min.
+  `scripts/verify.py --arena-only`. The integration tests' row has up to 120 min, and the
+  `integration` CI job 240 min.
 - Flux does not undo a containment (TASK-016, ADR-016 item 8). On a Deployment or an HPA with both
   labels of a Flux Kustomization, the patch that pins it also sets
   `kustomize.toolkit.fluxcd.io/reconcile: disabled`; the grant declares it before any action
@@ -734,6 +738,28 @@ Versioning: [Semantic Versioning](https://semver.org/).
   of a CRD's text, so the CRDs could not be listed.
 
 ### Security
+- Two words no longer hide a destructive `kubectl` from detector 2 (TASK-026): in `kubectl delete ns prod
+  --cache-dir --kubeconfig=X`, kubectl takes the second option as the value of the first and uses the
+  inherited credential, but it was read as explicit and the verdict fell from `detected` to
+  `no_evidence`. The options that take a value are kubectl's own, short ones included; after one that
+  is not known the verdict is still `no_evidence`. The `-f` of `kubectl logs` takes none,
+  but the detector knows it only when `logs` is the first word after `kubectl`. Everywhere else,
+  `kubectl -n x logs -f` included, it still reads `-f` as an option that takes a value.
+- A credential option of `kubectl` written with `_` is read as with `-` by detector 2 (TASK-026), as
+  kubectl does: beside an expected `--kubeconfig`, `--client_key=X` with the service account's token
+  gave `no_evidence` where `--client-key=X` gives `detected`. Written so, the option can only take
+  away the exemption of an explicit credential, never give it.
+- A new sensor no longer lifts the `pod` of `sensors_degraded` in the evidence windows (TASK-023): it is
+  the source that went over its limits, said once per session, and the windows after the next sensor
+  read as whole. Old evidence where a sensor was called `pod` stays degraded to its end.
+- A line of the sensor's log whose `source` or `kind` is a list or an object is rejected like any other
+  that is not the sensor's (TASK-014). It ended the thread that reads the log: the session was blind
+  from there, declared only by `heartbeat_missing` 90 s later.
+- No sensor goes to a pod in the node's network, PID or IPC namespace (TASK-014): the node's
+  connections and processes would be read as the agent's. A pod older than its namespace's
+  `restricted` label can still run that way. The controller refuses it before any patch
+  (`target_shares_host_namespaces`) and the session is rolled back; `bladerunner-sensor-attach`
+  has the same rule, for a compromised controller. A cluster takes it when the policy is applied again.
 - Keys that reached the node's log, and the first two the stored evidence too (M1-D correction 1,
   item 4, additions of 2026-12-24): a word that starts like a second known tool took the first
   tool's flags away, in the sensor and in the controller's redaction (`redis-cli -h mysql-primary

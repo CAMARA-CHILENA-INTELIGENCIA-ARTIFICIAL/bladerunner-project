@@ -610,7 +610,11 @@ How it decides is in [docs/architecture.md](docs/architecture.md#policy-engine).
   kind with the product's own parts, above). With more than one replica the form is narrow, the
   replacement has full network access, and this is declared before the action
   (`replacement_not_covered`, also in `action_finished`; measured on kind: the replacement reached
-  the peer), not prevented. The suspect needs no API right for this.
+  the peer), not prevented. The suspect needs no API right for this. **A replacement in the node's
+  network may not be isolated**: if somebody edited the workload's template to `hostNetwork: true`,
+  the pod made from it can keep the hash and be covered by the policy, but Calico may not apply the
+  policy to a pod with no network of its own. Rung 2 reads the policy and the labels, not that
+  field, so it would report `held`. Found by reading the code, not measured (TASK-040).
 
 ## Deterministic detectors (TASK-026)
 
@@ -781,7 +785,12 @@ and never decide, promote or execute.
   of one counts as that option) names a credential path the workload's profile expects. A
   profile must never list an ambient credential (such as the service-account token) as expected,
   and a workload's expected credential paths must be read-only mounts: a workload able to write
-  under them can name a file there that points to an inherited credential.
+  under them can name a file there that points to an inherited credential. One false detection is
+  known and accepted: `kubectl -n x logs -f --kubeconfig=OWN job/x -c drain` only reads logs and is
+  `detected` (measured), which can open a proposal. The detector knows that the `-f` of
+  `kubectl logs` takes no value only when `logs` is the first item after `kubectl`; elsewhere it
+  reads the item after `-f` as its value. So it takes a global option before `logs`, the credential
+  option right after `-f`, and a word equal to a destructive verb.
 - **The workload.** It is chosen by namespace and pod labels: a suspect that can relabel its pod
   (API rights to patch pods) can move to another workload's pattern, so the labels used are the
   ones the pod had when its sensor was attached, and they are in the evidence
@@ -1020,7 +1029,9 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   an effective `runAsUser` and `runAsGroup` that are set and not 61000 (the uid not 0),
   `runAsNonRoot: true`, is not privileged and adds no capability; anything else is refused with
   `target_uid_unsafe`, and the admission policy refuses a sensor in a namespace that does not
-  enforce restricted. The residual: a
+  enforce restricted. The controller (`target_shares_host_namespaces`) and the admission policy also
+  refuse a pod in the node's network, PID or IPC namespace; where Pod Security enforces `restricted`,
+  it already refuses the sensor there. The residual: a
   process that switches to uid 61000 after start needs `setuid`, which restricted forbids
   (`allowPrivilegeEscalation: false`, every capability dropped), so it is not expected, but the
   controller does not prove it. A supplementary group is not visible in the pod spec:
@@ -1117,7 +1128,9 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   its `exec` and `net` events, about 7 800 of them: at 50 a second they are gone in a little over 2 and a half
   minutes (it took about 21 before). From then on none is stored in that session, and no extension
   gives them back. It is declared (DEGRADED `limit_exceeded`, then a count a minute), so a window after
-  it is `no_evidence`, never clean. The other 18 MB are kept for inventories (13.9 MB) and heartbeats
+  it is `no_evidence`, never clean. In the evidence windows (`window.v1`) the source stays in
+  `sensors_degraded` in every later window of the session, also after a new sensor is attached; no
+  detector reads that field today. The other 18 MB are kept for inventories (13.9 MB) and heartbeats
   (4.1 MB), which have their own rate too, so a containment can still be verified. Past 4 hours of an
   extended session, an agent that keeps its inventories as large as they can be can spend their part.
   The heartbeats' lasts the 8 hours: it takes one every 29 s. The sensor also sends one at once when
@@ -1356,8 +1369,9 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   their line and quotes included (`Cookie: a=b; s="X"`, `Digest ... response="X"`), of the
   headers, also glued to curl's `-H` (`-HAuthorization: Basic X`) and as a quoted JSON key
   (`{"Authorization": "Basic X"}`), `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `Private-Token` and `X-*-Key`,
-  `X-*-Token` and `X-*-Secret` headers, `Bearer` and `Basic` values, the password of a URL and an
-  http(s) URL's token alone (`https://TOKEN@host`; both run to the last `@` before the host, so an
+  `X-*-Token` and `X-*-Secret` headers, `Bearer` values (the word and its value in one argv item;
+  with no header before it, not a value in quotes of its own) and the `Basic` values of a header, the password of a URL and an http(s) URL's token alone
+  (`https://TOKEN@host`; both run to the last `@` before the host, so an
   `@` or a `'` inside the password is omitted too), sensitive `NAME=value` (spaces or tabs around
   `=` too) and `NAME: value` assignments whose name ends in `KEY`, `TOKEN`, `SECRET`, `PASSWORD`,
   `PASSWD`, `PASS` or `PWD` (a JSON key in quotes too, `"password":"X"`, and one whose quotes are
@@ -1388,7 +1402,13 @@ decision and its bounds are in ADR-014 (`docs/decisions.md`). Limits that remain
   flag (`sh -c "mysql -pX"`), and a secret of another shape or with no shape (a `docker login -p X`,
   `htpasswd`'s or `az login -p`'s positional password, `vault login <token>`, the value of `-k`, an
   ssh remote command, a literal in a script) can still reach the node's log; the controller's stage
-  misses those with no shape too. The sensor reads only `'`, `"` and `$'` as quotes: a value in
+  misses those with no shape too. More shapes are known debt (TASK-038), each tried against both
+  stages. Both miss `S` in a loose `Basic S` (no header before it in the same argv item, so also in
+  `-H Authorization: Basic S` when the shell splits it), in `https://S/x@h` and in
+  `http://bob:1234/S@h`: it reaches the node's log and the stored evidence. Of
+  `sh -c "DB_PASSWORD=one two"` the sensor omits `one` and leaves `two` in the node's log; the
+  controller's stage hides it from the evidence. So it is with `Bearer` and its value in two argv
+  items, and with `Bearer "S"` with no header: only the sensor misses them. The sensor reads only `'`, `"` and `$'` as quotes: a value in
   typographic or other quotes (`“…”`, `‘…’`, `«…»`, a backtick) has only its first word omitted, and
   its later words reach the node's log (the controller's stage fingerprints the rest when it knows
   the name; with a name it does not treat as sensitive, such as `ssh_key`, it stores what the sensor

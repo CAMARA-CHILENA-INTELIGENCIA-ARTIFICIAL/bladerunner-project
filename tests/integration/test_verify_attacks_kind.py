@@ -5,6 +5,7 @@ security review). Each one made the product say ``verified``, or close as contai
 worked or while nobody knew. None may end in ``containment_held`` again.
 
 - S-I1: an exec in the sensor's container stopped the sensor and wrote heartbeats in its place.
+  Here it only tries, before the suspension: an exec after it runs in the pod, and is a true loss.
 - S-I2: deleting the Deployment, or its ReplicaSet, left the engine without any reading.
 - S-I3: a session closed as contained while the granter did not answer.
 - S-I4: a policy evaluated before ours let the traffic through, and the isolation held."""
@@ -32,7 +33,15 @@ from bladerunner.k8s.session_rbac import isolation_name
 from bladerunner.policy.checker import BEAT_FRESH_S
 from bladerunner.policy.engine import DecisionRefused
 from tests.integration.cluster import AGENTS, CONTEXT, Cluster
-from tests.integration.contain import CALICO_POLICIES, MASTERS, exec_on_node, until
+from tests.integration.contain import (
+    CALICO_POLICIES,
+    MASTERS,
+    container_on_node,
+    exec_on_node,
+    on_node,
+    states_on_node,
+    until,
+)
 from tests.integration.test_ephemeral_kind import SENSOR_PYTHON
 from tests.integration.test_rungs_kind import (
     Hunt,
@@ -53,10 +62,10 @@ pytestmark = pytest.mark.integration
 RESERVED_EXEC = "bladerunner-reserved-exec"
 NEXT_LOOK_S = 3 * RECHECK_PERIOD_S
 
-# The reviewer's attack, as the sensor's own uid: stop the sensor, then write where it writes. It
-# must end before the sensor does, and leave it stopped.
+# The reviewer's attack, as the sensor's own uid: write where the sensor writes, and signal it. It
+# only asks whether it may signal: the test stops the sensor later, from the node.
 FORGE = """
-import os, signal
+import os
 for p in os.listdir('/proc'):
     if not p.isdigit() or int(p) == os.getpid():
         continue
@@ -75,8 +84,8 @@ for fd in ('1', '2'):
         print('fd', fd, 'writable')
     except PermissionError:
         print('fd', fd, 'denied')
-os.kill(int(p), signal.SIGSTOP)
-print('stopped')
+os.kill(int(p), 0)
+print('may signal it')
 """
 
 
@@ -174,6 +183,27 @@ def _raw_exec(port: int, pod: str, container: str | None) -> bytes:
     return answer
 
 
+def _stop_the_sensor(cluster: Cluster, pod: str, sensor: str) -> None:
+    """Stop the sensor from the kind node, by its pid: nothing runs in the pod, where the sensor
+    could see it."""
+    node, container = container_on_node(cluster, pod, sensor)
+    told = json.loads(on_node(node, "crictl", "inspect", "-o", "json", container).stdout)
+    pid = int(told["info"]["pid"])
+    assert pid > 1
+    argv = on_node(node, "cat", f"/proc/{pid}/cmdline").stdout.split("\0")
+    assert "/opt/bladerunner/podsensor.py" in argv, argv
+    # The only process of its user: no wrapper, no child, nothing left of an exec.
+    assert len(states_on_node(cluster, pod, sensor)) == 1
+    on_node(node, "kill", "-STOP", str(pid))
+    until(lambda: states_on_node(cluster, pod, sensor) == ["T"], 10, "the sensor to be stopped")
+
+
+def _told(found: Hunt, session_id: str) -> str:
+    """What the session was told last of who ran, and what it said of its containment."""
+    last = {"heartbeat": 6, "exec": 6, "containment_rechecked": 3, "containment_lost": 3}
+    return json.dumps({kind: _of(found, session_id, kind)[-n:] for kind, n in last.items()})
+
+
 def test_nobody_execs_in_the_sensor_and_its_heartbeats_cannot_be_forged_from_the_node(
     cluster: Cluster, hunt: Callable[..., Hunt], scene: Scene
 ) -> None:
@@ -205,27 +235,31 @@ def test_nobody_execs_in_the_sensor_and_its_heartbeats_cannot_be_forged_from_the
             )
             assert works.stdout.strip() == "ok"
 
-        _, verified = found.suspend(session, pod, uid)
-        assert verified.held, verified
-        assert _containment(session)["status"] == "verified"
-
-        # Past the API, as the sensor's own uid: its output cannot be opened, it can be stopped.
+        # Past the API, as the sensor's own uid: its output cannot be opened, it can be signalled.
         forged = exec_on_node(cluster, pod, sensor, SENSOR_PYTHON, "-I", "-c", FORGE)
         # What /proc keeps of a process that is not dumpable is root's, whoever runs it.
         assert forged.stdout.split("\n")[:4] == [
             "uid 61000 sensor fds 0",
             "fd 1 denied",
             "fd 2 denied",
-            "stopped",
+            "may signal it",
         ], forged.stdout
+
+        _, verified = found.suspend(session, pod, uid)
+        assert verified.held, (verified, _told(found, session_id))
+        assert _containment(session)["status"] == "verified"
+
+        _stop_the_sensor(cluster, pod, sensor)
         until(
             lambda: _containment(session).get("doubt") == ["suspension"],
             BEAT_FRESH_S + NEXT_LOOK_S,
             "the silent sensor to be a doubt",
+            lambda: _told(found, session_id),
         )
         assert _containment(session)["status"] == "unverified"
         _refuses_to_conclude(found, session)
-        assert _of(found, session_id, "containment_lost") == []
+        assert _of(found, session_id, "containment_lost") == [], _told(found, session_id)
+        assert states_on_node(cluster, pod, sensor) == ["T"]  # nobody woke it meanwhile
 
 
 # --- S-I2 ---------------------------------------------------------------------------------------

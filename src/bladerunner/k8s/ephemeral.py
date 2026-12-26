@@ -26,6 +26,10 @@ Standard (``pod-security.kubernetes.io/enforce=restricted``, read by ``attach``)
 refused (``REFUSED_UID_UNSAFE``). An agent sharing the sensor's uid and gid could stop it and
 write forged lines to its stdout (SECURITY.md).
 
+A pod in the node's network, PID or IPC namespace is refused too (``REFUSED_HOST_NAMESPACES``):
+the node's connections and processes would be read as the agent's. Pod Security checks a pod when
+it is created or changed, so one older than its namespace's label can still run that way.
+
 Then **who runs** (D25), as the kubelet reports it in each container status (``user.linux``): an
 image's ``/etc/group`` can put the agent's user in group 61000, which no spec shows. A uid, gid or
 supplementary group 61000 is ``target_runs_as_sensor_uid``. A container whose identity is not
@@ -95,6 +99,7 @@ REFUSED_SENSOR_LIVE: Final = (
     REFUSED_SENSOR_WAITING,
     REFUSED_SENSOR_STARTING,
 )
+REFUSED_HOST_NAMESPACES: Final = "target_shares_host_namespaces"  # the node's net, PID or IPC
 REFUSED_UID_UNSAFE: Final = "target_uid_unsafe"  # an identity undeclared, root or capable
 REFUSED_IDENTITY_UNKNOWN: Final = "target_identity_unknown"  # who runs is not reported
 PSA_ENFORCE: Final = "pod-security.kubernetes.io/enforce"
@@ -225,6 +230,14 @@ def _runs_as_sensor(context: object) -> bool:
     if not isinstance(context, Mapping):
         return False
     return context.get("runAsUser") == SENSOR_UID or context.get("runAsGroup") == SENSOR_GID
+
+
+def _shares_host_namespaces(spec: Mapping[str, Any]) -> bool:
+    """Whether the pod is in the node's network, PID or IPC namespace. Any value but ``False``
+    counts."""
+    return any(
+        key in spec and spec[key] is not False for key in ("hostNetwork", "hostPID", "hostIPC")
+    )
 
 
 def _identity_unsafe(spec: Mapping[str, Any]) -> bool:
@@ -358,6 +371,8 @@ def attach_patch(
         _runs_as_sensor(c.get("securityContext")) for c in every
     ):
         raise AttachRefused(REFUSED_SENSOR_UID)
+    if _shares_host_namespaces(spec):
+        raise AttachRefused(REFUSED_HOST_NAMESPACES)
     if _identity_unsafe(spec):
         raise AttachRefused(REFUSED_UID_UNSAFE)
     _check_runtime_identity(pod, spec)

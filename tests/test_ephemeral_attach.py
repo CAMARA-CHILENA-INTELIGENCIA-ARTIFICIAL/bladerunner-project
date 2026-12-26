@@ -163,6 +163,15 @@ def test_every_other_failure_is_a_fixed_code(pod: Any, patch: Any, code: str) ->
     assert refused.value.code == code
 
 
+def test_no_patch_is_sent_to_a_host_network_pod() -> None:
+    api = Api(_pod(hostNetwork=True))
+    with pytest.raises(ephemeral.AttachRefused) as refused:
+        _attach(api)
+    assert refused.value.code == "target_shares_host_namespaces"
+    assert not isinstance(refused.value, ephemeral.SensorLeft)
+    assert [m for m, _, _ in api.calls] == ["GET"]
+
+
 def test_a_pod_whose_runtime_identity_is_refused_is_never_patched() -> None:
     pod = _pod()
     del pod["status"]["containerStatuses"][1]["user"]

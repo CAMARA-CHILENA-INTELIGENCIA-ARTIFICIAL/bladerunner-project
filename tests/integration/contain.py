@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import subprocess
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -26,11 +26,28 @@ MASTERS = ("--as=bladerunner-it-admin", "--as-group=system:masters")
 CALICO_POLICIES = f"networkpolicies.{CALICO_GROUP}"
 
 
-def until(check: Callable[[], bool], timeout_s: float, what: str) -> None:
+def until(
+    check: Callable[[], bool],
+    timeout_s: float,
+    what: str,
+    seen: Callable[[], object] | None = None,
+) -> None:
+    """Poll ``check``. ``seen`` is asked at the timeout, for what the message shows."""
     deadline = time.monotonic() + timeout_s
     while not check():
-        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        if time.monotonic() >= deadline:
+            tail = "" if seen is None else f": {seen()}"
+            raise AssertionError(f"timed out waiting for {what}{tail}")
         time.sleep(0.5)
+
+
+def between_runs(status: Mapping[str, Any]) -> bool:
+    """Whether a container's status says that the kubelet waits to start it again. For most of the
+    back-off it says ``terminated``: ``CrashLoopBackOff`` may show for a moment only. Not after the
+    first two runs: the first has no back-off, and the second the shortest."""
+    state = status.get("state") or {}
+    waiting = (state.get("waiting") or {}).get("reason") == "CrashLoopBackOff"
+    return status.get("restartCount", 0) >= 2 and ("terminated" in state or waiting)
 
 
 def on_node(node: str, *command: str, check: bool = True) -> subprocess.CompletedProcess[str]:

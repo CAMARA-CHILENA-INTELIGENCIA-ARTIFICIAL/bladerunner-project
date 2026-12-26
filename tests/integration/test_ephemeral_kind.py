@@ -889,6 +889,77 @@ def test_a_pod_that_has_yet_to_run_is_refused(cluster: Cluster, pods: Pods) -> N
         pods.delete(name)
 
 
+# --- a pod in the node's namespaces gets no sensor ------------------------------------------------
+
+
+def test_a_host_network_pod_made_before_the_label_is_refused_by_the_policy(
+    cluster: Cluster,
+) -> None:
+    """A pod in the node's namespaces that was there before its namespace enforced restricted runs
+    on. With the label, Pod Security refuses the sensor before the policy is asked. Where Pod
+    Security does not (here without the label, elsewhere with an exemption) the policy's own rule
+    does. The patch is sent with every right, so no RBAC answers first; the controller itself never
+    sends it."""
+    from tests.integration.cluster import agent_pod
+
+    namespace = f"it-hostns-{secrets.token_hex(3)}"
+    fields = {"net": "hostNetwork", "pid": "hostPID", "ipc": "hostIPC"}
+    sensor = ephemeral.sensor_container(
+        session_id=f"hs-{secrets.token_hex(8)}",
+        image="bladerunner-pod-sensor@" + _pinned_digest(),
+        target_container="agent",
+    )
+
+    def refusal(name: str) -> str:
+        ops = [{"op": "add", "path": "/spec/ephemeralContainers", "value": [sensor]}]
+        done = cluster.kubectl(
+            "patch", "pod", name, "-n", namespace, "--subresource=ephemeralcontainers",
+            "--type=json", "-p", json.dumps(ops), f"--as={CONTROLLER}", "--as-group=system:masters",
+            check=False,
+        )  # fmt: skip
+        assert done.returncode != 0, f"{name}: the sensor was admitted"
+        return done.stderr
+
+    cluster.kubectl("create", "namespace", namespace)
+    try:
+        for name, field in {**fields, "own": None}.items():
+            pod = agent_pod(name, cluster.image())
+            pod["metadata"]["namespace"] = namespace
+            if field is not None:
+                pod["spec"][field] = True
+            made = cluster.create(pod)
+            assert made.returncode == 0, made.stderr
+        cluster.kubectl(
+            "wait", "--for=condition=Ready", "pod", "--all", "-n", namespace, "--timeout=120s"
+        )
+        rule = "a sensor goes to a pod with its own network, PID and IPC namespaces"
+        for name in fields:
+            said = refusal(name)
+            assert "bladerunner-sensor-attach" in said and rule in said, (name, said)
+        own = refusal("own")  # refused for its namespace, which has no label yet
+        assert "a sensor goes to a namespace that enforces the restricted Pod Security" in own, own
+        assert rule not in own, own
+
+        cluster.kubectl(
+            "label", "namespace", namespace, "pod-security.kubernetes.io/enforce=restricted"
+        )
+        for name in fields:
+            assert 'violates PodSecurity "restricted' in refusal(name)
+            found = cluster.get("pod", name, "-n", namespace)
+            assert found["status"]["phase"] == "Running", name
+            assert "ephemeralContainers" not in found["spec"], name
+            with pytest.raises(ephemeral.AttachRefused) as refused:
+                ephemeral.attach_patch(
+                    found,
+                    session_id=f"hs-{secrets.token_hex(8)}",
+                    image=sensor["image"],
+                    target_container="agent",
+                )
+            assert refused.value.code == "target_shares_host_namespaces"
+    finally:
+        cluster.kubectl("delete", "namespace", namespace, "--wait=true")
+
+
 # --- the sensor-attach policy pins the remaining fields ------------------------------
 
 

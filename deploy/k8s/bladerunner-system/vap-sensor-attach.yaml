@@ -32,6 +32,9 @@
 #   an ephemeral container takes no resources of its own, so each sensor draws on the target
 #   pod's memory; one per pod bounds that, also for a compromised controller's unsigned
 #   open/close loop (W1, ADR-014 amendment of 2026-12-13).
+# - go to a pod with its own network, PID and IPC namespaces: in the node's, the sensor would read
+#   the node's connections and processes as the agent's. Pod Security refuses such a pod's sensor
+#   before this policy is asked, unless the cluster exempts the pod, its namespace or the caller.
 # - go to a namespace that enforces the restricted Pod Security Standard, where no workload runs as
 #   root or adds a capability, so none can change to the sensor's uid to silence and impersonate
 #   it (W2; the controller also refuses a pod whose containers do not declare a safe uid and gid).
@@ -83,6 +86,11 @@ spec:
       message: a patch adds one sensor
     - expression: "size(variables.liveSensors) == 0"
       message: "a pod holds one sensor at a time: an earlier one has not terminated"
+    - expression: >-
+        (!has(object.spec.hostNetwork) || object.spec.hostNetwork == false) &&
+        (!has(object.spec.hostPID) || object.spec.hostPID == false) &&
+        (!has(object.spec.hostIPC) || object.spec.hostIPC == false)
+      message: a sensor goes to a pod with its own network, PID and IPC namespaces
     - expression: >-
         has(namespaceObject.metadata.labels) &&
         'pod-security.kubernetes.io/enforce' in namespaceObject.metadata.labels &&

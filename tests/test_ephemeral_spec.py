@@ -150,6 +150,28 @@ def test_a_pod_that_runs_as_the_sensor_uid_is_refused(mutate: Any) -> None:
     assert _refused(pod) == ephemeral.REFUSED_SENSOR_UID == "target_runs_as_sensor_uid"
 
 
+HOST_NAMESPACES = pytest.mark.parametrize("field", ["hostNetwork", "hostPID", "hostIPC"])
+
+
+@HOST_NAMESPACES
+@pytest.mark.parametrize("value", [True, "true", 1, 0, None])
+def test_a_pod_in_the_nodes_network_pid_or_ipc_is_refused(field: str, value: Any) -> None:
+    """The node's connections or processes would be read as the agent's. Only ``False`` or no
+    field at all says that the pod has its own."""
+    assert _refused(_pod(**{field: value})) == "target_shares_host_namespaces"
+
+
+@HOST_NAMESPACES
+def test_a_pod_that_says_it_has_its_own_namespaces_is_accepted(field: str) -> None:
+    ephemeral.attach_patch(
+        _pod(**{field: False}), session_id=SID, image=IMAGE, target_container="agent"
+    )
+
+
+def test_the_nodes_namespaces_are_named_before_an_unsafe_identity() -> None:
+    assert _refused(_pod(hostNetwork=True, securityContext={})) == "target_shares_host_namespaces"
+
+
 def test_a_pod_without_a_uid_or_the_target_container_or_with_the_sensor_already_is_refused() -> (
     None
 ):

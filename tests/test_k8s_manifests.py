@@ -1087,6 +1087,21 @@ def test_the_sensor_attach_policy_needs_a_restricted_namespace() -> None:
         assert needle in rules[message], needle
 
 
+def test_the_sensor_attach_policy_refuses_the_nodes_namespaces() -> None:
+    """The API names the first rule that fails: this one comes before the namespace's, so its
+    message is seen where Pod Security does not refuse first."""
+    rules = _sensor_rules()
+    message = "a sensor goes to a pod with its own network, PID and IPC namespaces"
+    assert message in rules, sorted(rules)
+    assert rules[message] == " && ".join(
+        f"(!has(object.spec.{field}) || object.spec.{field} == false)"
+        for field in ("hostNetwork", "hostPID", "hostIPC")
+    )
+    order = list(rules)
+    restricted = "a sensor goes to a namespace that enforces the restricted Pod Security Standard"
+    assert order.index(message) < order.index(restricted)
+
+
 # --- the sensor-attach policy pins the remaining fields ------------------------------
 
 
